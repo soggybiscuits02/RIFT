@@ -1,0 +1,8 @@
+[package]
+name = "rift-interp"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+rift-core = { path = "../rift-core" }
+rift-rir = { path = "../rift-rir" }

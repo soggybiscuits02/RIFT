@@ -1,10 +1,11 @@
 //! Dev-mcp tool handlers (transcription of `devmcp.py`'s DevMcp):
 //! rift_map / rift_impact / rift_slice / rift_patch / rift_check /
-//! rift_mutate / rift_test. Native for map/slice/impact/check and
-//! patch's Tier-0 step; test/prove/mutate execution proxies to the
-//! Python daemon per RUST_PORT.md §5.3 (interp/SMT stay in Python
-//! until M4). Any handler error falls back to a whole-call proxy
-//! when a Python socket is configured (§5.3 fallback rule).
+//! rift_mutate / rift_test. Native for map/slice/impact/check/test
+//! (M4b: rift-interp) and patch's Tier-0 step; prove/mutate execution
+//! proxies to the Python daemon per RUST_PORT.md §5.3 (SMT stays in
+//! Python via z3 until M4c/native prover). Any handler error falls
+//! back to a whole-call proxy when a Python socket is configured
+//! (§5.3 fallback rule).
 
 use rift_core::ast::*;
 use rift_core::diag::Diagnostic;
@@ -881,9 +882,11 @@ impl DevMcp {
                             args.get("filter").cloned().unwrap_or(Json::Null),
                         ),
                     ]);
-                    let t = self
-                        .proxy_call("rift_test", &test_args)
-                        .unwrap_or_else(|e| err_dict(&e));
+                    let t = match self.tool_test(&test_args) {
+                        Ok(v) => v,
+                        Err(CallErr::Msg(m)) => err_dict(&m),
+                        Err(CallErr::Key(m)) => err_dict(&m),
+                    };
                     pairs.push(("applied".to_string(), Json::Bool(true)));
                     let ok = matches!(t.get("ok"), Some(Json::Bool(true)));
                     pairs.push(("test".to_string(), t));
@@ -915,7 +918,91 @@ impl DevMcp {
     }
 
     fn tool_test(&self, args: &Json) -> CResult<Json> {
-        self.proxy_call("rift_test", args).map_err(CallErr::Msg)
+        // Mirror of devmcp._test: run cmd_test (agent) capturing its
+        // stdout lines, then fold them into summary + failures.
+        let target = self.target_of(args);
+        let filter = arg_filter(args, "filter");
+        let (lines, rc) = self.test_lines(&target, filter.as_deref())?;
+        let mut summary: Option<Json> = None;
+        let mut failures: Vec<Json> = Vec::new();
+        for ln in &lines {
+            if ln.trim().is_empty() {
+                continue;
+            }
+            let v = match Json::parse(ln) {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
+            if let Json::Object(pairs) = &v {
+                let has = |k: &str| pairs.iter().any(|(kk, _)| kk == k);
+                if has("ok") && has("passed") {
+                    summary = Some(v);
+                } else if matches!(v.get("pass"), Some(Json::Bool(false))) {
+                    failures.push(v);
+                }
+            }
+        }
+        let mut summary = match summary {
+            Some(s) => s,
+            None => obj(vec![
+                ("ok", Json::Bool(rc == 0)),
+                ("passed", Json::Int(0)),
+                ("failed", Json::Int(failures.len() as i128)),
+                ("total", Json::Int(failures.len() as i128)),
+            ]),
+        };
+        if let Json::Object(pairs) = &mut summary {
+            pairs.retain(|(k, _)| k != "failures");
+            pairs.push((
+                "failures".to_string(),
+                Json::Array(std::mem::take(&mut failures)),
+            ));
+        }
+        Ok(summary)
+    }
+
+    /// The `cmd_test` agent lines + return code for a target, with
+    /// load/diag failures rendered exactly as `_load_or_report` /
+    /// `emit_diags` print them.
+    fn test_lines(&self, target: &str, filter: Option<&str>) -> CResult<(Vec<String>, i32)> {
+        let mut loaded = match load_program(target) {
+            Ok(l) => l,
+            Err(LoadError::Failure(f)) => {
+                let lines = f
+                    .rows
+                    .iter()
+                    .map(|(file, code, line, col, msg)| {
+                        obj(vec![
+                            ("id", js(code)),
+                            ("loc", js(&format!("{}:{}:{}", file, line, col))),
+                            ("msg", js(msg)),
+                        ])
+                        .dumps(true)
+                    })
+                    .collect();
+                return Ok((lines, 1));
+            }
+            Err(LoadError::Other(m)) => return Err(CallErr::Msg(m)),
+        };
+        if !loaded.diags.is_empty() {
+            let lines = emit_diags(&loaded.diags, &loaded.filemap, true);
+            return Ok((lines, 1));
+        }
+        let fns = rift_interp::lower_cached(&loaded.checker, &loaded.root);
+        let cwd = std::env::current_dir()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let outcome = rift_interp::testrun::cmd_test_agent(
+            &mut loaded.checker,
+            fns,
+            None,
+            filter,
+            200,
+            &cwd,
+            true,
+        );
+        let rc = if outcome.passed == outcome.total { 0 } else { 1 };
+        Ok((outcome.lines, rc))
     }
 }
 

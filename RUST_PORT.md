@@ -9,21 +9,32 @@ sub-millisecond latency on multi-file projects, so agent loops stop
 paying interpreter startup (~80-200ms per CLI call today; ~1-15ms
 warm via the Python daemon) altogether.
 
-Status: **M0–M3 + M4a implemented**. Std-only Rust workspace in `crates/`
+Status: **M0–M3 + M4a + M4b implemented**. Std-only Rust workspace in `crates/`
 (zero external crates: BLAKE2b and JSON are in-tree, byte-identical
 to the Python oracle). `rift-core` covers lexer/parser/fmt/Tier-0
 checker/store/derive/loader with golden-corpus + differential-probe
 diagnostic parity; `riftd` serves the daemon socket and MCP stdio
-byte-compatibly, proxying `test`/`prove`/`mutate` to the Python
-daemon per §5.3. `bench/agent_eval.py` daemon track passes on
+byte-compatibly, proxying `prove`/`mutate` to the Python
+daemon per §5.3 (`test` native since M4b). `bench/agent_eval.py` daemon track passes on
 `riftd` with identical pass/tokens/turns (select via env
 `RIFT_DAEMON_BIN`). A toolchain is installable in the dev sandbox
 via `scripts/install-rust.sh` (rustc/cargo 1.88.0; falls back to
 npm-assembled components when rustup is unreachable). `crates/rift-rir` (M4a) covers RIR lowering + Perceus/Fuel passes
 with byte-identical RIR JSON vs Python (differential probe: golden
-corpus + examples + feature snippets). Remaining M4: interpreter
-(M4b) and cgen emitter (M4c) — Python remains the backend oracle
-for execution.
+corpus + examples + feature snippets). `crates/rift-interp` (M4b)
+covers the full RIR interpreter: Python-semantics values, contracts
+(`old()` snapshots), coroutine scheduler (sequential/round-robin
+trace/replay/`par`+mutex deadlock detection), fuzz prop/verify
+exploration with shrink, capability mocks + record/replay traces,
+RealFS jail + RealNet HTTP, and CPython-compatible RNG (`random`
+module vectors) and `json.loads` errors. Differential probe vs the
+Python CLI (run/test/record/replay/sandbox, agent+human): 248/248
+cases byte-identical (stdout/stderr/exit/file tree incl. `.rift`
+cache); record traces byte-identical and cross-replay both ways.
+`riftd`'s `rift_test` (and patch verify_mode=test) now run natively
+in-process; `prove` (z3) and `mutate` still proxy (§5.3). Remaining:
+cgen emitter (M4c) — Python remains the backend oracle for compiled
+execution.
 
 ## 1. Principles
 
@@ -313,7 +324,7 @@ patch still costs ms). Targets for `riftd` on a 70-function,
 | `rift_map` | ~1-20ms | < 0.1ms (precomputed lines) |
 | `rift_slice` | ~1ms | < 0.1ms |
 | `rift_patch` verify_mode=check | ~5-30ms (reparse+Tier-0 in Python) | < 1ms |
-| `rift_patch` verify_mode=test | dominated by interp test run | unchanged (Python interp via proxy, §5.3) |
+| `rift_patch` verify_mode=test | dominated by interp test run | native Rust interp in-process (M4b) |
 | `rift_check` (full Tier-0, 70 fns) | ~20-80ms | < 5ms |
 | process startup | ~80ms (interpreter) | < 5ms |
 
@@ -321,9 +332,9 @@ Budget rationale: lexer+parser+checker are O(source bytes) with
 small constants in Rust; a 30KB project is ~30µs of lexing and
 well under 1ms of checking. The agent-loop win vs the Python daemon
 is ~5-20x per call and removes the interpreter from the critical
-path entirely for check-class operations. `test`/`prove` stay
-Python (interp + external solver) — their costs are semantic, not
-startup.
+path entirely for check-class operations. `prove` stays
+Python (external solver) — its cost is semantic, not startup.
+`test` moved in-process with M4b.
 
 ## 5. `riftd` server design
 
