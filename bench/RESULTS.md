@@ -29,13 +29,16 @@ token-cost proxy (approx tokens = chars / 4).
 | `rift run examples/hello.rf` (startup+run) | 79.4 |
 | `rift sandbox examples/hello.rf` (startup+run) | 80.3 |
 
-## Agent eval (tooling differential)
+## Agent eval (tooling differential, v2)
 
-`bench/agent_eval.py` runs the same scripted editor strategy on 6
-fix-it tasks through two toolings: RIFT (`map`/`slice`/`patch --verify`/
-agent-mode test, e.g. via `rift dev-mcp`) vs baseline whole-file reads
-+ blind edits + human test output. Totals: **RIFT 2327 tokens / 42
-turns vs baseline 3770 tokens / 36 turns (1.62x fewer tokens)**,
-both 6/6 pass; wall-clock a wash (identical test subprocesses
-dominate). Full table + methodology: `bench/AGENT_EVAL.md`, raw data
-in `bench/agent_eval_results.json`.
+`bench/agent_eval.py` runs the same scripted editor strategy through
+four tracks: warm `rift daemon` (map once, `patch verify_mode=test/
+prove` + `include_slice`), cold whole-file baseline, live Python
+(`unittest` subprocesses), and a Rust structural floor (no rustc in
+sandbox — labeled, no wall-clock). 9 RIFT tasks (6 single-file, 1
+Tier-2 `@verify(bv)`, 2 multi-file ~70-fn projects): daemon **3888
+tokens / 28 turns / 267ms** vs baseline **8696 / 70 / 1419ms**
+(2.24x fewer tokens, 2.5x fewer turns, 5.3x faster), both 9/9.
+Single-file subset: 1.97x tokens, 9.2x wall. Full tables, methodology,
+and caveats: `bench/AGENT_EVAL.md`; raw data in
+`bench/agent_eval_results.json`.

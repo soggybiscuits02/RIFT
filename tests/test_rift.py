@@ -1372,5 +1372,141 @@ fn window(xs: [u64], lo: u64, hi: u64) -> [u64]:
                                diags[0]["counterexample"]["hi"])
 
 
+
+class TestDevMcpV2(unittest.TestCase):
+    """dev-mcp upgrades: verify_mode test/prove, include_slice, freshness."""
+
+    SRC = """\
+fn add(a: u64, b: u64) -> u64:
+  ret a + b
+
+test "add works":
+  assert add(1, 2) == 3
+"""
+
+    def _dev(self, d):
+        from rift.devmcp import DevMcp
+        with open(os.path.join(d, "app.rf"), "w") as fh:
+            fh.write(self.SRC)
+        return DevMcp(d)
+
+    def test_patch_test_mode_and_slice_on_tier0_failure(self):
+        with tempfile.TemporaryDirectory() as d:
+            dev = self._dev(d)
+            # Tier-0 failure: slice of the on-disk symbol rides along,
+            # and the rejected text does not poison the cached store.
+            r = dev.call("rift_patch", {
+                "symbol": "add", "target": d, "include_slice": True,
+                "replacement": "fn add(a: u64, b: u64) -> u64:\n  ret a + \"x\"\n"})
+            self.assertFalse(r["ok"])
+            self.assertEqual(r["diagnostics"][0]["id"], "E101")
+            self.assertIn("ret a + b", r["slice"])
+            self.assertIn("fn add(a: u64, b: u64)", dev.call("rift_map", {"target": d}))
+            # test mode: clean-but-wrong patch applies, tests fail in-call
+            r = dev.call("rift_patch", {
+                "symbol": "add", "target": d, "verify_mode": "test",
+                "include_slice": True,
+                "replacement": "fn add(a: u64, b: u64) -> u64:\n  ret a + b + 100\n"})
+            self.assertFalse(r["ok"])
+            self.assertTrue(r["applied"])
+            self.assertFalse(r["test"]["ok"])
+            self.assertIn("+ 100", r["slice"])
+            # correct patch passes check+test in one call
+            r = dev.call("rift_patch", {
+                "symbol": "add", "target": d, "verify_mode": "test",
+                "replacement": "fn add(a: u64, b: u64) -> u64:\n  ret a + b\n"})
+            self.assertTrue(r["ok"])
+            self.assertTrue(r["test"]["ok"])
+
+    def test_external_edit_freshness(self):
+        import time
+        with tempfile.TemporaryDirectory() as d:
+            dev = self._dev(d)
+            self.assertIn("ret a + b\n", dev.call("rift_slice", {"symbol": "add", "target": d}))
+            time.sleep(0.02)
+            with open(os.path.join(d, "app.rf"), "w") as fh:
+                fh.write(self.SRC.replace("ret a + b", "ret a + b + 5"))
+            sl = dev.call("rift_slice", {"symbol": "add", "target": d})
+            self.assertIn("+ 5", sl)
+
+    def test_patch_prove_mode_e230(self):
+        from rift.prove import solver_available
+        if not solver_available():
+            self.skipTest("no SMT solver")
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "sat.rf"), "w") as fh:
+                fh.write("""\
+@verify(bv)
+fn sat_add(a: u64, b: u64) -> u64:
+  ens res >= a
+  ret a + b
+""")
+            from rift.devmcp import DevMcp
+            dev = DevMcp(d)
+            r = dev.call("rift_patch", {
+                "symbol": "sat_add", "target": d, "verify_mode": "prove",
+                "replacement": """\
+@verify(bv)
+fn sat_add(a: u64, b: u64) -> u64:
+  req a <= 9223372036854775807
+  req b <= 9223372036854775807
+  ens res >= a
+  if a > 9223372036854775807 - b:
+    ret 9223372036854775807
+  ret a + b
+"""})
+            self.assertTrue(r["ok"], r)
+            self.assertEqual(r["prove"]["status"], "proved")
+            r = dev.call("rift_patch", {
+                "symbol": "sat_add", "target": d, "verify_mode": "prove",
+                "replacement": """\
+@verify(bv)
+fn sat_add(a: u64, b: u64) -> u64:
+  req a <= 100
+  ens res >= a
+  ret a + b
+"""})
+            self.assertFalse(r["ok"])
+            ids = [x["id"] for x in r["prove"]["detail"]]
+            self.assertIn("E230", ids)
+            ovf = [x for x in r["prove"]["detail"] if x["kind"] == "overflow"][0]
+            self.assertGreaterEqual(
+                ovf["counterexample"]["a"] + ovf["counterexample"]["b"], 1 << 64)
+
+    def test_daemon_socket_roundtrip(self):
+        import threading
+        import time as _time
+        from rift.devmcp import daemon_call, serve_daemon
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "app.rf"), "w") as fh:
+                fh.write(self.SRC)
+            sock = os.path.join(d, "riftd.sock")
+            th = threading.Thread(target=serve_daemon, args=(sock, d), daemon=True)
+            th.start()
+            for _ in range(100):
+                if os.path.exists(sock):
+                    break
+                _time.sleep(0.05)
+            r = daemon_call(sock, "rift_patch", {
+                "symbol": "add", "verify_mode": "test", "target": d,
+                "replacement": "fn add(a: u64, b: u64) -> u64:\n  ret a + b + 100\n"})
+            self.assertFalse(r["ok"])
+            self.assertFalse(r["test"]["ok"])
+            r = daemon_call(sock, "rift_patch", {
+                "symbol": "add", "verify_mode": "test", "target": d,
+                "replacement": "fn add(a: u64, b: u64) -> u64:\n  ret a + b\n"})
+            self.assertTrue(r["ok"])
+
+    def test_check_include_slice(self):
+        with tempfile.TemporaryDirectory() as d:
+            dev = self._dev(d)
+            with open(os.path.join(d, "app.rf"), "w") as fh:
+                fh.write(self.SRC.replace("ret a + b", "ret a + \"x\""))
+            r = dev.call("rift_check", {"target": d, "symbol": "add",
+                                        "include_slice": True})
+            self.assertFalse(r["ok"])
+            self.assertIn("ret a", r["slice"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

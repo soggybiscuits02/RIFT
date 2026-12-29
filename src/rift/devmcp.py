@@ -30,18 +30,22 @@ def dev_tools():
              "target": s},
              "required": ["symbol"]}},
         {"name": "rift_patch",
-         "description": "Replace one symbol's source. With verify=true (default) the patched program is Tier-0 checked in memory first; on any diagnostic the file is left untouched and diagnostics are returned.",
+         "description": "Replace one symbol's source. verify_mode: 'check' (Tier-0 in memory, write only when clean), 'test' (check + write + run tests in the same call), 'prove' (check + write + Tier-2 @verify obligations), 'none' (blind write). On failure with include_slice=true the response carries the symbol's current slice, saving a round-trip.",
          "inputSchema": {"type": "object", "properties": {
              "symbol": s,
              "replacement": {**s, "description": "Full replacement source text for the symbol"},
-             "verify": {"type": "boolean", "default": True},
+             "verify": {"type": "boolean", "default": True, "description": "Legacy: true->verify_mode=check"},
+             "verify_mode": {"type": "string", "enum": ["check", "test", "prove", "none"], "default": "check"},
+             "include_slice": {"type": "boolean", "default": False},
              "expect_hash": {**s, "description": "Optional stale-edit guard (E090 on mismatch)"},
              "target": s},
              "required": ["symbol", "replacement"]}},
         {"name": "rift_check",
-         "description": "Parse + Tier-0 check; returns NDJSON-shaped diagnostics.",
-         "inputSchema": {"type": "object", "properties": {"target": s},
-                         "required": []}},
+         "description": "Parse + Tier-0 check; returns NDJSON-shaped diagnostics. With include_slice=true and symbol set, failures include that symbol's slice.",
+         "inputSchema": {"type": "object", "properties": {
+             "target": s, "symbol": s,
+             "include_slice": {"type": "boolean", "default": False}},
+             "required": []}},
         {"name": "rift_test",
          "description": "Run test/prop/verify suites; returns summary + failures (with schedules for races).",
          "inputSchema": {"type": "object", "properties": {
@@ -57,20 +61,63 @@ class DevMcp:
         self._store_cache = {}
 
     # ------------------------------------------------------------ helpers
+    def _stat_fp(self, target):
+        """Cheap freshness fingerprint: (abspath, inode, mtime_ns, size)
+        per .rf file. Catches edits made outside the daemon (editors,
+        other agents, our own patches) without reading file contents.
+        Returns None for bundled/nonexistent targets (content path)."""
+        from .cli import discover_files
+        try:
+            files = discover_files(target)
+        except Exception:
+            return None
+        out = []
+        for _disp, _mod, ab, _src in files:
+            if ab is None:
+                return None
+            try:
+                st = os.stat(ab)
+            except OSError:
+                return None
+            out.append((ab, st.st_ino, st.st_mtime_ns, st.st_size))
+        return tuple(out)
+
+    def _content_fp(self, target):
+        import hashlib
+        from .cli import discover_files
+        return tuple((ab, hashlib.blake2b(src.encode("utf-8"),
+                                           digest_size=16).digest())
+                     for _disp, _mod, ab, src in discover_files(target))
+
     def _store(self, target):
-        # Cache the indexed store per target; the fingerprint (file
-        # sizes + content hashes from discovery) invalidates it after
-        # any edit, including our own patches.
-        from .cli import _store_for, discover_files
+        # Cache the indexed store per target. Fast path: stat
+        # fingerprint unchanged -> serve cache. If stat changed,
+        # re-hash contents (BLAKE2b): identical content (touch/cp)
+        # refreshes stat only; different content rebuilds the index.
+        from .cli import _store_for
         target = target or self.default_target
-        fp = tuple((ab, len(src), hash(src))
-                   for _disp, _mod, ab, src in discover_files(target))
         hit = self._store_cache.get(target)
-        if hit is not None and hit[0] == fp:
-            return hit[1]
+        if hit is not None:
+            stat_fp, content_fp, store = hit
+            cur_stat = self._stat_fp(target)
+            if cur_stat is not None and cur_stat == stat_fp:
+                return store
+            cur_content = self._content_fp(target)
+            if cur_content == content_fp:
+                self._store_cache[target] = (cur_stat, content_fp, store)
+                return store
         store = _store_for(target)
-        self._store_cache[target] = (fp, store)
+        self._store_cache[target] = (self._stat_fp(target),
+                                     self._content_fp(target), store)
         return store
+
+    def _maybe_slice(self, payload, symbol, target):
+        if symbol:
+            try:
+                payload["slice"] = self._store(target).slice(symbol)
+            except Exception:
+                pass
+        return payload
 
     def _target(self, args):
         return args.get("target") or self.default_target
@@ -104,32 +151,56 @@ class DevMcp:
         from .lexer import LexError
         from .parser import ParseError, parse_source
         from .types import prepare_program
-        store = self._store(self._target(args))
+        target = self._target(args)
+        store = self._store(target)
         symbol = args.get("symbol", "")
         replacement = args.get("replacement", "")
-        verify = args.get("verify", True)
+        mode = args.get("verify_mode") or ("check" if args.get("verify", True) else "none")
+        if mode not in ("check", "test", "prove", "none"):
+            return {"ok": False, "error": f"bad verify_mode '{mode}'"}
+        include_slice = bool(args.get("include_slice"))
+        verify = mode != "none"
+
+        def fail(payload):
+            if include_slice:
+                self._maybe_slice(payload, symbol, target)
+            return payload
+
         try:
             item = store.resolve(symbol)
         except KeyError as e:
-            return {"ok": False, "id": "E090", "msg": str(e).strip("'")}
+            return fail({"ok": False, "id": "E090", "msg": str(e).strip("'")})
+        # store.patch re-indexes in memory even when write=False; snapshot
+        # so a rejected verify can roll the cached store back to disk state.
+        saved_files = dict(store.files) if verify else None
+        saved_items = dict(store.items) if verify else None
+
+        def rollback():
+            if saved_files is not None:
+                store.files.clear()
+                store.files.update(saved_files)
+                store.items.clear()
+                store.items.update(saved_items)
+
         try:
             new_hash = store.patch(symbol, replacement,
                                    expect_hash=args.get("expect_hash"),
                                    write=not verify)
         except KeyError as e:
-            return {"ok": False, "id": "E090", "msg": str(e).strip("'")}
+            return fail({"ok": False, "id": "E090", "msg": str(e).strip("'")})
         except (LexError, ParseError) as e:
-            return {"ok": False, "diagnostics": [
+            return fail({"ok": False, "diagnostics": [
                 {"id": e.code, "msg": e.msg,
-                 "loc": f"{item.file}:{e.span.line}:{e.span.col}"}]}
+                 "loc": f"{item.file}:{e.span.line}:{e.span.col}"}]})
         if verify:
             updated = store.files[item.abspath]
             try:
                 fast = parse_source(updated, item.module, item.file)
             except (LexError, ParseError) as e:
-                return {"ok": False, "diagnostics": [
+                rollback()
+                return fail({"ok": False, "diagnostics": [
                     {"id": e.code, "msg": e.msg,
-                     "loc": f"{item.file}:{e.span.line}:{e.span.col}"}]}
+                     "loc": f"{item.file}:{e.span.line}:{e.span.col}"}]})
             _prog, _chk = prepare_program({item.module: fast})
             vdiags = _chk.check_program()
             if vdiags:
@@ -137,10 +208,55 @@ class DevMcp:
                 with contextlib.redirect_stdout(buf):
                     emit_diags(vdiags, {item.module: item.file}, True)
                 diags = [json.loads(x) for x in buf.getvalue().splitlines() if x.strip()]
-                return {"ok": False, "patched": symbol, "diagnostics": diags}
+                rollback()
+                return fail({"ok": False, "patched": symbol, "diagnostics": diags})
             with open(item.abspath, "w", encoding="utf-8") as fh:
                 fh.write(updated)
-        return {"ok": True, "patched": symbol, "hash": new_hash, "diagnostics": []}
+        result = {"ok": True, "patched": symbol, "hash": new_hash, "diagnostics": []}
+        if mode == "test":
+            t = self._test({"target": target, "filter": args.get("filter")})
+            result["applied"] = True
+            result["test"] = t
+            if not t.get("ok", False):
+                result["ok"] = False
+                return fail(result)
+        elif mode == "prove":
+            result["applied"] = True
+            result["prove"] = self._prove_symbol(item, target)
+            if result["prove"].get("status") not in ("proved", "skipped"):
+                result["ok"] = False
+                return fail(result)
+        return result
+
+    def _prove_symbol(self, item, target):
+        from .cli import load_program
+        from .prove import prove_program
+        qname = f"{item.module}::{item.name}"
+        try:
+            loaded = load_program(target)
+            prog = loaded[0]
+        except Exception as e:
+            return {"status": "unknown", "error": str(e), "detail": []}
+        for entry in prove_program(prog, only_marked=True):
+            if entry["symbol"] == qname:
+                detail = []
+                for ob in entry.get("detail", []):
+                    if ob["status"] == "refuted":
+                        d = {"id": "E230", "kind": ob["kind"], "line": ob.get("line"),
+                             "msg": ob["msg"],
+                             "counterexample": ob.get("counterexample") or {}}
+                        if ob.get("fix"):
+                            d["fix"] = ob["fix"]
+                        detail.append(d)
+                    elif ob["status"] == "unknown":
+                        detail.append({"id": "E232", "kind": ob["kind"],
+                                       "line": ob.get("line"), "msg": ob["msg"]})
+                return {"status": entry["status"],
+                        "obligations": entry["obligations"],
+                        "unsupported": entry["unsupported"], "detail": detail}
+        return {"status": "skipped",
+                "note": f"{qname} has no @verify; nothing to prove"}
+
 
     def _check(self, args):
         from .cli import load_program
@@ -156,7 +272,11 @@ class DevMcp:
                 if isinstance(row, (list, tuple)) and len(row) >= 5:
                     diags.append({"id": row[1],
                                   "loc": f"{row[0]}:{row[2]}:{row[3]}", "msg": row[4]})
-            return {"ok": False, "diagnostics": diags or [{"id": "E000", "msg": str(e)}]}
+            payload = {"ok": False,
+                       "diagnostics": diags or [{"id": "E000", "msg": str(e)}]}
+            if args.get("include_slice") and args.get("symbol"):
+                self._maybe_slice(payload, args.get("symbol"), target)
+            return payload
         _prog, _chk, _files, _root, diags, filemap = loaded
         out = []
         for d in diags:
@@ -165,7 +285,10 @@ class DevMcp:
                                       if filemap else ""))
             except Exception:
                 out.append({"id": getattr(d, "id", "E000"), "msg": getattr(d, "msg", str(d))})
-        return {"ok": not diags, "diagnostics": out}
+        payload = {"ok": not diags, "diagnostics": out}
+        if diags and args.get("include_slice") and args.get("symbol"):
+            self._maybe_slice(payload, args.get("symbol"), target)
+        return payload
 
     def _test(self, args):
         from .cli import cmd_test
