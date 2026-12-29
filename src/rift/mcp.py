@@ -88,11 +88,15 @@ def public_tools(tools):
     return [{k: v for k, v in t.items() if not k.startswith("_")} for t in tools]
 
 
-def serve_stdio(prog, call_fn, instream=None, outstream=None):
-    """call_fn(symbol, args_list) -> python value (raises RiftTrap)."""
+def serve_stdio(prog, call_fn, instream=None, outstream=None, tools=None,
+                call_tool=None, server_name="rift-mcp"):
+    """call_fn(symbol, args_list) -> python value (raises RiftTrap).
+    When call_tool(name, arguments) is given it handles tools/call
+    directly (used by rift dev-mcp); tools defaults to @tool fns."""
     instream = instream or sys.stdin
     outstream = outstream or sys.stdout
-    tools = build_tools(prog)
+    if tools is None:
+        tools = build_tools(prog)
     by_name = {t["name"]: t for t in tools}
 
     def send(obj):
@@ -114,7 +118,7 @@ def serve_stdio(prog, call_fn, instream=None, outstream=None):
             send({"jsonrpc": "2.0", "id": rid, "result": {
                 "protocolVersion": "2024-11-05",
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "rift-mcp", "version": "0.1.0"}}})
+                "serverInfo": {"name": server_name, "version": "0.1.0"}}})
         elif method == "ping":
             send({"jsonrpc": "2.0", "id": rid, "result": {}})
         elif method == "tools/list":
@@ -123,6 +127,25 @@ def serve_stdio(prog, call_fn, instream=None, outstream=None):
         elif method == "tools/call":
             name = params.get("name", "")
             arguments = params.get("arguments") or {}
+            if call_tool is not None:
+                try:
+                    result = call_tool(name, arguments)
+                except Exception as e:  # keep the server alive for the agent loop
+                    send({"jsonrpc": "2.0", "id": rid, "result": {
+                        "isError": True,
+                        "content": [{"type": "text", "text": f"internal: {e}"}]}})
+                    continue
+                if isinstance(result, str):
+                    send({"jsonrpc": "2.0", "id": rid, "result": {
+                        "content": [{"type": "text", "text": result}],
+                        "structuredContent": {"text": result},
+                        "isError": False}})
+                else:
+                    send({"jsonrpc": "2.0", "id": rid, "result": {
+                        "content": [{"type": "text", "text": json.dumps(result, separators=(",", ":"), ensure_ascii=False)}],
+                        "structuredContent": result,
+                        "isError": False}})
+                continue
             tool = by_name.get(name)
             if tool is None:
                 send({"jsonrpc": "2.0", "id": rid, "result": {

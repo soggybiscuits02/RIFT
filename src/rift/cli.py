@@ -845,6 +845,16 @@ def cmd_mcp(args):
     return serve_stdio(prog, call_fn)
 
 
+def cmd_daemon(args):
+    from .devmcp import serve_daemon
+    return serve_daemon(args.socket, args.target or ".")
+
+
+def cmd_dev_mcp(args):
+    from .devmcp import serve_dev_stdio
+    return serve_dev_stdio(args.target or ".")
+
+
 def cmd_migrate(args):
     from .migrate import migrate_source
     to_v = getattr(args, "to", None) or "0.2.0"
@@ -940,6 +950,8 @@ def build_parser():
                     help="Tier-0 check the patched program before writing (NDJSON diag + exit 1, file untouched, on error)")
     sp.set_defaults(fn=cmd_patch)
     sp = sub.add_parser("mcp", parents=[common]); sp.add_argument("target", nargs="?"); sp.add_argument("--schema", action="store_true"); sp.set_defaults(fn=cmd_mcp)
+    sp = sub.add_parser("dev-mcp", parents=[common]); sp.add_argument("target", nargs="?"); sp.set_defaults(fn=cmd_dev_mcp)
+    sp = sub.add_parser("daemon", parents=[common]); sp.add_argument("socket"); sp.add_argument("target", nargs="?"); sp.set_defaults(fn=cmd_daemon)
     sp = sub.add_parser("spec", parents=[common]); sp.add_argument("--compact", action="store_true"); sp.set_defaults(fn=cmd_spec)
     sp = sub.add_parser("eval", parents=[common]); sp.add_argument("source", nargs="+"); sp.set_defaults(fn=cmd_eval)
     sp = sub.add_parser("migrate", parents=[common]); sp.add_argument("target", nargs="?"); sp.add_argument("--to"); sp.add_argument("--apply", action="store_true"); sp.set_defaults(fn=cmd_migrate)

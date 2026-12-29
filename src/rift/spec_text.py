@@ -63,6 +63,7 @@ ERRORS: E001-E099 lex/parse/stale-hash (E090 patch) | E100-E199 type/refine/own 
         E200-E299 effect/taint/contract (E201 effect, E210 secret) | E900-E999 runtime (E901 fuel,
         E902 mem, E903 cap-denied, E904 io-fail, E905 mock-miss)
 CLI: rift init|check|run|build|test|sandbox|fmt|map|slice|patch|record|replay|mcp|spec|eval|migrate|import-py|import-ts
+DEV-MCP: rift dev-mcp [target] exposes tools rift_map, rift_slice, rift_patch (verify-first: Tier-0 checked in memory, written only when clean; NDJSON diagnostics otherwise), rift_check, rift_test over MCP stdio; `rift daemon <socket> [target]` serves the same handlers warm (~1ms/call).
         --agent (or RIFT_AGENT=1): single-line NDJSON diagnostics with loc/sym/have/need/fix.
         --fuel=N --mem=BYTES --sandbox --allow=fs:PATH / --allow=net:HOST --seed=N
 ENTRY: fn main() !IO: ...   run via `rift run main.rf`. Manifest rift.rf is valid RIFT (app:/target:/caps: as let-less key lines are roadmap; v0.1 uses rift.rf as a normal .rf file that is checked).

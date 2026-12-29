@@ -1049,5 +1049,94 @@ verify "async increments compose":
             self.assertIn("E170", r2.stderr)
 
 
+class TestDevMcp(unittest.TestCase):
+    """rift dev-mcp: coding tools over MCP stdio for any agent harness."""
+
+    SRC = """\
+fn add(a: u64, b: u64) -> u64:
+  ret a + b
+
+fn main() !IO:
+  print(add(1, 2))
+
+test "add works":
+  assert add(1, 2) == 3
+"""
+
+    def test_dev_mcp_session(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "app.rf")
+            with open(path, "w") as fh:
+                fh.write(self.SRC)
+            proc = subprocess.Popen(
+                [sys.executable, LAUNCHER, "dev-mcp", d],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+
+            def rpc(obj):
+                proc.stdin.write(json.dumps(obj) + "\n")
+                proc.stdin.flush()
+                return json.loads(proc.stdout.readline())
+
+            def call(name, args, i):
+                r = rpc({"jsonrpc": "2.0", "id": i, "method": "tools/call",
+                         "params": {"name": name, "arguments": args}})
+                return r["result"]
+
+            try:
+                init = rpc({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                            "params": {}})
+                self.assertEqual(init["result"]["serverInfo"]["name"], "rift-dev-mcp")
+                tools = rpc({"jsonrpc": "2.0", "id": 2,
+                             "method": "tools/list"})["result"]["tools"]
+                self.assertEqual([t["name"] for t in tools],
+                                 ["rift_map", "rift_slice", "rift_patch",
+                                  "rift_check", "rift_test"])
+                r = call("rift_map", {}, 3)
+                self.assertIn("fn add(a: u64, b: u64)", r["content"][0]["text"])
+                r = call("rift_slice", {"symbol": "add"}, 4)
+                self.assertIn("ret a + b", r["content"][0]["text"])
+                r = call("rift_check", {}, 5)
+                self.assertTrue(r["structuredContent"]["ok"])
+                # bad patch: rejected in memory, file untouched
+                r = call("rift_patch", {"symbol": "add", "replacement":
+                                        "fn add(a: u64, b: u64) -> u64:\n  ret a + \"x\"\n"}, 6)
+                sc = r["structuredContent"]
+                self.assertFalse(sc["ok"])
+                self.assertEqual(sc["diagnostics"][0]["id"], "E101")
+                with open(path) as fh:
+                    self.assertIn("ret a + b", fh.read())
+                # type-clean but wrong patch lands; test tool reports it
+                r = call("rift_patch", {"symbol": "add", "replacement":
+                                        "fn add(a: u64, b: u64) -> u64:\n  ret a + b + 100\n"}, 7)
+                self.assertTrue(r["structuredContent"]["ok"])
+                r = call("rift_test", {}, 8)
+                sc = r["structuredContent"]
+                self.assertFalse(sc["ok"])
+                self.assertEqual(sc["failures"][0]["id"], "E170")
+            finally:
+                proc.stdin.close()
+                proc.wait(timeout=10)
+            self.assertEqual(proc.returncode, 0)
+
+    def test_prop_req_parses_filters_and_formats(self):
+        src = """\
+fn first_plus(xs: [u64]) -> u64:
+  req xs.len() > 0
+  ret xs[0] + 1
+
+prop "first plus"(x: u64):
+  req x < 100
+  assert first_plus([x]) == x + 1
+"""
+        _p, _c, diags = compile_src(src)
+        self.assertEqual([d.id for d in diags], [])
+        self.assertEqual(format_source(src, "main"), src)
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "app.rf"), "w") as fh:
+                fh.write(src)
+            r = cli(["test", "app.rf"], cwd=d)
+            self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

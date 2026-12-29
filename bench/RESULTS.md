@@ -28,3 +28,14 @@ token-cost proxy (approx tokens = chars / 4).
 | edit -> NDJSON diagnosis (`patch --verify --agent`, bad edit) | 77.4 |
 | `rift run examples/hello.rf` (startup+run) | 79.4 |
 | `rift sandbox examples/hello.rf` (startup+run) | 80.3 |
+
+## Agent eval (tooling differential)
+
+`bench/agent_eval.py` runs the same scripted editor strategy on 6
+fix-it tasks through two toolings: RIFT (`map`/`slice`/`patch --verify`/
+agent-mode test, e.g. via `rift dev-mcp`) vs baseline whole-file reads
++ blind edits + human test output. Totals: **RIFT 2327 tokens / 42
+turns vs baseline 3770 tokens / 36 turns (1.62x fewer tokens)**,
+both 6/6 pass; wall-clock a wash (identical test subprocesses
+dominate). Full table + methodology: `bench/AGENT_EVAL.md`, raw data
+in `bench/agent_eval_results.json`.

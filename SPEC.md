@@ -215,6 +215,14 @@ patch|record|replay|mcp|spec|eval|migrate|import-py|import-ts`.
   `E090` guard; `--verify` Tier-0-checks the patched program before
   writing (NDJSON diagnosis + exit 1, file untouched, on error).
 - `mcp [--schema]` — `@tool` pub functions as MCP tools over stdio.
+- `dev-mcp [target]` — MCP server exposing the coding loop itself:
+  `rift_map`, `rift_slice`, `rift_patch` (verify-first: Tier-0 checked
+  in memory, written only when clean, else NDJSON diagnostics),
+  `rift_check`, `rift_test`. Any MCP-capable agent harness gets
+  map/slice context budgeting and verified edits without shelling out.
+- `daemon <socket> [target]` — the same handlers served by a
+  persistent warm process over a unix socket (newline JSON); per-call
+  latency ~1ms with no interpreter respawn or reindexing.
 - `spec --compact` — the bundled 1-file agent spec.
 - `eval '<expr>'` — one-shot expression evaluation.
 - `import-py`/`import-ts` — subset transpilers (unsupported constructs

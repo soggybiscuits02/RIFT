@@ -244,6 +244,10 @@ def format_item(it) -> str:
             if it.params:
                 params = "(" + ", ".join(_param_text(p) for p in it.params) + ")"
             lines.append(f'{pub}{it.kind} "{it.title or it.name}"{params}:')
+            for r in it.reqs:
+                lines.append(f"  req {format_expr(r, 2)}")
+            for e in it.enss:
+                lines.append(f"  ens {format_expr(e, 2)}")
             lines.extend(format_stmts(it.body, 2))
             return "\n".join(lines)
         generics = ""

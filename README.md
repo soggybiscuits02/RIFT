@@ -62,8 +62,13 @@ pip install .              # or install the `rift` console script
    with no solver. `rift check` ~3ms, tests ~2ms on the examples.
 3. **Adaptability.** Scripting (`rift eval`, single files) to
    services to sandboxed tools: `rift sandbox --fuel=N --mem=M`,
-   `@tool` → MCP servers, `record`/`replay` `.rlog` traces,
+   `@tool` → MCP servers (or `rift dev-mcp` exposes map/slice/
+   verified-patch/check/test to *any* harness), `record`/`replay`
+   `.rlog` traces,
    `import-py`/`import-ts` scaffolding — all in the one binary.
+   Head-to-head (scripted editors, 6 fix-it tasks): same passes,
+   **1.62x fewer tokens** with map/slice + verify-first patching
+   (`bench/AGENT_EVAL.md`).
 4. **Correctness by tiers.** Tier-0 interval/effect/taint checking
    (`E112` unproven bounds, `E201` missing effect, `E210` secret
    leak), Tier-1 shrinking prop-fuzz + bounded `verify`, Tier-2

@@ -1,0 +1,129 @@
+{
+  "tasks": [
+    {
+      "task": "bounds-e112",
+      "title": "Index into possibly-empty list (E112)",
+      "agent": "rift",
+      "pass": true,
+      "tokens": 415,
+      "turns": 7,
+      "wall_ms": 205.6
+    },
+    {
+      "task": "bounds-e112",
+      "title": "Index into possibly-empty list (E112)",
+      "agent": "baseline",
+      "pass": true,
+      "tokens": 631,
+      "turns": 6,
+      "wall_ms": 204.1
+    },
+    {
+      "task": "effect-e201",
+      "title": "Missing !FS effect on fs.read (E201)",
+      "agent": "rift",
+      "pass": true,
+      "tokens": 328,
+      "turns": 7,
+      "wall_ms": 230.6
+    },
+    {
+      "task": "effect-e201",
+      "title": "Missing !FS effect on fs.read (E201)",
+      "agent": "baseline",
+      "pass": true,
+      "tokens": 550,
+      "turns": 6,
+      "wall_ms": 200.6
+    },
+    {
+      "task": "race-e151",
+      "title": "Two par branches mutate one list (E151)",
+      "agent": "rift",
+      "pass": true,
+      "tokens": 428,
+      "turns": 7,
+      "wall_ms": 195.7
+    },
+    {
+      "task": "race-e151",
+      "title": "Two par branches mutate one list (E151)",
+      "agent": "baseline",
+      "pass": true,
+      "tokens": 719,
+      "turns": 6,
+      "wall_ms": 188.4
+    },
+    {
+      "task": "overflow-e152",
+      "title": "Unchecked u64 addition overflows (E152, runtime only)",
+      "agent": "rift",
+      "pass": true,
+      "tokens": 277,
+      "turns": 7,
+      "wall_ms": 224.6
+    },
+    {
+      "task": "overflow-e152",
+      "title": "Unchecked u64 addition overflows (E152, runtime only)",
+      "agent": "baseline",
+      "pass": true,
+      "tokens": 596,
+      "turns": 6,
+      "wall_ms": 277.9
+    },
+    {
+      "task": "derive-e103",
+      "title": "to_json() without @derive(Json) (E103)",
+      "agent": "rift",
+      "pass": true,
+      "tokens": 382,
+      "turns": 7,
+      "wall_ms": 242.9
+    },
+    {
+      "task": "derive-e103",
+      "title": "to_json() without @derive(Json) (E103)",
+      "agent": "baseline",
+      "pass": true,
+      "tokens": 590,
+      "turns": 6,
+      "wall_ms": 208.1
+    },
+    {
+      "task": "lockorder-e150",
+      "title": "Lock acquisition inverts @lvl order (E150)",
+      "agent": "rift",
+      "pass": true,
+      "tokens": 497,
+      "turns": 7,
+      "wall_ms": 251.4
+    },
+    {
+      "task": "lockorder-e150",
+      "title": "Lock acquisition inverts @lvl order (E150)",
+      "agent": "baseline",
+      "pass": true,
+      "tokens": 684,
+      "turns": 6,
+      "wall_ms": 196.0
+    }
+  ],
+  "totals": {
+    "rift": {
+      "pass": 6,
+      "tasks": 6,
+      "tokens": 2327,
+      "turns": 42,
+      "wall_ms": 1350.8
+    },
+    "baseline": {
+      "pass": 6,
+      "tasks": 6,
+      "tokens": 3770,
+      "turns": 36,
+      "wall_ms": 1275.1
+    }
+  },
+  "method": "scripted competent-editor agents; tokens=ceil(chars/4) of context crossings"
+}

@@ -228,13 +228,10 @@ class Parser:
         name = self.expect("Str", what="test name string").value
         params = self.parse_params() if self.at("LParen") else []
         self.expect("Colon", what="':' opening test body")
-        self.expect("Newline")
-        self.expect("Indent")
-        body = self.parse_block_stmts()
-        self.expect("Dedent")
+        body, reqs, enss = self.parse_fn_body()
         safe = "".join(c if c.isalnum() or c == "_" else "_" for c in name)
         return FnDef(name=f"test_{safe}", pub=pub, params=params, ret=None,
-                     effects=[], reqs=[], enss=[], body=body, attrs=attrs,
+                     effects=[], reqs=reqs, enss=enss, body=body, attrs=attrs,
                      span=sp, kind=kind, title=name)
 
     def parse_params(self) -> list:
