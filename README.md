@@ -121,7 +121,7 @@ pip install .              # or install the `rift` console script
 | Agent token economics | **Leads**: canonical form, `map`/`slice`/`patch`, NDJSON fixes — none of the three ship these |
 | Agent execution harness | **Leads**: `@tool` MCP, fuel/mem sandbox, `.rlog` replay built in |
 | Verification | Tier-0/1 working today; Tier-2 SMT opt-in (linear subset). Rattle's full proofs and Blood's model checker remain ahead on assurance depth |
-| Systems speed | Native (RIR -> C -> gcc) and WASI (zig cc) backends with locked cross-backend semantics and scalar-specialized codegen; bench/fib.rf best-of-5 incl. startup (2026-12-29 sandbox): interpreter 10993.8ms, native 5.6ms, WASI/Node 38.0ms (raw C ≈2ms). Rust/Blood still lead on raw native speed — see [BENCHMARKS.md](BENCHMARKS.md) for methodology + reproduction |
+| Systems speed | Native (RIR -> C -> gcc) and WASI (zig cc) backends with locked cross-backend semantics and scalar-specialized codegen; bench/fib.rf best-of-5 incl. startup (2026-12-29 sandbox): interpreter 10993.8ms, native 5.6ms, WASI/Node 38.0ms (raw C ≈2ms). Rust/Blood still lead on raw native speed — see [bench/RESULTS.md](bench/RESULTS.md) |
 | Feedback latency | ~3ms check / ~2ms test measured; content cache hits on unchanged items |
 
 See SPEC.md §10 for the explicit v0.1 limitations list.
@@ -145,14 +145,10 @@ python3 bench/bench.py                  # regenerate bench/RESULTS.md
 Layout: `src/rift/` (lexer, parser, checker, RIR, interpreter,
 runtime, store, fuzz, prove, mcp, devmcp, bindgen, ast_projection,
 cli), `examples/`, `tests/` (+ `tests/golden/` oracle), `bench/`.
-Engineering handbook for contributors and agents: [AGENTS.md](AGENTS.md).
+Guide for coding agents working in this repo: [AGENTS.md](AGENTS.md).
 The Rust crate mapping and roadmap are in
 [ARCHITECTURE.md](ARCHITECTURE.md) / [RUST_PORT.md](RUST_PORT.md).
 
 ## License
 
-MIT — see [LICENSE](LICENSE). Contributing:
-[CONTRIBUTING.md](CONTRIBUTING.md) ·
-[AGENTS.md](AGENTS.md) (engineering handbook) ·
-[SECURITY.md](SECURITY.md) (reporting + security model) ·
-[CHANGELOG.md](CHANGELOG.md).
+MIT — see [LICENSE](LICENSE).
