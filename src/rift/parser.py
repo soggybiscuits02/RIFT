@@ -643,6 +643,9 @@ class Parser:
 
     def parse_unary(self) -> Expr:
         t = self.peek()
+        if t.kind == "Question" and self.peek(1).kind == "Question" and self.peek(2).kind == "Question":
+            self.next(); self.next(); self.next()
+            return Expr("hole", t.span, None)
         if t.kind == "Minus":
             self.next()
             inner = self.parse_unary()

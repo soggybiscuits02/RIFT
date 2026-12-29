@@ -228,6 +228,7 @@ class Checker:
         self.cur_effect_end = 0
         self.generic_map: dict = {}
         self.held_locks: list = []          # static @lvl stack (Tier-0)
+        self.hole_expected = None
         self.cur_is_async = False
         self._await_stmt_ok = False
         self.mutex_levels: dict = {}        # Mutex() construction span.start -> level
@@ -529,6 +530,11 @@ class Checker:
             return
         allowed = set(ALL_EFFECTS) if decl.kind != "fn" else set(decl.effects)
         self.check_block(decl.body, env, allowed, sym)
+        if self.held_locks:
+            mx = max(self.held_locks)
+            self.diag("E154", sym, decl.span,
+                      f"lock held at fn exit ({len(self.held_locks)} @lvl({mx}) still held)",
+                      have=f"@lvl({mx}) held", need="unlock before return")
         # implicit void return
         if ret_ty != T_VOID and ret_ty[0] != "opt":
             pass  # missing ret reported only when body has no ret at all is
@@ -688,7 +694,11 @@ class Checker:
                 and getattr(st, "expr", None) is not None
                 and st.expr.kind == "await")
             if k == "let":
+                _prev_hole = self.hole_expected
+                if st.ty is not None:
+                    self.hole_expected = self.tyref_to_ty(st.ty, self.generic_map)
                 v = self.check_expr(st.expr, env, allowed)
+                self.hole_expected = _prev_hole
                 ann = None
                 if st.ty is not None:
                     ann = self.tyref_to_ty(st.ty, self.generic_map)
@@ -706,7 +716,10 @@ class Checker:
                 if st.expr is None:
                     self.unify(sym, T_VOID, self.cur_ret, st.span)
                 else:
+                    _prev_hole = self.hole_expected
+                    self.hole_expected = self.cur_ret
                     v = self.check_expr(st.expr, env, allowed)
+                    self.hole_expected = _prev_hole
                     if v.own == "~":
                         self.diag("E140", sym, st.span,
                                   "cannot return second-class ~T borrow",
@@ -1001,6 +1014,31 @@ class Checker:
             if inner.kind == "var":
                 return self.lookup_var(env, inner.value, inner.span, consume=False)
             return self.check_expr(inner, env, allowed, consume=False)
+        if k == "hole":
+            expected = self.hole_expected
+            exp_s = ty_str(self.resolve(expected)) if expected is not None else "?"
+            cands = []
+            for n in sorted(env):
+                if n.startswith("__"):
+                    continue
+                rt = self.resolve(env[n].ty)
+                if expected is None or rt == T_ANY or self.resolve(expected) == T_ANY or rt == self.resolve(expected):
+                    cands.append(f"{n}: {ty_str(rt)}")
+                if len(cands) >= 12:
+                    break
+            modname = self.cur_sym.split("::")[0]
+            for q in sorted(self.prog.fns):
+                if len(cands) >= 24:
+                    break
+                if not q.startswith(modname + "::"):
+                    continue
+                sig = self.prog.fns[q]
+                if expected is None or self.resolve(sig.ret) == T_ANY or self.resolve(expected) == T_ANY or self.resolve(sig.ret) == self.resolve(expected):
+                    cands.append(q)
+            self.diag("E183", self.cur_sym, sp,
+                      f"typed hole: expected {exp_s}, candidates: {', '.join(cands)}",
+                      have="???", need=exp_s)
+            return ValInfo.of(T_ANY)
         if k == "list":
             elem = self.fresh()
             taint = "public"
@@ -1386,6 +1424,23 @@ class Checker:
                 else:
                     self.held_locks.pop()
                 return ValInfo.of(T_VOID, taint=taint)
+            if method == "with_lock":
+                inverted = bool(self.held_locks) and level <= max(self.held_locks)
+                if inverted:
+                    self.diag("E150", self.cur_sym, sp,
+                              f"lock-order inversion: acquiring @lvl({level}) while holding @lvl({max(self.held_locks)})",
+                              have=f"@lvl({level})", need=f"@lvl(>{max(self.held_locks)})")
+                else:
+                    self.held_locks.append(level)
+                ret = T_VOID
+                for a in expr.items:
+                    av = self.check_expr(a, env, allowed)
+                    rt = self.resolve(av.ty)
+                    if rt[0] == "fn":
+                        ret = rt[2]
+                if not inverted and self.held_locks and self.held_locks[-1] == level:
+                    self.held_locks.pop()
+                return ValInfo.of(ret, taint=taint)
             if method == "get":
                 for a in expr.items:
                     self.check_expr(a, env, allowed)

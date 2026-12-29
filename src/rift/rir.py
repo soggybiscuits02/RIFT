@@ -775,6 +775,8 @@ class Lowerer:
             return self.const(fn, cur, expr.value, sp)
         if k == "none":
             return self.const(fn, cur, None, sp)
+        if k == "hole":
+            return self.const(fn, cur, None, sp)
         if k == "var":
             slot = env.get(expr.value)
             if slot is not None:
@@ -1024,6 +1026,24 @@ class Lowerer:
             dst = self.fresh_val(fn)
             self.emit(fn, cur, {"op": name, "dst": dst, "obj": obj, "span": sp})
             return dst
+        if kind == "method" and name == "with_lock":
+            obj = self.lower_expr(fn, cur, callee.a, env, sym)
+            if self._cur is not None:
+                cur = self._cur
+            lockdst = self.fresh_val(fn)
+            self.emit(fn, cur, {"op": "lock", "dst": lockdst, "obj": obj, "span": sp})
+            vreg = self.fresh_val(fn)
+            self.emit(fn, cur, {"op": "fieldget", "dst": vreg, "obj": obj, "field": "value", "span": sp})
+            fexpr = expr.items[0]
+            fv = self.lower_expr(fn, cur, fexpr, env, sym)
+            if self._cur is not None:
+                cur = self._cur
+            res = self.fresh_val(fn)
+            self.emit(fn, cur, {"op": "callval", "dst": res, "fn": fv, "args": [vreg], "propagate": False, "span": sp})
+            self.emit(fn, cur, {"op": "fieldset", "obj": obj, "field": "value", "val": res, "span": sp})
+            unlockdst = self.fresh_val(fn)
+            self.emit(fn, cur, {"op": "unlock", "dst": unlockdst, "obj": obj, "span": sp})
+            return res
         if kind == "method":
             obj = self.lower_expr(fn, cur, callee.a, env, sym)
             args = [self.lower_expr(fn, cur, a, env, sym) for a in expr.items]

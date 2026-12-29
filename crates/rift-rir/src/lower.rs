@@ -1702,6 +1702,9 @@ impl<'a> Lowerer<'a> {
             );
             return dst;
         }
+        if k == "hole" {
+            return self.const_(fn_, cur, Json::Null, Some(sp));
+        }
         if k == "lambda" {
             return self.lower_lambda(fn_, cur, expr, env, sym);
         }
@@ -2061,6 +2064,87 @@ impl<'a> Lowerer<'a> {
                 ]),
             );
             return dst;
+        }
+        if kind == "method" && name == "with_lock" {
+            let mut cur = cur;
+            let obj = self.lower_expr(fn_, cur, callee.a.as_ref().expect("with_lock obj"), env, sym, false);
+            if let Some(c) = self.cur {
+                cur = c;
+            }
+            let lockdst = self.fresh_val(fn_);
+            self.emit(
+                fn_,
+                cur,
+                inst(vec![
+                    ("op", jstr("lock")),
+                    ("dst", jint(lockdst)),
+                    ("obj", jint(obj)),
+                    ("span", span_json(sp)),
+                ]),
+            );
+            let vreg = self.fresh_val(fn_);
+            self.emit(
+                fn_,
+                cur,
+                inst(vec![
+                    ("op", jstr("fieldget")),
+                    ("dst", jint(vreg)),
+                    ("obj", jint(obj)),
+                    ("field", jstr("value")),
+                    ("span", span_json(sp)),
+                ]),
+            );
+            let fexpr = expr
+                .items
+                .iter()
+                .find_map(|it| {
+                    if let ExprItem::Expr(x) = it {
+                        Some(x)
+                    } else {
+                        None
+                    }
+                })
+                .expect("with_lock closure arg");
+            let fv = self.lower_expr(fn_, cur, fexpr, env, sym, false);
+            if let Some(c) = self.cur {
+                cur = c;
+            }
+            let res = self.fresh_val(fn_);
+            self.emit(
+                fn_,
+                cur,
+                inst(vec![
+                    ("op", jstr("callval")),
+                    ("dst", jint(res)),
+                    ("fn", jint(fv)),
+                    ("args", Json::Array(vec![jint(vreg)])),
+                    ("propagate", Json::Bool(false)),
+                    ("span", span_json(sp)),
+                ]),
+            );
+            self.emit(
+                fn_,
+                cur,
+                inst(vec![
+                    ("op", jstr("fieldset")),
+                    ("obj", jint(obj)),
+                    ("field", jstr("value")),
+                    ("val", jint(res)),
+                    ("span", span_json(sp)),
+                ]),
+            );
+            let unlockdst = self.fresh_val(fn_);
+            self.emit(
+                fn_,
+                cur,
+                inst(vec![
+                    ("op", jstr("unlock")),
+                    ("dst", jint(unlockdst)),
+                    ("obj", jint(obj)),
+                    ("span", span_json(sp)),
+                ]),
+            );
+            return res;
         }
         if kind == "method" {
             let obj = self.lower_expr(fn_, cur, callee.a.as_ref().expect("method obj"), env, sym, false);

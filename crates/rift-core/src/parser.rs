@@ -1172,6 +1172,19 @@ impl Parser {
 
     fn parse_unary(&mut self) -> PResult<Expr> {
         let t = self.peek().clone();
+        if t.kind == TokKind::Question
+            && self.peek_k(1).kind == TokKind::Question
+            && self.peek_k(2).kind == TokKind::Question
+        {
+            self.next_tok();
+            self.next_tok();
+            self.next_tok();
+            return Ok(Expr {
+                kind: "hole".to_string(),
+                span: t.span,
+                ..Default::default()
+            });
+        }
         if t.kind == TokKind::Minus {
             self.next_tok();
             let inner = self.parse_unary()?;
