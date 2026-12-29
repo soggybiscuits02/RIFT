@@ -110,7 +110,7 @@ These are interpreter numbers; the architecture's latency claims
 §10 and are **not** claimed for v0.1. Native codegen exists today:
 RIR -> C -> gcc (native) and the same C via `zig cc` (WASI) —
 `cgen.py`. Measured on `bench/fib.rf` (30 x fib(22), best of 5,
-this sandbox; see `bench/RESULTS.md` / `BENCHMARKS.md`): interpreter
+this sandbox; see `bench/RESULTS.md`): interpreter
 10993.8 ms, native 5.6 ms, WASI under Node 38.0 ms (scalar-specialized
 codegen; raw C ≈2 ms) — identical output on
 all three, and identical trap behaviour per SPEC.md
