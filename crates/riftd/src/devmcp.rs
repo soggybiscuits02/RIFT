@@ -139,6 +139,10 @@ pub fn dev_tools() -> Json {
                         ]),
                     ),
                     ("expect_hash", sdesc("Optional stale-edit guard (E090 on mismatch)")),
+                    (
+                        "lock_spec",
+                        obj(vec![("type", js("boolean")), ("default", Json::Bool(false))]),
+                    ),
                     ("target", s()),
                 ],
                 &["symbol", "replacement"],
@@ -157,6 +161,10 @@ pub fn dev_tools() -> Json {
                     ),
                     (
                         "include_slice",
+                        obj(vec![("type", js("boolean")), ("default", Json::Bool(false))]),
+                    ),
+                    (
+                        "lock_spec",
                         obj(vec![("type", js("boolean")), ("default", Json::Bool(false))]),
                     ),
                 ],
@@ -181,7 +189,7 @@ pub fn dev_tools() -> Json {
         tool(
             "rift_test",
             "Run test/prop/verify suites; returns summary + failures (with schedules for races).",
-            schema(vec![("target", s()), ("filter", s())], &[]),
+            schema(vec![("target", s()), ("filter", s()), ("blame", obj(vec![("type", js("boolean")), ("default", Json::Bool(false))]))], &[]),
         ),
     ])
 }
@@ -460,7 +468,7 @@ impl DevMcp {
         let target = self.target_of(args);
         let include_slice = arg_truthy(args, "include_slice");
         let symbol = arg_string(args, "symbol", "");
-        let loaded = match load_program(&target) {
+        let mut loaded = match load_program(&target) {
             Ok(l) => l,
             Err(LoadError::Failure(f)) => {
                 let diags_arr: Vec<Json> = if f.rows.len() >= 5 {
@@ -506,6 +514,13 @@ impl DevMcp {
                 return Ok(payload);
             }
         };
+        if arg_truthy(args, "lock_spec") {
+            let extra = rift_core::loader::spec_lock_diags(
+                &loaded.checker.prog,
+                &rift_core::loader::target_dir(&target),
+            );
+            loaded.diags.extend(extra);
+        }
         let out: Vec<Json> = loaded
             .diags
             .iter()
@@ -632,6 +647,7 @@ impl DevMcp {
             _ => None,
         };
         let verify = mode != "none";
+        let lock_spec = arg_truthy(args, "lock_spec");
         let auto_fix = arg_truthy(args, "auto_fix");
 
         enum Phase {
@@ -672,6 +688,54 @@ impl DevMcp {
                     ))));
                 }
             };
+            if lock_spec {
+                let dir = rift_core::loader::target_dir(&target);
+                if let Ok(cur) = load_program(&target) {
+                    let extra = rift_core::loader::spec_lock_diags(&cur.checker.prog, &dir);
+                    if let Some(d0) = extra.first() {
+                        let f = cur
+                            .file_for_module(d0.sym.split("::").next().unwrap_or(""))
+                            .unwrap_or("")
+                            .to_string();
+                        return Ok(Phase::Done(obj(vec![
+                            ("ok", Json::Bool(false)),
+                            (
+                                "diagnostics",
+                                Json::Array(vec![diag_obj("E092", &d0.msg, &f, d0.span)]),
+                            ),
+                        ])));
+                    }
+                }
+                if let Ok(f) = parse_source(&replacement, &item.module, &item.file) {
+                    let lock = rift_core::loader::read_spec_lock(&dir);
+                    for it in &f.items {
+                        if let rift_core::ast::Item::Fn(decl) = it {
+                            if decl.name == item.name {
+                                let h = rift_core::loader::spec_header_hash(decl);
+                                if let Some(old) = lock.get(&item.symbol) {
+                                    if *old != h {
+                                        return Ok(Phase::Done(obj(vec![
+                                            ("ok", Json::Bool(false)),
+                                            (
+                                                "diagnostics",
+                                                Json::Array(vec![diag_obj(
+                                                    "E092",
+                                                    &format!(
+                                                        "spec_locked: replacing '{}' would change its locked spec header",
+                                                        item.symbol
+                                                    ),
+                                                    &item.file,
+                                                    decl.span,
+                                                )]),
+                                            ),
+                                        ])));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             let snapshot = if verify { Some(store.snapshot()) } else { None };
             let rollback = |store: &mut ItemStore, snap: &Option<_>| {
                 if let Some(s) = snap.clone() {

@@ -39,6 +39,7 @@ struct Opts {
     target: String,
     agent: bool,
     blame: bool,
+    lock_spec: bool,
     sandbox: bool,
     fuel: Option<String>,
     mem: Option<String>,
@@ -58,6 +59,7 @@ fn parse_args() -> Opts {
         target: ".".to_string(),
         agent,
         blame: false,
+        lock_spec: false,
         sandbox: false,
         fuel: None,
         mem: None,
@@ -79,6 +81,7 @@ fn parse_args() -> Opts {
         match a.as_str() {
             "--agent" => o.agent = true,
             "--blame" => o.blame = true,
+            "--lock-spec" => o.lock_spec = true,
             "--sandbox" => o.sandbox = true,
             "--fuel" => o.fuel = Some(val(&mut i)),
             "--mem" => o.mem = Some(val(&mut i)),
@@ -130,9 +133,22 @@ fn cwd() -> String {
         .unwrap_or_else(|_| ".".to_string())
 }
 
-fn load_or_report(target: &str, agent: bool) -> LoadedProgram {
+fn load_or_report(target: &str, agent: bool, lock_spec: bool) -> LoadedProgram {
     match load_program(target) {
-        Ok(l) => l,
+        Ok(mut l) => {
+            if lock_spec {
+                let extra = rift_core::loader::spec_lock_diags(
+                    &l.checker.prog,
+                    &rift_core::loader::target_dir(target),
+                );
+                if !extra.is_empty() {
+                    l.diags.extend(extra);
+                    emit_diags(&l, agent);
+                    exit(1);
+                }
+            }
+            l
+        }
         Err(LoadError::Failure(lf)) => {
             for (f, code, line, col, msg) in &lf.rows {
                 if agent {
@@ -437,11 +453,11 @@ fn main() {
     let mode = o.mode.as_str();
     match mode {
         "test" => {
-            let mut loaded = load_or_report(&o.target, o.agent);
+            let mut loaded = load_or_report(&o.target, o.agent, o.lock_spec);
             exit(cmd_test(&mut loaded, &o));
         }
         "replay" => {
-            let loaded = load_or_report(&o.target, o.agent);
+            let loaded = load_or_report(&o.target, o.agent, o.lock_spec);
             if !loaded.diags.is_empty() {
                 emit_diags(&loaded, o.agent);
                 exit(1);
@@ -449,7 +465,7 @@ fn main() {
             exit(cmd_replay(&loaded, &o));
         }
         "record" => {
-            let loaded = load_or_report(&o.target, o.agent);
+            let loaded = load_or_report(&o.target, o.agent, o.lock_spec);
             if !loaded.diags.is_empty() {
                 emit_diags(&loaded, o.agent);
                 exit(1);
@@ -461,7 +477,7 @@ fn main() {
         }
         _ => {
             // run (and sandbox via --sandbox)
-            let loaded = load_or_report(&o.target, o.agent);
+            let loaded = load_or_report(&o.target, o.agent, o.lock_spec);
             if !loaded.diags.is_empty() {
                 emit_diags(&loaded, o.agent);
                 exit(1);
