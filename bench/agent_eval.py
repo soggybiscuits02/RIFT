@@ -1063,9 +1063,27 @@ def _start_daemon():
             env["PYTHONPATH"] = pkg_parent + (os.pathsep + pp if pp else "")
     except Exception:
         pass
-    proc = subprocess.Popen([sys.executable, LAUNCHER, "daemon", sock, "."],
-                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                            env=env)
+    riftd_bin = env.get("RIFT_DAEMON_BIN")
+    if riftd_bin:
+        # Rust daemon (RUST_PORT.md §5) in front, hidden Python daemon
+        # behind it for test/prove/mutate proxying (§5.3).
+        proxy_sock = os.path.join(d, "python-proxy.sock")
+        proxy = subprocess.Popen([sys.executable, LAUNCHER, "daemon", proxy_sock, "."],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                 env=env)
+        for _ in range(100):
+            if os.path.exists(proxy_sock):
+                break
+            time.sleep(0.05)
+        proc = subprocess.Popen([riftd_bin, "daemon", sock, ".",
+                                 "--python-sock", proxy_sock],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                env=env)
+        proc.proxy_proc = proxy
+    else:
+        proc = subprocess.Popen([sys.executable, LAUNCHER, "daemon", sock, "."],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                env=env)
     for _ in range(100):
         if os.path.exists(sock):
             break
@@ -1103,6 +1121,13 @@ def main():
             proc.wait(timeout=5)
         except Exception:
             proc.kill()
+        proxy = getattr(proc, "proxy_proc", None)
+        if proxy is not None:
+            proxy.terminate()
+            try:
+                proxy.wait(timeout=5)
+            except Exception:
+                proxy.kill()
 
     if not quick:
         for task in PY_TASKS:

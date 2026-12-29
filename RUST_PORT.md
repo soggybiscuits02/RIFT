@@ -9,10 +9,19 @@ sub-millisecond latency on multi-file projects, so agent loops stop
 paying interpreter startup (~80-200ms per CLI call today; ~1-15ms
 warm via the Python daemon) altogether.
 
-Status: **design only**. No Rust code exists yet; there is no
-rustc/cargo in the dev sandbox used so far (`command -v cargo` is
-empty — see `bench/AGENT_EVAL.md`). This document specifies the
-target architecture so the port is mechanical when it starts.
+Status: **M0–M3 implemented**. Std-only Rust workspace in `crates/`
+(zero external crates: BLAKE2b and JSON are in-tree, byte-identical
+to the Python oracle). `rift-core` covers lexer/parser/fmt/Tier-0
+checker/store/derive/loader with golden-corpus + differential-probe
+diagnostic parity; `riftd` serves the daemon socket and MCP stdio
+byte-compatibly, proxying `test`/`prove`/`mutate` to the Python
+daemon per §5.3. `bench/agent_eval.py` daemon track passes on
+`riftd` with identical pass/tokens/turns (select via env
+`RIFT_DAEMON_BIN`). A toolchain is installable in the dev sandbox
+via `scripts/install-rust.sh` (rustc/cargo 1.88.0; falls back to
+npm-assembled components when rustup is unreachable). M4 (RIR
+lowering + interpreter + cgen parity, §6) is deferred: Python
+remains the backend oracle.
 
 ## 1. Principles
 
