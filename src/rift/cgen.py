@@ -1819,6 +1819,9 @@ class CGen:
             if inst.get("min_len"):
                 L.append(f"    if (({src}->tag == T_STR || {src}->tag == T_LIST) && {src}->len < {inst['min_len']})"
                          f" trap_now(\"E112\", \"refined type violated at runtime\", {sym});")
+        elif op == "resultunwrap":
+            self.errors.append(f"resultunwrap in {qname}")
+            L.append(f"    v{dst} = mk_none();")
         elif op == "closure":
             self.errors.append(f"closure/lambda in {qname}")
             L.append(f"    v{dst} = mk_none();")

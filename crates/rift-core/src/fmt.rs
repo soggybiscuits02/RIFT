@@ -113,6 +113,21 @@ fn expr_text(e: &Expr, ind: usize) -> String {
     let k = e.kind.as_str();
     match k {
         "hole" => "???".to_string(),
+        "setlit" => {
+            let parts: Vec<String> = e
+                .items
+                .iter()
+                .filter_map(|it| {
+                    if let ExprItem::Expr(x) = it {
+                        Some(format_expr(x, ind, 0))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            format!("{{{}}}", parts.join(", "))
+        }
+        "try" => format!("try {}", expr_or_none_ctx(&e.a, ind, 8)),
         "int" => match &e.value {
             ExprValue::Int(i) => i.to_string(),
             _ => "None".to_string(),

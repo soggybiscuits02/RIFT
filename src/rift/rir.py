@@ -31,6 +31,7 @@ class Lowerer:
     def __init__(self, prog, checker):
         self._cur = None
         self._async = None
+        self._presult = False
         self.prog = prog
         self.checker = checker
         self.fns: dict = {}          # qname -> RirFn dict
@@ -802,6 +803,15 @@ class Lowerer:
             elems = [self.lower_expr(fn, cur, it, env, sym) for it in expr.items]
             self.emit(fn, cur, {"op": "listlit", "dst": dst, "elems": elems, "span": sp})
             return dst
+        if k == "setlit":
+            dst = self.alloc(fn, cur, 64 + 32 * len(expr.items), "arc", sp)
+            tru = self.const(fn, cur, True, sp)
+            pairs = []
+            for x in expr.items:
+                kv = self.lower_expr(fn, cur, x, env, sym)
+                pairs.append([kv, tru])
+            self.emit(fn, cur, {"op": "dictlit", "dst": dst, "pairs": pairs, "span": sp})
+            return dst
         if k == "dict":
             dst = self.alloc(fn, cur, 64 + 32 * len(expr.items), "arc", sp)
             pairs = []
@@ -843,6 +853,16 @@ class Lowerer:
             dst = self.fresh_val(fn)
             self.emit(fn, cur, {"op": "range", "dst": dst, "lo": lo, "hi": hi,
                                 "incl": expr.value == "..=", "span": sp})
+            return dst
+        if k == "try":
+            saved_presult = getattr(self, "_presult", False)
+            self._presult = True
+            v = self.lower_expr(fn, cur, expr.a, env, sym, propagate=True)
+            self._presult = saved_presult
+            if self._cur is not None:
+                cur = self._cur
+            dst = self.fresh_val(fn)
+            self.emit(fn, cur, {"op": "resultunwrap", "dst": dst, "src": v, "span": sp})
             return dst
         if k == "opt":
             inner = expr.a
@@ -1056,19 +1076,19 @@ class Lowerer:
             args = [self.lower_expr(fn, cur, a, env, sym) for a in expr.items]
             dst = self.fresh_val(fn)
             self.emit(fn, cur, {"op": "callval", "dst": dst, "fn": fv, "args": args,
-                                "propagate": propagate, "span": sp})
+                                "propagate": propagate, "presult": self._presult, "span": sp})
             return dst
         if kind == "value_expr":
             fv = self.lower_expr(fn, cur, callee, env, sym)
             args = [self.lower_expr(fn, cur, a, env, sym) for a in expr.items]
             dst = self.fresh_val(fn)
             self.emit(fn, cur, {"op": "callval", "dst": dst, "fn": fv, "args": args,
-                                "propagate": propagate, "span": sp})
+                                "propagate": propagate, "presult": self._presult, "span": sp})
             return dst
         args = [self.lower_expr(fn, cur, a, env, sym) for a in expr.items]
         dst = self.fresh_val(fn)
         self.emit(fn, cur, {"op": "call", "dst": dst, "callee": name, "args": args,
-                            "typeargs": list(expr.args), "propagate": propagate,
+                            "typeargs": list(expr.args), "propagate": propagate, "presult": self._presult,
                             "span": sp})
         return dst
 

@@ -662,6 +662,10 @@ class Parser:
             self.next()
             inner = self.parse_unary()
             return Expr("unop", t.span, "!", a=inner)
+        if t.kind == "Ident" and t.value == "try":
+            self.next()
+            inner = self.parse_unary()
+            return Expr("try", t.span, None, a=inner)
         if t.kind == "KwMatch":
             # match used as an expression: wrap as stmt-kind expr node
             stmt = self.parse_match_stmt()
@@ -778,19 +782,26 @@ class Parser:
             return Expr("list", t.span, None, items=items)
         if t.kind == "LBrace":
             self.next()
-            pairs = []
-            if not self.at("RBrace"):
-                while True:
+            if self.at("RBrace"):
+                self.next()
+                return Expr("dict", t.span, None, items=[])
+            first = self.parse_expr()
+            if self.eat("Colon"):
+                pairs = []
+                v = self.parse_expr()
+                pairs.append((first, v))
+                while not self.eat("RBrace"):
+                    self.expect("Comma")
                     k = self.parse_expr()
                     self.expect("Colon")
                     v = self.parse_expr()
                     pairs.append((k, v))
-                    if self.eat("RBrace"):
-                        break
-                    self.expect("Comma")
-            else:
-                self.next()
-            return Expr("dict", t.span, None, items=pairs)
+                return Expr("dict", t.span, None, items=pairs)
+            items = [first]
+            while not self.eat("RBrace"):
+                self.expect("Comma")
+                items.append(self.parse_expr())
+            return Expr("setlit", t.span, None, items=items)
         if t.kind == "Pipe":
             # lambda |a, b| expr   (also |a| and ||)
             self.next()

@@ -85,8 +85,8 @@ enum FrameStep {
 
 // ------------------------------------------------------------------ frames
 enum Pending {
-    Call { dst: i64, propagate: bool, caller_sym: String, desc: String },
-    CallVal { dst: i64, propagate: bool, desc: String },
+    Call { dst: i64, propagate: bool, presult: bool, caller_sym: String, desc: String },
+    CallVal { dst: i64, propagate: bool, presult: bool, desc: String },
     Poll { dst: i64, ready: i64 },
     Await { dst: i64 },
     Par { join: i64 },
@@ -129,6 +129,7 @@ struct CallValueFrame {
     sym: String,
     #[allow(dead_code)]
     propagate: bool,
+    presult: bool,
     sync: bool,
     started: bool,
     child: Option<DoneVal>,
@@ -414,6 +415,7 @@ impl<'a> Machine<'a> {
                 args,
                 sym: sym.clone(),
                 propagate: false,
+                presult: false,
                 sync: true,
                 started: false,
                 child: None,
@@ -517,6 +519,7 @@ impl<'a> Machine<'a> {
             args,
             sym: sym.to_string(),
             propagate: false,
+            presult: false,
             sync: true,
             started: false,
             child: None,
@@ -643,13 +646,20 @@ fn unwind(m: &mut Machine, stack: &mut Vec<Frame>, mut frame: Frame, mut trap: R
             }
             _ => {}
         }
+        let presult = trap.fallible
+            && matches!(&frame, Frame::Exec(e) if matches!(&e.pending, Some(Pending::Call{presult:true,..}) | Some(Pending::CallVal{presult:true,..})));
         let convert = trap.fallible
             && matches!(&frame, Frame::Exec(e) if matches!(&e.pending, Some(Pending::Call{propagate:true,..}) | Some(Pending::CallVal{propagate:true,..})));
         apply_pop_hook(m, &mut frame);
-        if convert {
+        if convert || presult {
+            let val = if presult {
+                crate::val::result_err_value(&trap.code, &trap.msg)
+            } else {
+                Value::None
+            };
             return match stack.last_mut() {
                 Some(parent) => {
-                    frame_set_child(parent, DoneVal::Val(Value::None));
+                    frame_set_child(parent, DoneVal::Val(val));
                     Unwind::Converted
                 }
                 None => Unwind::DoneRoot,
@@ -1128,6 +1138,7 @@ enum InstFlow {
     YieldAfter(YieldEv),
     ChildPushed,
     FrameDoneNone,
+    FrameDoneVal(Value),
 }
 
 fn exec_step(m: &mut Machine, e: &mut ExecFrame, children: &mut Vec<Frame>) -> TResult<FrameStep> {
@@ -1212,6 +1223,9 @@ fn exec_step(m: &mut Machine, e: &mut ExecFrame, children: &mut Vec<Frame>) -> T
                 InstFlow::ChildPushed => return Ok(FrameStep::Continue),
                 InstFlow::FrameDoneNone => {
                     return Ok(FrameStep::Done(DoneVal::Val(Value::None)))
+                }
+                InstFlow::FrameDoneVal(v) => {
+                    return Ok(FrameStep::Done(DoneVal::Val(v)))
                 }
             }
         }
@@ -1460,6 +1474,20 @@ fn exec_inst(
             let end = if ibool(inst, "incl") { hi + 1 } else { hi };
             e.set_reg(dst, Value::Range(lo, end));
         }
+        "resultunwrap" => {
+            let v = e.opt_reg(inst, "src");
+            match crate::val::as_result(&v) {
+                Some((true, payload)) => {
+                    e.set_reg(dst, payload);
+                }
+                Some((false, _)) => {
+                    return Ok(InstFlow::FrameDoneVal(v));
+                }
+                None => {
+                    e.set_reg(dst, v);
+                }
+            }
+        }
         "optprop" => {
             let v = e.opt_reg(inst, "src");
             if v.is_none() {
@@ -1543,9 +1571,11 @@ fn exec_inst(
                 })
                 .collect();
             let propagate = ibool(inst, "propagate");
+            let presult = ibool(inst, "presult");
             e.pending = Some(Pending::Call {
                 dst,
                 propagate,
+                presult,
                 caller_sym: sym.clone(),
                 desc: format!("call:{}", callee),
             });
@@ -1557,7 +1587,7 @@ fn exec_inst(
             }
             if let Some(rest) = callee.strip_prefix("std::") {
                 let rest = rest.to_string();
-                return finish_builtin_call(m, e, &rest, &args_v, &typeargs, &sym, propagate, dst);
+                return finish_builtin_call(m, e, &rest, &args_v, &typeargs, &sym, propagate, presult, dst);
             }
             if !callee.is_empty() {
                 let short = callee.rsplit('.').next().unwrap_or(&callee).to_string();
@@ -1569,15 +1599,17 @@ fn exec_inst(
                     }
                 }
             }
-            return finish_builtin_call(m, e, &callee, &args_v, &typeargs, &sym, propagate, dst);
+            return finish_builtin_call(m, e, &callee, &args_v, &typeargs, &sym, propagate, presult, dst);
         }
         "callval" => {
             let fv = e.opt_reg(inst, "fn");
             let args_v: Vec<Value> = i64s(inst, "args").iter().map(|id| e.reg(*id)).collect();
             let propagate = ibool(inst, "propagate");
+            let presult = ibool(inst, "presult");
             e.pending = Some(Pending::CallVal {
                 dst,
                 propagate,
+                presult,
                 desc: "callval".to_string(),
             });
             children.push(Frame::CallValue(Box::new(CallValueFrame {
@@ -1585,6 +1617,7 @@ fn exec_inst(
                 args: args_v,
                 sym: sym.clone(),
                 propagate,
+                presult,
                 sync: false,
                 started: false,
                 child: None,
@@ -1822,6 +1855,7 @@ fn finish_builtin_call(
     typeargs: &[String],
     sym: &str,
     propagate: bool,
+    presult: bool,
     dst: i64,
 ) -> TResult<InstFlow> {
     match m.call_builtin(name, args_v, typeargs, sym) {
@@ -1835,6 +1869,11 @@ fn finish_builtin_call(
         Err(mut t) => {
             if t.sym.is_empty() {
                 t.sym = sym.to_string();
+            }
+            if presult && t.fallible {
+                e.pending = None;
+                e.set_reg(dst, crate::val::result_err_value(&t.code, &t.msg));
+                return Ok(InstFlow::Next);
             }
             if propagate && t.fallible {
                 e.pending = None;
@@ -2104,6 +2143,30 @@ impl<'a> Machine<'a> {
     }
 
     fn index_get(&self, arr: &Value, idx: &Value, elided: bool, sym: &str) -> TResult<Value> {
+        if let Value::Dict(rc) = arr {
+            let found = rc
+                .borrow()
+                .iter()
+                .find(|(k, _)| crate::val::py_eq(k, idx))
+                .map(|(_, v)| v.clone());
+            return match found {
+                Some(v) => Ok(v),
+                None => {
+                    if elided {
+                        Ok(Value::None)
+                    } else {
+                        Err(RiftTrap::new(
+                            "E150",
+                            format!(
+                                "key not found: {}",
+                                crate::val::py_repr(idx)
+                            ),
+                            sym,
+                        ))
+                    }
+                }
+            };
+        }
         let i = match py_int(idx) {
             Ok(i) => i,
             Err(_) => {
@@ -2248,6 +2311,54 @@ impl<'a> Machine<'a> {
                 let elems = py_iter(obj).map_err(|e| RiftTrap::new("E153", e, sym))?;
                 Ok(Value::list_new(elems))
             }
+            "insert" => {
+                if let Value::Dict(rc) = obj {
+                    let key = args.first().cloned().unwrap_or(Value::None);
+                    let val = if args.len() > 1 {
+                        args[1].clone()
+                    } else {
+                        Value::Bool(true)
+                    };
+                    let existed = rc.borrow().iter().any(|(k, _)| crate::val::py_eq(k, &key));
+                    dset(&mut rc.borrow_mut(), key, val);
+                    Ok(Value::Bool(!existed))
+                } else {
+                    Err(e153("insert on non-dict".to_string()))
+                }
+            }
+            "remove" => {
+                if let Value::Dict(rc) = obj {
+                    let key = args.first().cloned().unwrap_or(Value::None);
+                    let mut b = rc.borrow_mut();
+                    let before = b.len();
+                    b.retain(|(k, _)| !crate::val::py_eq(k, &key));
+                    Ok(Value::Bool(b.len() != before))
+                } else {
+                    Err(e153("remove on non-dict".to_string()))
+                }
+            }
+            "is_ok" => {
+                match crate::val::as_result(obj) {
+                    Some((true, _)) => Ok(Value::Bool(true)),
+                    Some((false, _)) => Ok(Value::Bool(false)),
+                    None => Err(e153("is_ok on non-Result".to_string())),
+                }
+            }
+            "is_err" => {
+                match crate::val::as_result(obj) {
+                    Some((true, _)) => Ok(Value::Bool(false)),
+                    Some((false, _)) => Ok(Value::Bool(true)),
+                    None => Err(e153("is_err on non-Result".to_string())),
+                }
+            }
+            "unwrap_or" => {
+                let dflt = args.first().cloned().unwrap_or(Value::None);
+                match crate::val::as_result(obj) {
+                    Some((true, v)) => Ok(v),
+                    Some((false, _)) => Ok(dflt),
+                    None => Err(e153("unwrap_or on non-Result".to_string())),
+                }
+            }
             "contains" => {
                 if args.is_empty() {
                     Ok(Value::Bool(false))
@@ -2368,6 +2479,16 @@ impl<'a> Machine<'a> {
         typeargs: &[String],
         sym: &str,
     ) -> TResult<Value> {
+        if name == "Ok" {
+            return Ok(crate::val::result_ok_value(
+                args.first().cloned().unwrap_or(Value::None),
+            ));
+        }
+        if name == "Err" {
+            return Ok(crate::val::result_err_of(
+                args.first().cloned().unwrap_or(Value::None),
+            ));
+        }
         match self.builtin(name, args, typeargs, sym) {
             Ok(v) => Ok(v),
             Err(mut t) => {
