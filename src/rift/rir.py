@@ -53,6 +53,11 @@ class Lowerer:
         return v
 
     def emit(self, fn, cur, inst):
+        # Stale-cursor guard: a block with a terminator is complete;
+        # instructions meant for the continuation belong in _cur.
+        _blk = fn["blocks"].get(str(cur))
+        if _blk is not None and _blk.get("term") is not None and self._cur is not None:
+            cur = self._cur
         inst = dict(inst)
         sp = inst.get("span")
         if sp is not None and not isinstance(sp, list):
@@ -526,6 +531,8 @@ class Lowerer:
         if k == "match":
             merge_bb, res_slot = self.lower_match(fn, cur, expr.a, expr.items, env, sym, want_value=True)
             return self.load_slot(fn, merge_bb, res_slot, sp)
+        if k == "par":
+            return self.lower_par(fn, cur, expr, env, sym)
         if k == "call":
             return self.lower_call(fn, cur, expr, env, sym, propagate)
         return self.const(fn, cur, None, sp)
@@ -592,9 +599,53 @@ class Lowerer:
         s = self.prog.fns.get(f"std::{dotted}")
         return s and f"std::{dotted}" or None
 
+    def lower_par(self, fn, cur, expr, env, sym):
+        """par [b0, b1, ...] -> entry -(parbegin)-> b0 -> b1 -> ... -> join.
+
+        Each branch is its own block range, ends by storing its value
+        into a result slot and jumping to the next branch (or join).
+        Sequential execution (native, default interp) just flows
+        through; the interp scheduler instead interleaves the ranges.
+        """
+        sp = expr.span
+        if self._cur is not None:
+            cur = self._cur
+        join_bb = self.new_block(fn)
+        entries = [self.new_block(fn) for _ in expr.items]
+        result_slots = [self.fresh_slot(fn, f"__par{i}", "arc")
+                        for i in range(len(expr.items))]
+        begin = self.emit(fn, cur, {"op": "parbegin", "tasks": [], "join": join_bb,
+                                    "span": sp})
+        begin["tasks"] = [{"entry": bb, "slot": slot}
+                          for bb, slot in zip(entries, result_slots)]
+        if entries:
+            self.set_term(fn, cur, {"kind": "jump", "to": entries[0]})
+        for i, branch in enumerate(expr.items):
+            self._cur = entries[i]
+            val = self.lower_expr(fn, entries[i], branch, env, sym)
+            end_bb = self._cur if self._cur is not None else entries[i]
+            self.store_slot(fn, end_bb, result_slots[i], val, sp)
+            nxt = entries[i + 1] if i + 1 < len(entries) else join_bb
+            if fn["blocks"][str(end_bb)]["term"] is None:
+                self.set_term(fn, end_bb, {"kind": "jump", "to": nxt})
+        self._cur = join_bb
+        dst = self.fresh_val(fn)
+        self.emit(fn, join_bb, {"op": "parjoin", "dst": dst,
+                                "slots": list(result_slots), "span": sp})
+        return dst
+
     def lower_call(self, fn, cur, expr, env, sym, propagate=False):
         sp = expr.span
         callee = expr.a
+        # Mutex(v) construction (level recorded by the checker)
+        if callee.kind == "var" and callee.value == "Mutex" and callee.value not in env:
+            v = self.lower_expr(fn, cur, expr.items[0], env, sym) if expr.items \
+                else self.const(fn, cur, None, sp)
+            dst = self.fresh_val(fn)
+            level = self.checker.mutex_levels.get(sp.start, 0) if self.checker else 0
+            self.emit(fn, cur, {"op": "mutexnew", "dst": dst, "val": v,
+                                "level": int(level), "span": sp})
+            return dst
         # Some(x) is the identity on values (Opt = raw value | None)
         if callee.kind == "var" and callee.value == "Some":
             if expr.items:
@@ -611,6 +662,11 @@ class Lowerer:
                 fvals.append([fname, v])
             self.emit(fn, cur, {"op": "structlit", "dst": dst, "type": name,
                                 "fields": fvals, "span": sp})
+            return dst
+        if kind == "method" and name in ("lock", "unlock"):
+            obj = self.lower_expr(fn, cur, callee.a, env, sym)
+            dst = self.fresh_val(fn)
+            self.emit(fn, cur, {"op": name, "dst": dst, "obj": obj, "span": sp})
             return dst
         if kind == "method":
             obj = self.lower_expr(fn, cur, callee.a, env, sym)

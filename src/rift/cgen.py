@@ -976,6 +976,28 @@ class CGen:
             idx = {"FS": 0, "Net": 1}.get(cap)
             if idx is not None:
                 L.append(f"    mock_pop({idx});")
+        elif op == "mutexnew":
+            L.append(f"    {{ Val *__vals[] = {{v{inst.get('val')}, mk_bool(0), mk_int({int(inst.get('level', 0))})}};"
+                     f" char *__names[] = {{(char*)\"value\", (char*)\"locked\", (char*)\"level\"}};"
+                     f" v{dst} = mk_struct(\"Mutex\", __names, __vals, 3); }}")
+        elif op == "lock":
+            L.append(f"    {{ Val *__m = v{inst['obj']};"
+                     f" if (!__m || __m->tag != T_STRUCT) trap_now(\"E166\", \"lock of non-mutex value\", {sym});"
+                     f" Val *__l = field_get(__m, \"locked\", {sym});"
+                     f" if (__l && __l->i) trap_now(\"E166\", \"mutex already locked (deadlock)\", {sym});"
+                     f" field_set(__m, \"locked\", mk_bool(1), {sym}); v{dst} = mk_none(); }}")
+        elif op == "unlock":
+            L.append(f"    {{ Val *__m = v{inst['obj']};"
+                     f" if (!__m || __m->tag != T_STRUCT) trap_now(\"E166\", \"unlock of non-mutex value\", {sym});"
+                     f" Val *__l = field_get(__m, \"locked\", {sym});"
+                     f" if (!__l || !__l->i) trap_now(\"E166\", \"unlock of unlocked mutex\", {sym});"
+                     f" field_set(__m, \"locked\", mk_bool(0), {sym}); v{dst} = mk_none(); }}")
+        elif op == "parbegin":
+            L.append("    /* parbegin: branches execute sequentially in branch order on native/WASI */")
+        elif op == "parjoin":
+            pushes = "".join(f" list_push(__l, slot_{sanitize(s)});"
+                             for s in inst.get("slots", []))
+            L.append(f"    {{ Val *__l = mk_list(NULL, 0);{pushes} v{dst} = __l; }}")
         elif op == "call":
             L.extend(self._call(qname, inst, sym))
         elif op == "callval":
@@ -1090,7 +1112,11 @@ class CGen:
         if method == "values":
             return [f"    v{dst} = mk_list({obj}->elems, {obj}->len);"]
         if method == "get":
+            if not args:
+                return [f"    v{dst} = field_get({obj}, \"value\", {sym});"]
             return [f"    v{dst} = mk_none();"]
+        if method == "set":
+            return [f"    field_set({obj}, \"value\", {args[0]}, {sym}); v{dst} = mk_none();"]
         if method == "join":
             return [f"    {{ char *__acc = (char*)malloc(8192); *__acc = 0; size_t __o = 0;"
                     f" for (long k = 0; k < {obj}->len; k++) {{ char __b[1024]; fmt_val({obj}->elems[k], __b, sizeof(__b));"

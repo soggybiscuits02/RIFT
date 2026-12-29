@@ -712,7 +712,7 @@ class Parser:
                 texts.append("".join(cur).strip())
                 cur = []
                 continue
-            cur.append(t.value if t.value is not None else t.kind)
+            cur.append(str(t.value) if t.value is not None else t.kind)
         return texts
 
     def parse_call_args(self) -> list:
@@ -806,6 +806,20 @@ class Parser:
                 return Expr("bool", t.span, False)
             if word == "None":
                 return Expr("none", t.span, None)
+            if word == "par" and self.at("LBracket"):
+                # par [expr, ...] — deterministic parallel branches;
+                # result is the list of branch values in branch order.
+                self.next()
+                branches = []
+                if not self.at("RBracket"):
+                    while True:
+                        branches.append(self.parse_expr())
+                        if self.eat("RBracket"):
+                            break
+                        self.expect("Comma", what="',' between par branches")
+                else:
+                    self.next()
+                return Expr("par", t.span, None, items=branches)
             if word == "old" and self.at("LParen"):
                 # old(x) in ens: bound by the contract evaluator
                 args = self.parse_call_args()

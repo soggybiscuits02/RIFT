@@ -25,6 +25,19 @@ CAP_EFFECT = {"fs": "FS", "net": "Net", "http": "Net", "clock": "Clock",
 DERIVE_METHOD_SUFFIX = {"eq": "eq", "equals": "eq", "hash": "hash",
                         "to_json": "to_json", "to_cli": "to_cli"}
 
+# RIR ops that are preemption points for the cooperative par scheduler
+_SCHED_OPS = {"call", "callval", "method", "lock", "unlock", "fueltick",
+              "indexget", "indexset", "fieldget", "fieldset", "len"}
+
+
+def _sched_desc(inst):
+    op = inst.get("op")
+    if op == "call":
+        return f"call:{inst.get('callee')}"
+    if op == "method":
+        return f"method:{inst.get('method')}"
+    return str(op)
+
 
 class _ReturnNone(Exception):
     pass
@@ -37,6 +50,9 @@ class Machine:
         self.ctx = ctx or Ctx()
         self.enforce_contracts = enforce_contracts
         self.depth = 0
+        self.sched_choices = None   # scripted task choices (verify exploration)
+        self.sched_record = []      # [{task, runnable, event}] decisions of last run
+        self._cur_task = None       # task id currently being stepped by _sched_par
 
     # ------------------------------------------------------------ entry
     def call(self, symbol: str, args: list):
@@ -69,7 +85,19 @@ class Machine:
             eval_contract(e, env2, q, "ens")
         return result
 
-    def execute(self, fn: dict, args: list, captures: dict = None):
+    def execute(self, fn, args, captures=None):
+        gen = self.execute_gen(fn, args, captures)
+        try:
+            while True:
+                next(gen)
+        except StopIteration as stop:
+            return stop.value
+
+    def execute_gen(self, fn, args, captures=None):
+        """Generator form of execute: yields ("sched", desc) at RIR
+        scheduling points (also inside callees, via yield-from) so the
+        cooperative par scheduler can preempt at any call/lock/cap op.
+        Returns the function value via StopIteration.value."""
         ctx = self.ctx
         sym = fn.get("symbol", "?")
         if self.depth > MAX_DEPTH:
@@ -80,160 +108,301 @@ class Machine:
             slots: dict = dict(captures or {})
             for slot, v in zip(fn.get("param_slots", []), args):
                 slots[slot] = v
-            sizes = {int(k): v for k, v in fn.get("val_sizes", {}).items()}
-            freed: set = set()
-            blocks = fn["blocks"]
-            bid = fn.get("entry", 0)
+            result = yield from self._exec_gen(fn, regs, slots, sym, fn.get("entry", 0))
+            return result
+        finally:
+            self.depth -= 1
+
+    # ------------------------------------------------------------ scheduler
+    def _sched_active(self):
+        return self.sched_choices is not None or self.ctx.trace_mode != 0
+
+    def _choose_task(self, runnable, step):
+        ctx = self.ctx
+        if ctx.trace_mode == 2 and ctx.replay_log:
+            i = ctx.replay_idx
+            while i < len(ctx.replay_log):
+                entry = ctx.replay_log[i]
+                if entry.get("eff") == "@sched":
+                    ctx.replay_idx = i + 1
+                    t = entry.get("task")
+                    return t if t in runnable else runnable[0]
+                i += 1
+            return runnable[0]
+        if self.sched_choices is not None:
+            if step < len(self.sched_choices) and self.sched_choices[step] in runnable:
+                return self.sched_choices[step]
+            return runnable[0]
+        if ctx.trace_mode == 1:
+            t = runnable[step % len(runnable)]
+            ctx.trace.append({"eff": "@sched", "op": "switch", "task": t, "result": t})
+            return t
+        return runnable[0]
+
+    def _sched_par(self, fn, regs, slots, sym, inst):
+        """Cooperatively run par branch block-ranges sharing regs/slots.
+
+        Default (run/test): sequential branch order, matching native.
+        Record (.rlog trace_mode=1): round-robin, choices appended to
+        the trace.  Replay (trace_mode=2): choices consumed from the
+        log.  Verify exploration: sched_choices scripts the picks and
+        sched_record captures every decision for DFS branching.
+        Contended locks block (wait events); any unlock wakes waiters
+        (the lock op re-checks).  All-blocked is a deadlock (E166).
+        """
+        tasks = inst.get("tasks", [])
+        if not tasks:
+            return
+        entries = [t["entry"] for t in tasks]
+        join = inst.get("join")
+        # Each branch gen stops at the *next* branch entry (its fall-
+        # through terminator) or at the join block for the last branch.
+        gens = [self._exec_gen(fn, regs, slots, sym, t["entry"],
+                               frozenset({entries[i + 1] if i + 1 < len(entries) else join}))
+                for i, t in enumerate(tasks)]
+        if not self._sched_active():
+            for g in gens:
+                try:
+                    while True:
+                        next(g)
+                except StopIteration:
+                    pass
+            return
+        unfinished = list(range(len(tasks)))
+        blocked: dict = {}
+        last_ev: dict = {}
+        step = 0
+        while unfinished:
+            runnable = [t for t in unfinished if t not in blocked]
+            if not runnable:
+                raise RiftTrap("E166", "deadlock: all par branches blocked on locks", sym,
+                               detail={"deadlock": sorted(blocked)})
+            tid = self._choose_task(runnable, step)
+            self.sched_record.append({"task": tid, "runnable": list(runnable),
+                                      "event": last_ev.get(tid)})
+            prev_task = self._cur_task
+            self._cur_task = tid
             try:
-                while True:
-                    blk = blocks.get(str(bid))
-                    if blk is None:
-                        raise RiftTrap("E199", f"missing block {bid}", sym)
-                    for inst in blk["insts"]:
-                        op = inst.get("op")
-                        if op == "fueltick":
-                            ctx.charge_fuel(inst.get("cost", 1), sym)
-                        elif op == "const":
-                            v = inst.get("val")
-                            if isinstance(v, list) and len(v) == 2 and v[0] == "__enum__":
-                                v = ("__enum__", v[1])
-                            if type(v) is int and not (I64_MIN <= v <= I64_MAX):
-                                raise RiftTrap("E152", "integer overflow", sym,
-                                               detail={"value": v})
-                            regs[inst["dst"]] = v
-                        elif op == "load":
-                            regs[inst["dst"]] = slots.get(inst["slot"])
-                        elif op == "store":
-                            slots[inst["slot"]] = regs.get(inst["src"])
-                        elif op == "alloc":
-                            ctx.charge_mem(inst.get("size", 32), sym)
-                            regs[inst["dst"]] = None
-                        elif op == "reusealloc":
-                            ctx.charge_mem(inst.get("size", 32), sym)
-                            regs[inst["dst"]] = None
-                        elif op == "dup":
-                            pass
-                        elif op == "drop":
-                            v = inst.get("val")
-                            if v in sizes and v not in freed:
-                                freed.add(v)
-                                ctx.free_mem(sizes[v])
-                        elif op == "listlit":
-                            regs[inst["dst"]] = [regs.get(e) for e in inst.get("elems", [])]
-                        elif op == "dictlit":
-                            d = {}
-                            for kk, vv in inst.get("pairs", []):
-                                key = regs.get(kk)
-                                try:
-                                    d[key] = regs.get(vv)
-                                except TypeError:
-                                    d[fmt_value(key)] = regs.get(vv)
-                            regs[inst["dst"]] = d
-                        elif op == "structlit":
-                            d = {"__type__": inst.get("type")}
-                            for fname, fv in inst.get("fields", []):
-                                d[fname] = regs.get(fv)
-                            regs[inst["dst"]] = d
-                        elif op == "indexget":
-                            arr = regs.get(inst["arr"])
-                            idx = regs.get(inst["idx"])
-                            regs[inst["dst"]] = self._index_get(arr, idx, inst, sym)
-                        elif op == "indexset":
-                            arr = regs.get(inst["arr"])
-                            idx = regs.get(inst["idx"])
+                ev = next(gens[tid])
+            except StopIteration:
+                self._cur_task = prev_task
+                unfinished.remove(tid)
+                blocked.pop(tid, None)
+                step += 1
+                continue
+            self._cur_task = prev_task
+            if isinstance(ev, tuple) and ev and ev[0] == "wait":
+                blocked[tid] = ev[1]
+            elif isinstance(ev, tuple) and len(ev) > 1 and ev[1] == "unlock":
+                blocked.clear()
+            last_ev[tid] = ev[1] if isinstance(ev, tuple) and len(ev) > 1 else ev
+            yield ev
+            step += 1
+
+    def _exec_gen(self, fn, regs, slots, sym, start_bid, stop_bids=frozenset()):
+        ctx = self.ctx
+        sizes = {int(k): v for k, v in fn.get("val_sizes", {}).items()}
+        freed: set = set()
+        blocks = fn["blocks"]
+        bid = start_bid
+        try:
+            while True:
+                if bid in stop_bids:
+                    return None
+                blk = blocks.get(str(bid))
+                if blk is None:
+                    raise RiftTrap("E199", f"missing block {bid}", sym)
+                _jumped = False
+                for inst in blk["insts"]:
+                    op = inst.get("op")
+                    if op == "fueltick":
+                        ctx.charge_fuel(inst.get("cost", 1), sym)
+                    elif op == "const":
+                        v = inst.get("val")
+                        if isinstance(v, list) and len(v) == 2 and v[0] == "__enum__":
+                            v = ("__enum__", v[1])
+                        if type(v) is int and not (I64_MIN <= v <= I64_MAX):
+                            raise RiftTrap("E152", "integer overflow", sym,
+                                           detail={"value": v})
+                        regs[inst["dst"]] = v
+                    elif op == "load":
+                        regs[inst["dst"]] = slots.get(inst["slot"])
+                    elif op == "store":
+                        slots[inst["slot"]] = regs.get(inst["src"])
+                    elif op == "alloc":
+                        ctx.charge_mem(inst.get("size", 32), sym)
+                        regs[inst["dst"]] = None
+                    elif op == "reusealloc":
+                        ctx.charge_mem(inst.get("size", 32), sym)
+                        regs[inst["dst"]] = None
+                    elif op == "dup":
+                        pass
+                    elif op == "drop":
+                        v = inst.get("val")
+                        if v in sizes and v not in freed:
+                            freed.add(v)
+                            ctx.free_mem(sizes[v])
+                    elif op == "listlit":
+                        regs[inst["dst"]] = [regs.get(e) for e in inst.get("elems", [])]
+                    elif op == "dictlit":
+                        d = {}
+                        for kk, vv in inst.get("pairs", []):
+                            key = regs.get(kk)
                             try:
-                                arr[idx] = regs.get(inst["val"])
-                            except Exception as e:
-                                raise RiftTrap("E150", f"index set failed: {e}", sym)
-                        elif op == "fieldget":
-                            obj = regs.get(inst["obj"])
-                            f = inst.get("field")
-                            if isinstance(obj, dict) and f in obj:
-                                regs[inst["dst"]] = obj[f]
-                            else:
-                                raise RiftTrap("E151", f"no field '{f}' on {fmt_value(obj)[:60]}", sym)
-                        elif op == "fieldset":
-                            obj = regs.get(inst["obj"])
-                            if isinstance(obj, dict):
-                                obj[inst.get("field")] = regs.get(inst["val"])
-                            else:
-                                raise RiftTrap("E151", f"field set on non-struct {fmt_value(obj)[:60]}", sym)
-                        elif op == "len":
-                            regs[inst["dst"]] = len(regs.get(inst["obj"]))
-                        elif op == "binop":
-                            regs[inst["dst"]] = self._binop(inst.get("bin"),
-                                                            regs.get(inst["a"]),
-                                                            regs.get(inst["b"]), sym)
-                        elif op == "unop":
-                            v = regs.get(inst["a"])
-                            if inst.get("un") == "!":
-                                regs[inst["dst"]] = not v
-                            elif type(v) is int:
-                                if v == I64_MIN:
-                                    raise RiftTrap("E152", "integer overflow", sym)
-                                regs[inst["dst"]] = -v
-                            else:
-                                regs[inst["dst"]] = -v
-                        elif op == "range":
-                            lo = int(regs.get(inst["lo"]))
-                            hi = int(regs.get(inst["hi"]))
-                            # lazy range: O(1) memory; fuel bounds iteration
-                            ctx.charge_mem(64, sym)
-                            regs[inst["dst"]] = range(lo, hi + 1 if inst.get("incl") else hi)
-                        elif op == "optprop":
-                            v = regs.get(inst["src"])
-                            if v is None:
-                                raise _ReturnNone()
-                            regs[inst["dst"]] = v
-                        elif op == "forceunwrap":
-                            v = regs.get(inst["src"])
-                            if v is None:
-                                raise RiftTrap("E150", "force-unwrap (!) of None", sym)
-                            regs[inst["dst"]] = v
-                        elif op == "assert":
-                            if not regs.get(inst["cond"]):
-                                raise RiftTrap("E170", "assertion failed", sym, detail={
-                                    "bindings": self._bindings(slots)})
-                        elif op == "mockbegin":
-                            src = regs.get(inst.get("src"))
-                            cap = inst.get("cap") or "FS"
-                            mapping = src if isinstance(src, dict) else {}
-                            ctx.push_mock(cap, MockHandler(cap, mapping))
-                        elif op == "mockend":
-                            ctx.pop_mock(inst.get("cap") or "FS")
-                        elif op == "refine":
-                            self._refine_check(inst, regs.get(inst["src"]), sym)
-                        elif op == "closure":
-                            caps = {slot: regs.get(v) for slot, v in inst.get("captures", {}).items()}
-                            regs[inst["dst"]] = ("__closure__", inst.get("fn"), caps)
-                        elif op == "call":
-                            args_v = [regs.get(a) for a in inst.get("args", [])]
-                            regs[inst["dst"]] = self._call(inst.get("callee"), args_v,
-                                                           inst.get("typeargs") or [],
-                                                           bool(inst.get("propagate")), sym)
-                        elif op == "callval":
-                            fv = regs.get(inst.get("fn"))
-                            args_v = [regs.get(a) for a in inst.get("args", [])]
-                            regs[inst["dst"]] = self._call_value(fv, args_v, sym,
-                                                                 bool(inst.get("propagate")))
-                        elif op == "method":
-                            obj = regs.get(inst["obj"])
-                            args_v = [regs.get(a) for a in inst.get("args", [])]
-                            regs[inst["dst"]] = self._method(obj, inst.get("method"), args_v, sym)
+                                d[key] = regs.get(vv)
+                            except TypeError:
+                                d[fmt_value(key)] = regs.get(vv)
+                        regs[inst["dst"]] = d
+                    elif op == "structlit":
+                        d = {"__type__": inst.get("type")}
+                        for fname, fv in inst.get("fields", []):
+                            d[fname] = regs.get(fv)
+                        regs[inst["dst"]] = d
+                    elif op == "indexget":
+                        arr = regs.get(inst["arr"])
+                        idx = regs.get(inst["idx"])
+                        regs[inst["dst"]] = self._index_get(arr, idx, inst, sym)
+                    elif op == "indexset":
+                        arr = regs.get(inst["arr"])
+                        idx = regs.get(inst["idx"])
+                        try:
+                            arr[idx] = regs.get(inst["val"])
+                        except Exception as e:
+                            raise RiftTrap("E150", f"index set failed: {e}", sym)
+                    elif op == "fieldget":
+                        obj = regs.get(inst["obj"])
+                        f = inst.get("field")
+                        if isinstance(obj, dict) and f in obj:
+                            regs[inst["dst"]] = obj[f]
                         else:
-                            raise RiftTrap("E199", f"unknown RIR op '{op}'", sym)
-                    term = blk.get("term") or {"kind": "ret", "val": None}
-                    if term.get("kind") == "ret":
-                        tv = term.get("val")
-                        return regs.get(tv) if tv is not None else None
-                    elif term.get("kind") == "jump":
-                        bid = term["to"]
-                    elif term.get("kind") == "branch":
-                        bid = term["then"] if regs.get(term["cond"]) else term["else"]
+                            raise RiftTrap("E151", f"no field '{f}' on {fmt_value(obj)[:60]}", sym)
+                    elif op == "fieldset":
+                        obj = regs.get(inst["obj"])
+                        if isinstance(obj, dict):
+                            obj[inst.get("field")] = regs.get(inst["val"])
+                        else:
+                            raise RiftTrap("E151", f"field set on non-struct {fmt_value(obj)[:60]}", sym)
+                    elif op == "len":
+                        regs[inst["dst"]] = len(regs.get(inst["obj"]))
+                    elif op == "binop":
+                        regs[inst["dst"]] = self._binop(inst.get("bin"),
+                                                        regs.get(inst["a"]),
+                                                        regs.get(inst["b"]), sym)
+                    elif op == "unop":
+                        v = regs.get(inst["a"])
+                        if inst.get("un") == "!":
+                            regs[inst["dst"]] = not v
+                        elif type(v) is int:
+                            if v == I64_MIN:
+                                raise RiftTrap("E152", "integer overflow", sym)
+                            regs[inst["dst"]] = -v
+                        else:
+                            regs[inst["dst"]] = -v
+                    elif op == "range":
+                        lo = int(regs.get(inst["lo"]))
+                        hi = int(regs.get(inst["hi"]))
+                        # lazy range: O(1) memory; fuel bounds iteration
+                        ctx.charge_mem(64, sym)
+                        regs[inst["dst"]] = range(lo, hi + 1 if inst.get("incl") else hi)
+                    elif op == "optprop":
+                        v = regs.get(inst["src"])
+                        if v is None:
+                            raise _ReturnNone()
+                        regs[inst["dst"]] = v
+                    elif op == "forceunwrap":
+                        v = regs.get(inst["src"])
+                        if v is None:
+                            raise RiftTrap("E150", "force-unwrap (!) of None", sym)
+                        regs[inst["dst"]] = v
+                    elif op == "assert":
+                        if not regs.get(inst["cond"]):
+                            raise RiftTrap("E170", "assertion failed", sym, detail={
+                                "bindings": self._bindings(slots)})
+                    elif op == "mockbegin":
+                        src = regs.get(inst.get("src"))
+                        cap = inst.get("cap") or "FS"
+                        mapping = src if isinstance(src, dict) else {}
+                        ctx.push_mock(cap, MockHandler(cap, mapping))
+                    elif op == "mockend":
+                        ctx.pop_mock(inst.get("cap") or "FS")
+                    elif op == "refine":
+                        self._refine_check(inst, regs.get(inst["src"]), sym)
+                    elif op == "closure":
+                        caps = {slot: regs.get(v) for slot, v in inst.get("captures", {}).items()}
+                        regs[inst["dst"]] = ("__closure__", inst.get("fn"), caps)
+                    elif op == "call":
+                        args_v = [regs.get(a) for a in inst.get("args", [])]
+                        regs[inst["dst"]] = yield from self._call_gen(
+                            inst.get("callee"), args_v,
+                            inst.get("typeargs") or [],
+                            bool(inst.get("propagate")), sym)
+                    elif op == "callval":
+                        fv = regs.get(inst.get("fn"))
+                        args_v = [regs.get(a) for a in inst.get("args", [])]
+                        regs[inst["dst"]] = yield from self._call_value_gen(
+                            fv, args_v, sym, bool(inst.get("propagate")))
+                    elif op == "mutexnew":
+                        regs[inst["dst"]] = {"__type__": "Mutex",
+                                              "value": regs.get(inst.get("val")),
+                                              "locked": False,
+                                              "level": inst.get("level", 0)}
+                    elif op == "lock":
+                        m = regs.get(inst["obj"])
+                        if not (isinstance(m, dict) and m.get("__type__") == "Mutex"):
+                            raise RiftTrap("E166", "lock of non-mutex value", sym)
+                        if self._sched_active():
+                            # Cooperative blocking: wait while another
+                            # task holds it; the scheduler wakes us on
+                            # the next unlock event.  Re-entrant lock by
+                            # the owning task is still an error.
+                            while m.get("locked") and m.get("owner") != self._cur_task:
+                                yield ("wait", id(m))
+                        if m.get("locked"):
+                            raise RiftTrap("E166", "mutex already locked (deadlock)", sym,
+                                           detail={"level": m.get("level")})
+                        m["locked"] = True
+                        m["owner"] = self._cur_task
+                        regs[inst["dst"]] = None
+                    elif op == "unlock":
+                        m = regs.get(inst["obj"])
+                        if not (isinstance(m, dict) and m.get("__type__") == "Mutex"):
+                            raise RiftTrap("E166", "unlock of non-mutex value", sym)
+                        if not m.get("locked"):
+                            raise RiftTrap("E166", "unlock of unlocked mutex", sym,
+                                           detail={"level": m.get("level")})
+                        m["locked"] = False
+                        m["owner"] = None
+                        regs[inst["dst"]] = None
+                    elif op == "parbegin":
+                        if self._sched_active():
+                            yield from self._sched_par(fn, regs, slots, sym, inst)
+                            bid = inst["join"]
+                            _jumped = True
+                            break
+                    elif op == "parjoin":
+                        regs[inst["dst"]] = [slots.get(s) for s in inst.get("slots", [])]
+                    elif op == "method":
+                        obj = regs.get(inst["obj"])
+                        args_v = [regs.get(a) for a in inst.get("args", [])]
+                        regs[inst["dst"]] = self._method(obj, inst.get("method"), args_v, sym)
                     else:
-                        raise RiftTrap("E199", f"bad terminator {term}", sym)
-            except _ReturnNone:
-                return None
+                        raise RiftTrap("E199", f"unknown RIR op '{op}'", sym)
+                    if op != "parbegin" and self._sched_active() and op in _SCHED_OPS:
+                        yield ("sched", _sched_desc(inst))
+                if _jumped:
+                    continue
+                term = blk.get("term") or {"kind": "ret", "val": None}
+                if term.get("kind") == "ret":
+                    tv = term.get("val")
+                    return regs.get(tv) if tv is not None else None
+                elif term.get("kind") == "jump":
+                    bid = term["to"]
+                elif term.get("kind") == "branch":
+                    bid = term["then"] if regs.get(term["cond"]) else term["else"]
+                else:
+                    raise RiftTrap("E199", f"bad terminator {term}", sym)
+        except _ReturnNone:
+            return None
         finally:
             self.depth -= 1
 
@@ -337,7 +506,7 @@ class Machine:
             raise RiftTrap("E112", f"refined type '{inst.get('name')}' violated: len {len(v)} < {min_len}",
                            sym, detail={"len": len(v)})
 
-    def _execute_maybe_checked(self, fn, qname, args):
+    def _execute_checked_gen(self, fn, qname, args):
         if self.enforce_contracts and self.prog is not None:
             sig = self.prog.fns.get(qname)
             decl = sig.decl if sig else None
@@ -345,14 +514,23 @@ class Machine:
                 env = {pn: v for pn, v in zip(fn.get("params", []), args)}
                 for r in decl.reqs:
                     eval_contract(r, env, qname, "req")
-                result = self.execute(fn, args)
+                result = yield from self.execute_gen(fn, args)
                 env2 = dict(env)
                 env2["res"] = result
                 env2["__old__"] = dict(env)
                 for e in decl.enss:
                     eval_contract(e, env2, qname, "ens")
                 return result
-        return self.execute(fn, args)
+        result = yield from self.execute_gen(fn, args)
+        return result
+
+    def _execute_maybe_checked(self, fn, qname, args):
+        gen = self._execute_checked_gen(fn, qname, args)
+        try:
+            while True:
+                next(gen)
+        except StopIteration as stop:
+            return stop.value
 
     def _call(self, callee, args, typeargs, propagate, sym):
         try:
@@ -371,6 +549,43 @@ class Machine:
                 raise _ReturnNone()
             if not t.sym:
                 t.sym = sym
+            raise
+
+    def _call_gen(self, callee, args, typeargs, propagate, sym):
+        """Yield-from form of _call for user functions (preemption
+        points inside callees propagate to the scheduler)."""
+        try:
+            fn = self.fns.get(callee)
+            if fn is not None:
+                result = yield from self._execute_checked_gen(fn, callee, args)
+                return result
+            if callee and callee.startswith("std::"):
+                return self.call_builtin(callee[5:], args, typeargs, sym, None, propagate=False)
+            if callee:
+                q = self.prog.fn_by_short.get(callee.rsplit(".", 1)[-1]) if self.prog else None
+                if q and q in self.fns:
+                    result = yield from self._execute_checked_gen(self.fns[q], q, args)
+                    return result
+            return self.call_builtin(callee, args, typeargs, sym, None, propagate=False)
+        except RiftTrap as t:
+            if propagate and t.fallible:
+                raise _ReturnNone()
+            if not t.sym:
+                t.sym = sym
+            raise
+
+    def _call_value_gen(self, fv, args, sym, propagate):
+        try:
+            if isinstance(fv, tuple) and len(fv) == 3 and fv[0] == "__closure__":
+                lfn = self.fns.get(fv[1])
+                if lfn is None:
+                    raise RiftTrap("E162", f"missing closure fn {fv[1]}", sym)
+                result = yield from self.execute_gen(lfn, args, captures=fv[2])
+                return result
+            raise RiftTrap("E162", f"value is not callable: {fmt_value(fv)[:60]}", sym)
+        except RiftTrap as t:
+            if propagate and t.fallible:
+                raise _ReturnNone()
             raise
 
     def _call_value(self, fv, args, sym, propagate):
@@ -417,8 +632,13 @@ class Machine:
         if method == "values":
             return list(obj.values()) if isinstance(obj, dict) else []
         if method == "get":
+            if isinstance(obj, dict) and obj.get("__type__") == "Mutex" and not args:
+                return obj.get("value")
             if isinstance(obj, dict):
                 return obj.get(args[0]) if args else None
+            return None
+        if method == "set" and isinstance(obj, dict) and obj.get("__type__") == "Mutex":
+            obj["value"] = args[0] if args else None
             return None
         if method == "join":
             sep = args[0] if args else ""

@@ -99,6 +99,30 @@ named/inline enums, refined aliases.
   traits (e.g. `Sql`), non-struct targets, hand-written collisions
   with generated names, and calling a derive that was not declared
   are `E180`/`E103` diagnostics, never silent no-ops.
+- **Parallelism**: `par [e0, e1, ...]` evaluates branches and returns
+  `[v0, v1, ...]` in branch order. Tier-0 requires branches to be
+  disjoint (`E151 shared_mutable_state`): each branch's read/write
+  sets over locals (through call summaries) and mutating capability
+  ops (`fs.write`, `net.post`, `http.post`) are compared pairwise —
+  a write may not race another branch's read or write, and two
+  branches may not both perform the same mutating capability.
+  Read-only sharing and independent `own` moves are allowed.
+  `Mutex[T, @lvl(N)]` (constructed `Mutex(v)`, methods `lock()` /
+  `unlock()` / `get()` / `set(v)`) makes shared mutation legal when
+  access is lock-guarded. Locks form a static acquisition stack:
+  acquiring level `L` while holding max `M >= L` is
+  `E150 lock_order_inversion` (fix: acquire in ascending `@lvl`
+  order), as is an unlock that does not match the stack top.
+  On every backend branches execute in branch order (native C is
+  sequential; deterministic single-core semantics). In `verify`
+  tests the interpreter instead runs a cooperative scheduler:
+  calls, lock/unlock, capability and memory ops are preemption
+  points, contended locks block, and bounded DFS over schedules
+  (then shrink) either proves the body under all explored
+  interleavings or fails with `{"err": ..., "schedule": [[task,
+  event], ...], "trace": "race.rlog"}` in `--agent` NDJSON; the
+  exact interleaving is written to `race.rlog` so
+  `rift replay <prog> --trace race.rlog` reproduces it.
 
 ## 4. Memory model (no `'a` lifetimes, ever)
 
@@ -229,7 +253,10 @@ backend and asserts byte-identical stdout and trap lines.
 3. `@derive(...)` supports `Eq`, `Hash`, `Json`, `Cli` on struct
    types (see §3). `Sql` and other traits, and `@derive` on
    enums/aliases, are rejected with `E180`.
-4. `par`, `async`/`await` are reserved/contextual but not yet lowered.
+4. `par`/`Mutex` are lowered (see §3); native execution is
+   sequential-branch-order (deterministic), interleaving exploration
+   happens in the interpreter under `verify`. True threaded native
+   `par` and stackless `async`/`await` state machines are roadmap.
 5. Manifest `rift.rf` is valid RIFT (comments + code); the structured
    `app:`/`target:` manifest form is roadmap.
 6. Imports are resolved by short name (flat modules); `use` lines are

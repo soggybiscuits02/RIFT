@@ -19,6 +19,7 @@ ANY_I = (-10**30, 10**30)
 
 ALL_EFFECTS = {"FS", "Net", "IO", "Log", "Clock", "Rand", "Unsafe", "Err", "Crypto", "Env"}
 SINK_EFFECTS = {"IO", "Net", "FS", "Log"}
+MUTATING_CAP_OPS = {"fs.write", "net.post", "http.post"}
 
 
 @dataclass
@@ -74,6 +75,8 @@ def ty_str(t) -> str:
         return t[4] or ty_str(t[1])
     if k == "vec":
         return f"vec[{ty_str(t[1])}, {t[2]}]"
+    if k == "mutex":
+        return f"Mutex[{ty_str(t[1])}, @lvl({t[2]})]"
     if k == "fn":
         return "fn"
     return str(t)
@@ -187,6 +190,29 @@ class Program:
         self.modules: dict = {}     # module -> FileAST
 
 
+def _walk(obj):
+    """Yield every Expr/Stmt node under an AST fragment."""
+    if obj is None:
+        return
+    tn = type(obj).__name__
+    if tn in ("Expr", "Stmt"):
+        yield obj
+        for v in vars(obj).values():
+            yield from _walk(v)
+    elif isinstance(obj, (list, tuple)):
+        for x in obj:
+            yield from _walk(x)
+
+
+def _root_var(expr):
+    """Root variable name of a field/index/paren chain, or None."""
+    while expr is not None and expr.kind in ("field", "index", "paren"):
+        expr = expr.a
+    if expr is not None and expr.kind == "var":
+        return expr.value
+    return None
+
+
 class Checker:
     def __init__(self, prog: Program):
         self.prog = prog
@@ -199,6 +225,9 @@ class Checker:
         self.cur_ret = T_VOID
         self.cur_effect_end = 0
         self.generic_map: dict = {}
+        self.held_locks: list = []          # static @lvl stack (Tier-0)
+        self.mutex_levels: dict = {}        # Mutex() construction span.start -> level
+        self._summary_cache: dict = {}
         self._register_builtins()
 
     # ------------------------------------------------------------ setup
@@ -247,6 +276,8 @@ class Checker:
             return ("opt", self.resolve(t[1]))
         if t[0] == "refined":
             return ("refined", self.resolve(t[1]), t[2], t[3], t[4])
+        if t[0] == "mutex":
+            return ("mutex", self.resolve(t[1]), t[2])
         return t
 
     def diag(self, id_, sym, span, msg, have="", need="", fix_ins=None, fix_at=None):
@@ -266,6 +297,17 @@ class Checker:
             base = ("list", inner)
         elif name == "enum":
             base = ("enum", "inline", tuple(a for a in tr.args if isinstance(a, str)))
+        elif name == "Mutex":
+            elem = self.tyref_to_ty(tr.args[0], mod_generic) if tr.args else T_ANY
+            level = 0
+            for a in tr.args[1:]:
+                text = getattr(a, "text", "") or ""
+                if text.startswith("@lvl(") and text.endswith(")"):
+                    try:
+                        level = int(text[5:-1])
+                    except ValueError:
+                        level = 0
+            base = ("mutex", elem, level)
         elif name == "vec":
             elem = self.tyref_to_ty(tr.args[0], mod_generic) if tr.args else T_F64
             n = tr.args[1] if len(tr.args) > 1 and isinstance(tr.args[1], int) else 8
@@ -335,6 +377,13 @@ class Checker:
             return a
         if ab[0] == "enum" and bb[0] == "enum":
             return a
+        if ab[0] == "mutex" and bb[0] == "mutex":
+            lvl = ab[2] or bb[2]
+            if ab[2] and bb[2] and ab[2] != bb[2]:
+                self.diag("E101", sym, span, "mutex lock-level mismatch",
+                          have=f"@lvl({ab[2]})", need=f"@lvl({bb[2]})")
+                return a
+            return ("mutex", self.unify(sym, ab[1], bb[1], span), lvl)
         if ab[0] == "struct" and bb[0] == "struct" and ab[1] == bb[1]:
             return a
         self.diag("E101", sym, span, "type mismatch",
@@ -408,6 +457,7 @@ class Checker:
     def check_fn(self, mod: str, decl: FnDef):
         sym = f"{mod}::{decl.name}"
         self.cur_sym = sym
+        self.held_locks = []
         self.generic_map = {g: self.fresh() for g, _ in decl.generics}
         self.cur_effect_end = decl.effect_span_end
         # return type
@@ -535,6 +585,14 @@ class Checker:
         return out
 
     # ------------------------------------------------------------ blocks
+    def _record_mutex_level(self, expr, ty):
+        """Remember the @lvl of a Mutex() construction from context type."""
+        if expr is None or ty is None:
+            return
+        rt = self.resolve(ty)
+        if rt and rt[0] == "mutex" and expr.kind == "call":
+            self.mutex_levels[expr.span.start] = rt[2]
+
     def check_block(self, stmts, env, allowed, sym):
         for _bi, st in enumerate(stmts):
             k = st.kind
@@ -548,6 +606,7 @@ class Checker:
                     v.ty = ann
                     if is_int(base_of(ann)) and v.interval is None:
                         v.interval = int_bounds(ann)
+                    self._record_mutex_level(st.expr, ann)
                 if st.own:
                     v.own = "~" if st.own == "~" else "own"
                 v.mutable = bool(st.mut)
@@ -562,6 +621,7 @@ class Checker:
                                   "cannot return second-class ~T borrow",
                                   have="~T", need="owned value")
                     rt = self.cur_ret
+                    self._record_mutex_level(st.expr, rt)
                     if rt[0] == "opt" and self.resolve(v.ty)[0] != "opt":
                         pass  # implicit Some wrap
                     else:
@@ -574,24 +634,36 @@ class Checker:
                 self.unify(sym, v.ty, T_BOOL, st.span)
             elif k == "assign":
                 v = self.check_expr(st.expr, env, allowed)
+                if st.target.kind == "var" and st.target.value in env:
+                    self._record_mutex_level(st.expr, env[st.target.value].ty)
                 self.check_assign_target(st.target, v, env, allowed)
             elif k == "if":
                 cv = self.check_expr(st.cond, env, allowed)
                 self.unify(sym, cv.ty, T_BOOL, st.span)
                 tenv = {n: i.clone() for n, i in env.items()}
                 self.apply_predicate(st.cond, tenv, True)
+                _save_locks = list(self.held_locks)
                 self.check_block(st.then, tenv, allowed, sym)
+                _then_locks = list(self.held_locks)
+                self.held_locks = list(_save_locks)
                 eenv = {n: i.clone() for n, i in env.items()}
                 self.check_block(st.els, eenv, allowed, sym)
+                # locks must be balanced within a branch; only equal
+                # exit stacks survive the merge, else pre-if stack.
+                self.held_locks = _then_locks if _then_locks == self.held_locks else _save_locks
                 self._merge_into(env, tenv, eenv)
             elif k == "while":
                 cv = self.check_expr(st.cond, env, allowed)
                 self.unify(sym, cv.ty, T_BOOL, st.span)
                 wenv = {n: i.clone() for n, i in env.items()}
                 self.apply_predicate(st.cond, wenv, True)
+                _save_locks = list(self.held_locks)
                 self.check_block(st.then, wenv, allowed, sym)
+                self.held_locks = _save_locks
             elif k == "for":
+                _save_locks = list(self.held_locks)
                 self.check_for(st, env, allowed, sym)
+                self.held_locks = _save_locks
             elif k == "with":
                 effs = set(allowed)
                 if st.mock_eff:
@@ -603,14 +675,18 @@ class Checker:
                 elif st.expr is not None:
                     self.check_expr(st.expr, env, allowed)
                 wenv = {n: i.clone() for n, i in env.items()}
+                _save_locks = list(self.held_locks)
                 self.check_block(st.then, wenv, effs, sym)
+                self.held_locks = _save_locks
                 self._merge_into(env, wenv, env)
             elif k == "match":
+                _save_locks = list(self.held_locks)
                 if _bi == len(stmts) - 1 and self.cur_ret != T_VOID:
                     mv = self.check_match(st, env, allowed, sym, want_value=True)
                     self.unify(sym, mv.ty, self.cur_ret, st.span)
                 else:
                     self.check_match(st, env, allowed, sym, want_value=False)
+                self.held_locks = _save_locks
 
     def _merge_into(self, dst, a, b):
         for name in list(dst.keys()):
@@ -959,6 +1035,8 @@ class Checker:
             fake = type("S", (), {"kind": "match", "span": expr.span,
                                   "expr": expr.a, "cases": expr.items})()
             return self.check_match(fake, env, allowed, self.cur_sym, want_value=True)
+        if k == "par":
+            return self.check_par(expr, env, allowed)
         if k == "call":
             return self.check_call(expr, env, allowed)
         self.diag("E199", self.cur_sym, sp, f"unsupported expression kind '{k}'")
@@ -1027,6 +1105,11 @@ class Checker:
                 for a in expr.items:
                     self.check_expr(a, env, allowed)
                 return ValInfo.of(self.resolve(fv.ty))
+            if name == "Mutex":
+                for a in expr.items:
+                    self.check_expr(a, env, allowed)
+                self.mutex_levels[sp.start] = 0
+                return ValInfo.of(("mutex", T_ANY, 0))
             if name in self.prog.struct_fields:
                 # positional struct construction: Item("a", 1.0)
                 fields = self.prog.struct_fields[name]
@@ -1166,6 +1249,38 @@ class Checker:
                 return ValInfo.of(T_ANY, taint=taint)
             return self._check_derived_call(sig, expr, env, allowed,
                                             receiver_taint=taint, skip_receiver=True)
+        if ot[0] == "mutex":
+            level = ot[2]
+            if method == "lock":
+                for a in expr.items:
+                    self.check_expr(a, env, allowed)
+                if self.held_locks and level <= max(self.held_locks):
+                    self.diag("E150", self.cur_sym, sp,
+                              f"lock-order inversion: acquiring @lvl({level}) while holding @lvl({max(self.held_locks)})",
+                              have=f"@lvl({level})", need=f"@lvl(>{max(self.held_locks)})")
+                else:
+                    self.held_locks.append(level)
+                return ValInfo.of(T_VOID, taint=taint)
+            if method == "unlock":
+                for a in expr.items:
+                    self.check_expr(a, env, allowed)
+                if not self.held_locks or self.held_locks[-1] != level:
+                    top = self.held_locks[-1] if self.held_locks else "none"
+                    self.diag("E150", self.cur_sym, sp,
+                              f"unlock @lvl({level}) does not match the held lock stack (top: {top})",
+                              have=f"@lvl({level})", need=f"@lvl({top})")
+                else:
+                    self.held_locks.pop()
+                return ValInfo.of(T_VOID, taint=taint)
+            if method == "get":
+                for a in expr.items:
+                    self.check_expr(a, env, allowed)
+                return ValInfo.of(ot[1], taint=taint)
+            if method == "set":
+                for a in expr.items:
+                    av = self.check_expr(a, env, allowed)
+                    self.unify(self.cur_sym, av.ty, ot[1], span_of(a, sp))
+                return ValInfo.of(T_VOID, taint=taint)
         if method == "len":
             for a in expr.items:
                 self.check_expr(a, env, allowed)
@@ -1214,6 +1329,258 @@ class Checker:
         for a in expr.items:
             self.check_expr(a, env, allowed)
         return ValInfo.of(T_ANY, taint=taint)
+
+
+    # ------------------------------------------------------------ par / summaries
+    def _qname_of(self, dotted):
+        if not dotted:
+            return None
+        if dotted in self.prog.fns:
+            return dotted
+        q = self.prog.fn_by_short.get(dotted.rsplit(".", 1)[-1])
+        if q:
+            return q
+        s = self.prog.fns.get(f"std::{dotted}")
+        return s and f"std::{dotted}" or None
+
+    def _fn_summary(self, qname, seen=frozenset()):
+        """(writes, guarded, capwrites) over parameter indexes for a fn.
+
+        writes: params mutated unguarded; guarded: params mutated only
+        while held under their own lock(); capwrites: mutating
+        capability ops (fs.write/net.post/http.post) reachable.
+        """
+        if qname in self._summary_cache and not seen:
+            return self._summary_cache[qname]
+        sig = self.prog.fns.get(qname)
+        decl = sig.decl if sig else None
+        empty = (set(), set(), set())
+        if decl is None or qname in seen:
+            return empty
+        seen = seen | {qname}
+        pindex = {p.name: i for i, p in enumerate(decl.params)}
+        # local aliases of params: let n = p  (two passes for chains)
+        aliases = {}
+        for _pass in range(2):
+            for node in _walk(decl.body):
+                if type(node).__name__ == "Stmt" and node.kind == "let" \
+                        and node.expr is not None and node.expr.kind == "var":
+                    root = node.expr.value
+                    while root in aliases:
+                        root = aliases[root]
+                    if root in pindex:
+                        aliases[node.name] = root
+        writes, guarded, caps = set(), set(), set()
+        held: set = set()
+
+        def root_idx(expr):
+            r = _root_var(expr)
+            while r in aliases:
+                r = aliases[r]
+            return pindex.get(r) if r else None
+
+        def mark_write(idx):
+            if idx is None:
+                return
+            (guarded if idx in held else writes).add(idx)
+
+        def scan_expr(e):
+            if e is None:
+                return
+            if e.kind == "call":
+                dotted = self._dotted(e.a)
+                if dotted in MUTATING_CAP_OPS:
+                    caps.add(dotted)
+                if e.a.kind == "field":
+                    meth = e.a.value
+                    ridx = root_idx(e.a.a)
+                    if meth == "lock" and ridx is not None:
+                        held.add(ridx)
+                    elif meth == "unlock" and ridx is not None:
+                        held.discard(ridx)
+                    elif meth in ("set", "push", "append"):
+                        mark_write(ridx)
+                    scan_expr(e.a.a)
+                else:
+                    q = self._qname_of(dotted or (e.a.value if e.a.kind == "var" else None))
+                    if q:
+                        sw, sg, sc = self._fn_summary(q, seen)
+                        caps.update(sc)
+                        for j, arg in enumerate(e.items):
+                            ridx = root_idx(arg)
+                            if ridx is None:
+                                continue
+                            if j in sw:
+                                mark_write(ridx)
+                            elif j in sg:
+                                guarded.add(ridx)
+                for arg in e.items:
+                    scan_expr(arg)
+                return
+            if e.kind == "lambda":
+                scan_expr(e.body)
+                return
+            if e.kind == "match":
+                scan_expr(e.a)
+                for _pat, payload, is_block in e.items:
+                    if is_block:
+                        scan_stmts(payload)
+                    else:
+                        scan_expr(payload)
+                return
+            if e.a is not None:
+                scan_expr(e.a)
+            if e.b is not None:
+                scan_expr(e.b)
+            for it in e.items:
+                if type(it).__name__ == "Expr":
+                    scan_expr(it)
+                elif isinstance(it, tuple):
+                    for x in it:
+                        if type(x).__name__ == "Expr":
+                            scan_expr(x)
+
+        def scan_stmts(stmts):
+            for st in stmts or []:
+                k = st.kind
+                if k == "let":
+                    scan_expr(st.expr)
+                elif k in ("ret", "expr", "assert"):
+                    scan_expr(st.expr)
+                elif k == "assign":
+                    if st.target is not None and st.target.kind in ("field", "index"):
+                        mark_write(root_idx(st.target))
+                    scan_expr(st.expr)
+                elif k == "if":
+                    scan_expr(st.cond)
+                    scan_stmts(st.then)
+                    scan_stmts(st.els)
+                elif k == "while":
+                    scan_expr(st.cond)
+                    scan_stmts(st.then)
+                elif k == "for":
+                    scan_expr(st.expr)
+                    scan_stmts(st.then)
+                elif k == "with":
+                    scan_expr(st.expr)
+                    scan_stmts(st.then)
+                elif k == "match":
+                    scan_expr(st.expr)
+                    for _pat, payload, is_block in st.cases:
+                        if is_block:
+                            scan_stmts(payload)
+                        else:
+                            scan_expr(payload)
+
+        scan_stmts(decl.body)
+        result = (writes, guarded, caps)
+        if len(seen) == 1:
+            self._summary_cache[qname] = result
+        return result
+
+    def _branch_rw(self, expr, env):
+        reads, writes, guarded, caps = set(), set(), set(), set()
+
+        def rec(e, bound):
+            if e is None:
+                return
+            k = e.kind
+            if k == "var":
+                if e.value in env and e.value not in bound:
+                    reads.add(e.value)
+                return
+            if k == "lambda":
+                rec(e.body, bound | {p.name for p in e.params})
+                return
+            if k == "match":
+                rec(e.a, bound)
+                for pat, payload, is_block in e.items:
+                    b2 = bound | ({pat.value} if pat.kind == "bind" else set())
+                    if is_block:
+                        for node in _walk(payload):
+                            if type(node).__name__ == "Expr":
+                                rec(node, b2)
+                    else:
+                        rec(payload, b2)
+                return
+            if k == "call":
+                dotted = self._dotted(e.a)
+                if dotted in MUTATING_CAP_OPS:
+                    caps.add(dotted)
+                if e.a.kind == "field":
+                    meth = e.a.value
+                    root = _root_var(e.a.a)
+                    if root in env and root not in bound and meth in ("push", "append", "set"):
+                        writes.add(root)
+                    rec(e.a.a, bound)
+                else:
+                    q = self._qname_of(dotted or (e.a.value if e.a.kind == "var" else None))
+                    if q:
+                        sw, sg, sc = self._fn_summary(q)
+                        caps.update(sc)
+                        for j, arg in enumerate(e.items):
+                            root = _root_var(arg)
+                            if root is None or root not in env or root in bound:
+                                continue
+                            if j in sw:
+                                writes.add(root)
+                            elif j in sg:
+                                guarded.add(root)
+                for arg in e.items:
+                    rec(arg, bound)
+                return
+            if e.a is not None:
+                rec(e.a, bound)
+            if e.b is not None:
+                rec(e.b, bound)
+            for it in e.items:
+                if type(it).__name__ == "Expr":
+                    rec(it, bound)
+                elif isinstance(it, tuple):
+                    for x in it:
+                        if type(x).__name__ == "Expr":
+                            rec(x, bound)
+
+        rec(expr, set())
+        reads -= writes
+        reads -= guarded
+        return reads, writes, guarded, caps
+
+    def check_par(self, expr, env, allowed) -> ValInfo:
+        sp = expr.span
+        infos = [self._branch_rw(b, env) for b in expr.items]
+        elem = self.fresh()
+        for b in expr.items:
+            _save = list(self.held_locks)
+            bv = self.check_expr(b, env, allowed)
+            self.held_locks = _save
+            self.unify(self.cur_sym, bv.ty, elem, b.span)
+        n = len(infos)
+        _reported = set()
+        for i in range(n):
+            for j in range(n):
+                if i == j:
+                    continue
+                bad = infos[i][1] & (infos[j][1] | infos[j][0] | infos[j][2])
+                if bad:
+                    v = sorted(bad)[0]
+                    _key = (min(i, j), max(i, j), v)
+                    if _key in _reported:
+                        continue
+                    _reported.add(_key)
+                    self.diag("E151", self.cur_sym, sp,
+                              f"par branches {i} and {j} share mutable '{v}'",
+                              have=f"branch {i} writes {v}",
+                              need="disjoint branches or a Mutex guard")
+        for i in range(n):
+            for j in range(i + 1, n):
+                capbad = infos[i][3] & infos[j][3]
+                if capbad:
+                    op = sorted(capbad)[0]
+                    self.diag("E151", self.cur_sym, sp,
+                              f"par branches {i} and {j} both perform {op} (shared mutating capability)",
+                              have=op, need="one writer, or sequence the calls")
+        return ValInfo.of(("list", self.resolve(elem)))
 
 
 def span_of(expr, default):

@@ -94,6 +94,8 @@ def _expr(e: Expr, ind: int) -> str:
         return f"old({inner})"
     if k == "list":
         return "[" + ", ".join(format_expr(x, ind) for x in e.items) + "]"
+    if k == "par":
+        return "par [" + ", ".join(format_expr(x, ind) for x in e.items) + "]"
     if k == "dict":
         return "{" + ", ".join(
             f"{format_expr(a, ind)}: {format_expr(b, ind)}" for a, b in e.items) + "}"

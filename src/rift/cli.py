@@ -22,7 +22,7 @@ from .parser import ParseError, parse_source
 from .runtime import Ctx, RiftTrap
 from .store import ItemStore, cache_get, cache_put, content_hash
 
-CACHE_VERSION = "rir-v5"  # bump whenever RIR lowering or runtime semantics change
+CACHE_VERSION = "rir-v6"  # bump whenever RIR lowering or runtime semantics change
 
 try:
     import _bundle as _bundled_module
@@ -471,8 +471,31 @@ def cmd_replay(args):
     prog, checker, files, root, diags, filemap = loaded
     ctx = _run_args_ctx(args, sandbox=True)
     ctx.trace_mode = 2
+    header = log[0] if log and log[0].get("eff") == "@prog" else {}
+    if "seed" in header:
+        ctx.seed = header["seed"]
     ctx.replay_log = log
-    ctx.replay_idx = 0
+    ctx.replay_idx = 1 if header else 0
+    fn_name = header.get("fn")
+    if fn_name:
+        from .interp import Machine
+        fns, _h, _k, _b = lower_cached(prog, checker, root, files)
+        machine = Machine(prog, fns, ctx, enforce_contracts=True)
+        try:
+            machine.call(fn_name, [])
+        except RiftTrap as t:
+            for line in ctx.out:
+                print(line)
+            ctx.out = []
+            if agent:
+                print(t.to_agent(files[0][0] if files else ""))
+            else:
+                eprint(f"ERROR {t.code} {t.msg}" + (f" (at {t.sym})" if t.sym else ""))
+            return 1
+        for line in ctx.out:
+            print(line)
+        ctx.out = []
+        return 0
     return run_main(prog, checker, files, args.target, args, ctx, agent)
 
 
@@ -533,9 +556,23 @@ def cmd_test(args):
                     if not res["ok"]:
                         failure = res.get("error", "verify failed")
                         extra = f"states explored: {res.get('states')}"
-                        failures.append({"test": qname, "kind": "verify",
-                                         "pass": False, "msg": failure,
-                                         "seed": res.get("seed")})
+                        _entry = {"test": qname, "kind": "verify",
+                                  "pass": False, "msg": failure,
+                                  "seed": res.get("seed")}
+                        if res.get("schedule") is not None:
+                            _entry["err"] = failure.split(":")[0]
+                            _entry["schedule"] = res["schedule"]
+                            _entry["trace"] = "race.rlog"
+                            with open("race.rlog", "w", encoding="utf-8") as _fh:
+                                _fh.write(json.dumps(
+                                    {"eff": "@prog", "fn": qname,
+                                     "seed": res.get("seed")}) + "\n")
+                                for _t in res.get("choices", []):
+                                    _fh.write(json.dumps(
+                                        {"eff": "@sched", "op": "switch",
+                                         "task": _t, "result": _t}) + "\n")
+                            extra += "; interleaving written to race.rlog (rift replay <prog> --trace race.rlog)"
+                        failures.append(_entry)
             except RiftTrap as t:
                 failure = f"{t.code}: {t.msg}"
                 failures.append({"test": qname, "kind": it.kind, "pass": False,
@@ -548,7 +585,7 @@ def cmd_test(args):
                     print(f"  ok {label} ({ms:.1f}ms)")
             else:
                 if agent:
-                    if it.kind == "test":
+                    if it.kind in ("test", "verify") and failures:
                         print(json.dumps(failures[-1], separators=(",", ":")))
                 else:
                     print(f"FAIL {label} — {failure}")

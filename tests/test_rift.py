@@ -695,5 +695,164 @@ def main() -> None:
         self.assertEqual(r.returncode, 0)
 
 
+class TestPar(unittest.TestCase):
+    """Deterministic par + Mutex[@lvl]: Tier-0 lock-order (E150) and
+    disjointness (E151) checks, sequential runtime semantics, and
+    verify-time interleaving exploration with schedule + replay."""
+
+    def test_lock_order_inversion_e150(self):
+        src = """\
+fn bad(a: Mutex[u64, @lvl(1)], b: Mutex[u64, @lvl(2)]) -> u64:
+  b.lock()
+  a.lock()
+  a.unlock()
+  b.unlock()
+  ret 0
+"""
+        _prog, _chk, diags = compile_src(src)
+        ids = [d.id for d in diags]
+        self.assertIn("E150", ids)
+        d = [x for x in diags if x.id == "E150"][0]
+        self.assertIn("@lvl(>2)", d.need)
+
+    def test_lock_order_ascending_ok(self):
+        src = """\
+fn both(a: Mutex[u64, @lvl(1)], b: Mutex[u64, @lvl(2)]) -> u64:
+  a.lock()
+  b.lock()
+  b.unlock()
+  a.unlock()
+  ret 7
+
+fn total() -> u64:
+  mut a: Mutex[u64, @lvl(1)] = Mutex(0)
+  mut b: Mutex[u64, @lvl(2)] = Mutex(0)
+  ret both(a, b)
+"""
+        machine, _prog, _fns = machine_for(src)
+        self.assertEqual(machine.call("main::total", []), 7)
+
+    def test_par_shared_mutable_e151(self):
+        src = """\
+fn bump(xs: [u64]) -> u64:
+  req xs.len() > 0
+  xs[0] = xs[0] + 1
+  ret xs[0]
+
+fn total() -> u64:
+  mut xs = [0]
+  let rs = par [bump(xs), bump(xs)]
+  ret rs.sum()
+"""
+        _prog, _chk, diags = compile_src(src)
+        self.assertIn("E151", [d.id for d in diags])
+
+    def test_par_shared_capability_e151(self):
+        src = """\
+fn w(path: str) -> u64 !FS:
+  fs.write(path, "x")
+  ret 1
+
+fn total() -> u64 !FS:
+  let rs = par [w("/a"), w("/b")]
+  ret rs.sum()
+"""
+        _prog, _chk, diags = compile_src(src)
+        self.assertIn("E151", [d.id for d in diags])
+
+    def test_par_mutex_counter(self):
+        src = """\
+fn inc(m: Mutex[u64, @lvl(1)]) -> u64:
+  m.lock()
+  m.set(m.get() + 1)
+  m.unlock()
+  ret m.get()
+
+fn total() -> u64:
+  mut m: Mutex[u64, @lvl(1)] = Mutex(0)
+  let rs = par [inc(m), inc(m)]
+  ret m.get() * 10 + rs.sum()
+"""
+        machine, _prog, _fns = machine_for(src)
+        self.assertEqual(machine.call("main::total", []), 23)
+
+    def test_par_disjoint_reads_ok(self):
+        # read-only sharing of one binding across branches is fine
+        src = """\
+fn part(xs: [u64], k: u64) -> u64:
+  ret xs.sum() + k
+
+fn total() -> u64:
+  let xs = [10, 20]
+  let rs = par [part(xs, 1), part(xs, 2)]
+  ret rs.sum()
+"""
+        machine, _prog, _fns = machine_for(src)
+        self.assertEqual(machine.call("main::total", []), 63)
+
+    def test_verify_mutex_guarded_passes_exploration(self):
+        src = """\
+fn bump(m: Mutex[[u64], @lvl(1)]) -> u64:
+  let xs = m.get()
+  m.lock()
+  if xs.len() > 0:
+    xs[0] = xs[0] + 1
+    m.unlock()
+    ret xs[0]
+  m.unlock()
+  ret 0
+
+verify "mutex-guarded increments compose":
+  mut m: Mutex[[u64], @lvl(1)] = Mutex([0])
+  let rs = par [bump(m), bump(m)]
+  assert rs.len() == 2
+  assert m.get().sum() == 2
+"""
+        from rift.fuzz import run_verify
+        machine, prog, fns = machine_for(src)
+        def make_machine(seed):
+            return Machine(prog, fns, Ctx(fuel=10_000_000, seed=int(seed),
+                                          deterministic=True),
+                           enforce_contracts=True)
+        res = run_verify(make_machine, "main::test_mutex_guarded_increments_compose",
+                         seeds=range(2))
+        self.assertTrue(res["ok"], res)
+
+    def test_verify_race_schedule_and_replay(self):
+        src = """\
+fn bump(m: Mutex[[u64], @lvl(1)]) -> u64:
+  let xs = m.get()
+  if xs.len() > 0:
+    xs[0] = xs[0] + 1
+    ret xs[0]
+  ret 0
+
+fn main() !IO:
+  mut m: Mutex[[u64], @lvl(1)] = Mutex([0])
+  let rs = par [bump(m), bump(m)]
+  print(rs)
+
+verify "shared list increments compose":
+  mut m: Mutex[[u64], @lvl(1)] = Mutex([0])
+  let rs = par [bump(m), bump(m)]
+  assert rs.len() == 2
+  assert m.get().sum() == 2
+"""
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "race.rf"), "w") as fh:
+                fh.write(src)
+            r = cli(["test", "race.rf", "--agent"], cwd=d)
+            self.assertEqual(r.returncode, 1, r.stderr)
+            lines = [json.loads(x) for x in r.stdout.strip().splitlines() if x.strip()]
+            fail = [x for x in lines if x.get("pass") is False][0]
+            self.assertEqual(fail["err"], "E170")
+            self.assertTrue(fail["schedule"])
+            self.assertEqual(fail["trace"], "race.rlog")
+            self.assertTrue(os.path.exists(os.path.join(d, "race.rlog")))
+            r2 = cli(["replay", "race.rf", "--trace", "race.rlog"], cwd=d)
+            self.assertEqual(r2.returncode, 1)
+            self.assertIn("E170", r2.stderr)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

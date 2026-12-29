@@ -230,13 +230,72 @@ def _shrink(make_machine, prog, qname, decl, param_tys, args, trap):
     return best, trap
 
 
+def _has_branching(record):
+    return any(len(r.get("runnable", [])) > 1 for r in record)
+
+
+def _explore_schedules(make_machine, qname, seed, max_schedules=64):
+    """Bounded DFS over cooperative-scheduler choices for one seed.
+
+    Returns (trap, record, nodes) on the first failing interleaving,
+    else (None, None, nodes)."""
+    stack = [[]]
+    nodes = 0
+    while stack and nodes < max_schedules:
+        prefix = stack.pop()
+        machine = make_machine(seed)
+        machine.sched_choices = list(prefix)
+        machine.sched_record = []
+        nodes += 1
+        try:
+            machine.call(qname, [])
+        except RiftTrap as trap:
+            return trap, machine.sched_record, nodes
+        rec = machine.sched_record
+        for idx in range(len(prefix), len(rec)):
+            runnable = rec[idx].get("runnable", [])
+            chosen = rec[idx].get("task")
+            alts = [t for t in runnable if t != chosen]
+            if alts:
+                base = [r["task"] for r in rec[:idx]]
+                for alt in reversed(alts):
+                    stack.append(base + [alt])
+                break
+    return None, None, nodes
+
+
+def _shrink_schedule(make_machine, qname, seed, choices):
+    """Shortest prefix of the failing choice list that still fails."""
+    for k in range(len(choices)):
+        machine = make_machine(seed)
+        machine.sched_choices = list(choices[:k])
+        machine.sched_record = []
+        try:
+            machine.call(qname, [])
+        except RiftTrap:
+            return list(choices[:k]), machine.sched_record
+    machine = make_machine(seed)
+    machine.sched_choices = list(choices)
+    machine.sched_record = []
+    try:
+        machine.call(qname, [])
+    except RiftTrap:
+        return list(choices), machine.sched_record
+    return list(choices), []
+
+
 def run_verify(make_machine, qname: str, seeds=range(16)):
     """Bounded exploration: run the verify body under many deterministic
     seeds (rand/clock are seeded in Ctx, so this explores distinct
-    finite-state trajectories)."""
+    finite-state trajectories).  When the body contains `par`, also
+    DFS-explore scheduler interleavings (bounded preemption via the
+    cooperative scheduler) and shrink any failing schedule to the
+    shortest context-switch prefix."""
     explored = 0
     for s in seeds:
         machine = make_machine(int(s))
+        machine.sched_choices = []      # sequential order, but record decisions
+        machine.sched_record = []
         try:
             machine.call(qname, [])
             explored += 1
@@ -244,4 +303,17 @@ def run_verify(make_machine, qname: str, seeds=range(16)):
             return {"ok": False, "states": explored, "seed": int(s),
                     "error": f"{trap.code}: {trap.msg}",
                     "bindings": trap.detail.get("bindings", {})}
+        if _has_branching(machine.sched_record):
+            trap, record, nodes = _explore_schedules(
+                make_machine, qname, int(s))
+            explored += nodes
+            if trap is not None:
+                choices = [r["task"] for r in record]
+                short, srecord = _shrink_schedule(
+                    make_machine, qname, int(s), choices)
+                schedule = [[r["task"], r.get("event")] for r in srecord]
+                return {"ok": False, "states": explored, "seed": int(s),
+                        "error": f"{trap.code}: {trap.msg}",
+                        "bindings": trap.detail.get("bindings", {}),
+                        "schedule": schedule, "choices": short}
     return {"ok": True, "states": explored}

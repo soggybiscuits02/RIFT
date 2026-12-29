@@ -39,18 +39,24 @@ BUILTINS: print(x)!IO  fs.read/write/exists!FS  net.get/post!Net  http.get!Net
         xs.contains(v) s.split(",") s.join? no: list.join(",") s.upper() s.lower() s.strip()
 LAMBDA: |a, b| expr   (captures by value at creation)
 TESTS:  test "name": body      prop "name"(x: u64): body (fuzz+shrink; req filters inputs)
-        verify "name": body   (bounded exploration over seeded rand/clock trajectories)
+        verify "name": body   (bounded exploration over seeded rand/clock trajectories;
+                               par bodies also DFS-explore scheduler interleavings ->
+                               failure NDJSON carries shrunk "schedule" + "trace":"race.rlog")
 ATTRS:  @tool (pub fn -> MCP tool)  @verify (Tier-2 SMT)  @total(dec x) termination variant
         @derive(Eq, Hash, Json, Cli) on structs -> Type__eq/hash/to_json/from_json/to_cli/from_cli
         methods a.eq(b) a.hash() a.to_json() a.to_cli() + static Type.from_json(s) Type.from_cli(args); Cli tokens: --field value (None on bad input)
         @dep("std/http@1") single-file scripting directive
 PRECEDENCE: or < and < range(..) < == != < < <= > >= < + - < * / % & ^ < unary < postfix (? ! call index field)
+PAR: par [e0, e1, ...] -> [v0, v1, ...] branch order; branches must be disjoint (E151:
+        no write races read/write, no shared mutating cap op). Mutex[T, @lvl(N)] via Mutex(v),
+        .lock()/.unlock()/.get()/.set(v); acquiring L while holding >=L is E150 lock_order_inversion.
 MEMORY: default T = Perceus ARC (no 'a lifetimes). own T linear zero-RC. ~T second-class:
         cannot be returned (E140), stored in heap fields/lists (E140), or used after move chain.
         Passing own to ~ param borrows (no move); other reads of own move it (E141).
 TIERS: 0 rift check (types+effects+interval lattice, <15ms target) | 1 rift test (prop fuzz/shrink, verify)
        2 rift check --prove (@verify -> SMT-LIB2 z3/bitwuzla if installed; @total needs dec variant, E220)
-ERRORS: E001-E099 lex/parse/stale-hash (E090 patch) | E100-E199 type/refine/own (E112 bounds, E140 escape)
+ERRORS: E001-E099 lex/parse/stale-hash (E090 patch) | E100-E199 type/refine/own (E112 bounds, E140 escape,
+        E150 lock-order, E151 par-disjointness)
         E200-E299 effect/taint/contract (E201 effect, E210 secret) | E900-E999 runtime (E901 fuel,
         E902 mem, E903 cap-denied, E904 io-fail, E905 mock-miss)
 CLI: rift init|check|run|build|test|sandbox|fmt|map|slice|patch|record|replay|mcp|spec|eval|migrate|import-py|import-ts

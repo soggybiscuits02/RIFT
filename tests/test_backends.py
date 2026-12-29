@@ -257,6 +257,24 @@ fn main() !IO:
             "7",
         ])
 
+    def test_par_mutex_agrees_everywhere(self):
+        # par + Mutex[@lvl]: sequential branch order must produce
+        # byte-identical output on interp/native/WASI.
+        src = """\
+fn inc(m: Mutex[u64, @lvl(1)]) -> u64:
+  m.lock()
+  m.set(m.get() + 1)
+  m.unlock()
+  ret m.get()
+
+fn main() !IO:
+  mut m: Mutex[u64, @lvl(1)] = Mutex(0)
+  let rs = par [inc(m), inc(m)]
+  print(rs)
+  print(m.get())
+"""
+        self.assert_all_agree(src, ["[1, 2]", "2"])
+
     def test_fuel_trap_identical(self):
         src = """\
 fn main() !IO:

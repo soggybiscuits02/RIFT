@@ -129,7 +129,8 @@ and edit-to-diagnosis latency via `rift patch --verify --agent`
    implementation is the reference semantics + test oracle).
 3. SMT: full functional translation for `@verify`; `@total`
    variant proofs.
-4. `par` structured concurrency lowering, `async` state machines.
-   (`@derive(Eq, Hash, Json, Cli)` already lowers AST-to-AST in
-   `prepare_program` — see `derive.py`.)
+4. Threaded native `par` (pthreads) + stackless `async` state
+   machines. (`par`/`Mutex[@lvl]` already lower with Tier-0
+   E150/E151 checks and interpreter interleaving exploration;
+   `@derive` lowers AST-to-AST in `prepare_program`.)
 5. `riftd` daemon + LMDB store replacing the file cache.
