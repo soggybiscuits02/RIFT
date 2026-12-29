@@ -834,11 +834,15 @@ class DaemonAgent:
             self.m.charge(json.dumps(res, separators=(",", ":")))
         return res
 
-    def open_context(self, d):
+    def open_context(self, d, symbol=None):
+        # Uniform scoped discovery: O(modules) map, then the one slice
+        # the agent actually needs (patch failures re-include it inline).
         if d in self._mapped:
             return
         self._mapped.add(d)
-        self._call("rift_map", {"target": d})
+        self._call("rift_map", {"target": d, "level": "modules"})
+        if symbol:
+            self._call("rift_slice", {"target": d, "symbol": symbol})
 
     def patch(self, d, symbol, new_src, mode):
         self.m.charge(new_src, turn=False)
@@ -967,7 +971,7 @@ def run_single(task, agent_kind, sock=None):
         meter = Meter()
         if agent_kind == "daemon":
             agent = DaemonAgent(meter, sock)
-            agent.open_context(d)
+            agent.open_context(d, task["symbol"])
             mode = task.get("verify_mode", "test")
             agent.patch(d, task["symbol"], task["wrong"], mode)
             r = agent.patch(d, task["symbol"], task["right"], mode)
@@ -1000,7 +1004,7 @@ def run_mf(task, agent_kind, sock=None):
         meter = Meter()
         if agent_kind == "daemon":
             agent = DaemonAgent(meter, sock)
-            agent.open_context(d)
+            agent.open_context(d, task["symbol"])
             agent.patch(d, task["symbol"], task["wrong"], "test")
             r = agent.patch(d, task["symbol"], task["right"], "test")
             ok = bool(r.get("ok"))

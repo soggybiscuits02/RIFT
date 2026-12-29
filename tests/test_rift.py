@@ -1089,8 +1089,8 @@ test "add works":
                 tools = rpc({"jsonrpc": "2.0", "id": 2,
                              "method": "tools/list"})["result"]["tools"]
                 self.assertEqual([t["name"] for t in tools],
-                                 ["rift_map", "rift_slice", "rift_patch",
-                                  "rift_check", "rift_test"])
+                                 ["rift_map", "rift_impact", "rift_slice",
+                                  "rift_patch", "rift_check", "rift_test"])
                 r = call("rift_map", {}, 3)
                 self.assertIn("fn add(a: u64, b: u64)", r["content"][0]["text"])
                 r = call("rift_slice", {"symbol": "add"}, 4)
@@ -1506,6 +1506,118 @@ fn sat_add(a: u64, b: u64) -> u64:
                                         "include_slice": True})
             self.assertFalse(r["ok"])
             self.assertIn("ret a", r["slice"])
+
+
+
+class TestMapScopeImpact(unittest.TestCase):
+    """Scoped map (modules/query/module) + rift_impact call graph."""
+
+    PROJ = {
+        "ledger.rf": """\
+fn debit(cents: u64, amt: u64) -> u64:
+  if amt <= cents:
+    ret cents - amt
+  ret cents
+
+fn apply_twice(cents: u64) -> u64:
+  ret debit(debit(cents, 10), 5)
+
+test "debit works":
+  assert debit(100, 40) == 60
+""",
+        "api.rf": """\
+fn charge(cents: u64) -> u64:
+  ret apply_twice(cents)
+""",
+    }
+
+    def _proj(self, d):
+        for name, src in self.PROJ.items():
+            with open(os.path.join(d, name), "w") as fh:
+                fh.write(src)
+        from rift.devmcp import DevMcp
+        return DevMcp(d)
+
+    def test_map_scoping(self):
+        with tempfile.TemporaryDirectory() as d:
+            dev = self._proj(d)
+            mods = dev.call("rift_map", {"target": d, "level": "modules"})
+            self.assertEqual(mods, "# mod api: 1 fns, 0 types\n# mod ledger: 3 fns, 0 types")
+            one = dev.call("rift_map", {"target": d, "module": "ledger"})
+            self.assertIn("fn debit", one)
+            self.assertNotIn("charge", one)
+            q = dev.call("rift_map", {"target": d, "query": "DEBIT"})
+            self.assertIn("fn debit", q)
+            self.assertIn('test "debit works"', q)
+            self.assertNotIn("apply_twice", q)
+            full = dev.call("rift_map", {"target": d})
+            self.assertIn("# mod api", full)
+
+    def test_impact(self):
+        with tempfile.TemporaryDirectory() as d:
+            dev = self._proj(d)
+            r = dev.call("rift_impact", {"target": d, "symbol": "debit"})
+            self.assertEqual(r["symbol"], "ledger::debit")
+            self.assertEqual(r["direct"],
+                             ["ledger::apply_twice", "ledger::test_debit_works"])
+            self.assertEqual(r["transitive"], ["api::charge"])
+            self.assertEqual(r["affected_tests"], ["ledger::test_debit_works"])
+            r = dev.call("rift_impact", {"target": d, "symbol": "ledger::debit"})
+            self.assertEqual(r["symbol"], "ledger::debit")
+            r = dev.call("rift_impact", {"target": d, "symbol": "charge"})
+            self.assertEqual(r["direct"], [])
+            r = dev.call("rift_impact", {"target": d, "symbol": "nope"})
+            self.assertEqual(r["id"], "E091")
+
+    def test_cli_map_and_impact(self):
+        with tempfile.TemporaryDirectory() as d:
+            self._proj(d)
+            r = cli(["map", ".", "--level", "modules"], cwd=d)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("# mod ledger: 3 fns, 0 types", r.stdout)
+            r = cli(["impact", "debit", ".", "--agent"], cwd=d)
+            self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+            obj = json.loads(r.stdout.strip().splitlines()[-1])
+            self.assertEqual(obj["affected_tests"], ["ledger::test_debit_works"])
+
+
+class TestUtf8ByteOffsets(unittest.TestCase):
+    """All spans/fix offsets are UTF-8 byte offsets (Rust-port parity)."""
+
+    def test_fix_offset_is_byte_offset(self):
+        src = "# café ☃☃☃\nfn load(p: str) -> str:\n  ret fs.read(p)!\n"
+        _p, _c, diags = compile_src(src)
+        d201 = [d for d in diags if d.id == "E201"]
+        self.assertTrue(d201)
+        fix = json.loads(d201[0].to_agent("app.rf"))["fix"]
+        b = src.encode("utf-8")
+        off = fix["offset"]
+        # insertion point is a byte offset: the byte there is the ':'
+        # of the fn header (inserting " !FS" before it yields !FS effect)
+        self.assertEqual(b[off:off + 1], b":")
+        applied = (b[:off] + fix["ins"].encode() + b[off:]).decode()
+        self.assertIn("-> str !FS:", applied)
+
+    def test_patch_splice_with_unicode(self):
+        src = ("# ünïcode ☃ comment\n"
+               "fn greet() -> str:\n"
+               "  ret \"héllo ☃\"\n\n"
+               "fn main() !IO:\n"
+               "  print(greet())\n")
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "app.rf")
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(src)
+            from rift.devmcp import DevMcp
+            dev = DevMcp(d)
+            r = dev.call("rift_patch", {
+                "symbol": "greet", "target": d,
+                "replacement": "fn greet() -> str:\n  ret \"salut ☃☃\"\n"})
+            self.assertTrue(r["ok"], r)
+            out = cli(["run", "app.rf"], cwd=d)
+            self.assertEqual(out.stdout, "salut ☃☃\n")
+            sl = dev.call("rift_slice", {"symbol": "greet", "target": d})
+            self.assertIn("salut ☃☃", sl)
 
 
 if __name__ == "__main__":

@@ -19,10 +19,17 @@ def dev_tools():
     s = {"type": "string"}
     return [
         {"name": "rift_map",
-         "description": "Symbol map of a RIFT project (name, signature, effects, hash per item). ~10x smaller than reading files.",
+         "description": "Symbol map of a RIFT project. level='modules' returns one count line per module (O(modules) discovery); module=/query= scope the full listing. Default full listing is ~10x smaller than reading files.",
          "inputSchema": {"type": "object", "properties": {
-             "target": {**s, "description": "Project file or directory (default: server cwd)"}},
+             "target": {**s, "description": "Project file or directory (default: server cwd)"},
+             "level": {"type": "string", "enum": ["full", "modules"], "default": "full"},
+             "module": s, "query": s},
              "required": []}},
+        {"name": "rift_impact",
+         "description": "Call-graph impact of a symbol: direct callers, transitive dependents, and affected test/prop/verify symbols. Lets an agent editing one fn know what else must be checked without reading caller files.",
+         "inputSchema": {"type": "object", "properties": {
+             "symbol": s, "target": s},
+             "required": ["symbol"]}},
         {"name": "rift_slice",
          "description": "Source text of one symbol (fn/type) by name or qualified name.",
          "inputSchema": {"type": "object", "properties": {
@@ -126,6 +133,7 @@ class DevMcp:
     def call(self, name, arguments):
         handler = {
             "rift_map": self._map,
+            "rift_impact": self._impact,
             "rift_slice": self._slice,
             "rift_patch": self._patch,
             "rift_check": self._check,
@@ -137,7 +145,15 @@ class DevMcp:
 
     def _map(self, args):
         store = self._store(self._target(args))
-        return "\n".join(store.map_lines())
+        return "\n".join(store.map_lines(
+            module=args.get("module"), query=args.get("query"),
+            level=args.get("level", "full")))
+
+    def _impact(self, args):
+        try:
+            return compute_impact(self._target(args), args.get("symbol", ""))
+        except KeyError as e:
+            return {"ok": False, "id": "E091", "msg": str(e).strip("'")}
 
     def _slice(self, args):
         store = self._store(self._target(args))
@@ -316,6 +332,92 @@ class DevMcp:
         summary["failures"] = failures
         return summary
 
+
+def _walk_any(obj, fn):
+    """Recursively visit every Expr/Stmt-ish node in an AST subtree."""
+    if obj is None or isinstance(obj, (str, int, float, bool)):
+        return
+    if isinstance(obj, (list, tuple)):
+        for x in obj:
+            _walk_any(x, fn)
+        return
+    fn(obj)
+    for attr in ("a", "b", "items", "params", "body", "expr", "cond",
+                 "then", "els", "target", "cases"):
+        v = getattr(obj, attr, None)
+        if v is not None:
+            _walk_any(v, fn)
+
+
+def compute_impact(target, symbol):
+    """Reverse call-graph reachability for `symbol` (short or qualified).
+
+    direct:          symbols whose bodies call/reference the target
+    transitive:      all reverse-reachable symbols (excluding direct)
+    affected_tests:  reachable test/prop/verify symbols (incl. direct)
+
+    Walks every FnDef (incl. test/prop/verify, which program fn
+    tables omit) in the loaded modules; resolution is name-based via
+    the short-name table. Method calls (x.foo()) are ignored.
+    Raises KeyError if the symbol is unknown.
+    """
+    from .cli import load_program
+    loaded = load_program(target)
+    prog = loaded[0]
+    decls = {}
+    for mod, f in (prog.modules or {}).items():
+        for it in f.items:
+            if type(it).__name__ == "FnDef":
+                decls[f"{mod}::{it.name}"] = it
+    qname = symbol if symbol in decls else None
+    if qname is None and "::" not in symbol:
+        matches = sorted(q for q, d in decls.items() if d.name == symbol)
+        qname = matches[0] if matches else None
+    if qname is None:
+        raise KeyError(f"E091: symbol '{symbol}' not found")
+    by_short = {}
+    for q, d in decls.items():
+        by_short.setdefault(d.name, q)
+
+    def resolve(name):
+        return by_short.get(name)
+
+    reverse = {}
+    for caller_q, decl in decls.items():
+        param_names = {p.name for p in decl.params}
+        callees = set()
+
+        def visit(node):
+            if type(node).__name__ != "Expr":
+                return
+            if node.kind == "call" and node.a is not None and node.a.kind == "var":
+                callee_q = resolve(node.a.value)
+                if callee_q:
+                    callees.add(callee_q)
+            elif node.kind == "var" and node.value not in param_names:
+                callee_q = resolve(node.value)
+                if callee_q:
+                    callees.add(callee_q)
+
+        _walk_any(decl.body, visit)
+        for callee_q in callees:
+            reverse.setdefault(callee_q, set()).add(caller_q)
+    direct = set(reverse.get(qname, ())) - {qname}
+    seen = set(direct)
+    frontier = list(direct)
+    while frontier:
+        nxt = []
+        for cur in frontier:
+            for caller in reverse.get(cur, ()):
+                if caller not in seen and caller != qname:
+                    seen.add(caller)
+                    nxt.append(caller)
+        frontier = nxt
+    affected = sorted(q for q in seen if decls[q].kind in ("test", "prop", "verify"))
+    return {"symbol": qname,
+            "direct": sorted(direct),
+            "transitive": sorted(seen - direct),
+            "affected_tests": affected}
 
 def serve_daemon(sock_path, default_target="."):
     """Persistent warm server: same DevMcp handlers over a unix socket,

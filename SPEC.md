@@ -235,10 +235,16 @@ patch|record|replay|mcp|spec|eval|migrate|import-py|import-ts`.
   writing (NDJSON diagnosis + exit 1, file untouched, on error).
 - `mcp [--schema]` — `@tool` pub functions as MCP tools over stdio.
 - `dev-mcp [target]` — MCP server exposing the coding loop itself:
-  `rift_map`, `rift_slice`, `rift_patch` (verify-first: Tier-0 checked
-  in memory, written only when clean, else NDJSON diagnostics),
-  `rift_check`, `rift_test`. Any MCP-capable agent harness gets
-  map/slice context budgeting and verified edits without shelling out.
+  `rift_map` (scoped: `level="modules"` one count line per module,
+  `module=`/`query=` filters — O(modules) discovery, not O(repo)),
+  `rift_slice`, `rift_patch` (verify-first: Tier-0 checked in memory,
+  written only when clean, else NDJSON diagnostics;
+  `verify_mode="test"|"prove"` folds test/SMT verification into the
+  patch call; `include_slice` attaches the symbol slice to failures),
+  `rift_check`, `rift_test`, `rift_impact` (reverse call graph:
+  direct/transitive dependents + affected tests). Any MCP-capable
+  agent harness gets map/slice context budgeting and verified edits
+  without shelling out. `rift map`/`rift impact` CLI mirror the tools.
 - `daemon <socket> [target]` — the same handlers served by a
   persistent warm process over a unix socket (newline JSON); per-call
   latency ~1ms with no interpreter respawn or reindexing.

@@ -66,9 +66,10 @@ pip install .              # or install the `rift` console script
    verified-patch/check/test to *any* harness), `record`/`replay`
    `.rlog` traces,
    `import-py`/`import-ts` scaffolding — all in the one binary.
-   Head-to-head (scripted editors, 9 tasks): same passes, **2.24x
-   fewer tokens / 2.5x fewer turns / 5.3x faster wall** via the warm
-   daemon (`bench/AGENT_EVAL.md`).
+   Head-to-head (scripted editors, 9 tasks): same passes, **3.84x
+   fewer tokens / 1.9x fewer turns / 4.2x faster wall** via the warm
+   daemon with scoped map (multi-file: 9.0x tokens)
+   (`bench/AGENT_EVAL.md`).
 4. **Correctness by tiers.** Tier-0 interval/effect/taint checking
    (`E112` unproven bounds, `E201` missing effect, `E210` secret
    leak), Tier-1 shrinking prop-fuzz + bounded `verify`, Tier-2
@@ -102,7 +103,7 @@ replay mcp spec eval migrate import-py import-ts` — run
 ## Development
 
 ```sh
-python3 -m unittest discover -s tests   # 91 tests, ~7s
+python3 -m unittest discover -s tests   # 96 tests, ~7s
 ```
 
 Layout: `src/rift/` (lexer, parser, checker, RIR, interpreter,

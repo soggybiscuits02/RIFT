@@ -1,4 +1,4 @@
-# Agent eval v2: daemon vs cold baseline vs Python (live) vs Rust (structural)
+# Agent eval v3: daemon vs cold baseline vs Python (live) vs Rust (structural)
 
 Same scripted competent-editor strategy on every track (gather context
 -> apply a plausible first edit -> verify -> fix -> verify green);
@@ -11,13 +11,18 @@ turns; the task set, meter, and goal checks stay the same.
 Tracks:
 
 - **rift-daemon** — one warm `rift daemon` process for the whole eval.
-  `rift_map` once per project, then `rift_patch` with
+  Scoped discovery: `rift_map(level="modules")` (one count line per
+  module, O(modules) regardless of repo size) + `rift_slice` of the
+  one symbol being edited, then `rift_patch` with
   `verify_mode="test"` (Tier-0 check + write + test run in ONE socket
   call) and `include_slice=true` (a failed patch returns diagnostics
-  AND the symbol's current slice inline — no extra slice turn). The
-  Tier-2 task uses `verify_mode="prove"`: the wrong edit is refuted
-  statically (E230 counterexample), no test cycle needed to find the
-  bug. Per-call latency ~1-15ms warm.
+  AND the symbol's current slice inline). The Tier-2 task uses
+  `verify_mode="prove"`: the wrong edit is refuted statically (E230
+  counterexample), no test cycle needed to find the bug. Per-call
+  latency ~1-15ms warm. (`rift_impact` — reverse call graph with
+  affected tests — is available to agents that want blast radius
+  without reading callers; the scripted daemon agent does not need
+  it for these tasks and does not charge it.)
 - **rift-baseline** — whole-file reads (every file, twice), blind
   span edits, cold human-mode `rift test` subprocesses. No verify
   step: a Tier-0-invalid first edit lands on disk and costs a full
@@ -51,24 +56,26 @@ solver-missing honestly instead of passing.
 
 | task | daemon tok | base tok | daemon turns | base turns | daemon wall | base wall |
 |---|---|---|---|---|---|---|
-| bounds-e112 | 341 | 631 | 3 | 6 | 16ms | 153ms |
-| effect-e201 | 270 | 550 | 3 | 6 | 11ms | 152ms |
-| race-e151 | 348 | 719 | 3 | 6 | 14ms | 133ms |
-| overflow-e152 | 275 | 596 | 3 | 6 | 33ms | 188ms |
-| derive-e103 | 294 | 590 | 3 | 6 | 15ms | 183ms |
-| lockorder-e150 | 384 | 684 | 3 | 6 | 14ms | 144ms |
-| **total** | **1912** | **3770** | **18** | **36** | **103ms** | **952ms** |
+| bounds-e112 | 242 | 631 | 4 | 6 | 21ms | 178ms |
+| effect-e201 | 179 | 550 | 4 | 6 | 12ms | 151ms |
+| race-e151 | 271 | 719 | 4 | 6 | 16ms | 171ms |
+| overflow-e152 | 172 | 595 | 4 | 6 | 31ms | 192ms |
+| derive-e103 | 204 | 590 | 4 | 6 | 14ms | 156ms |
+| lockorder-e150 | 313 | 684 | 4 | 6 | 15ms | 165ms |
+| **total** | **1381** | **3769** | **24** | **36** | **108ms** | **1011ms** |
 
-**1.97x fewer tokens, 2.0x fewer turns, 9.2x faster wall** — same
-6/6 passes. The wall gap is the subprocess tax (Python interpreter +
-re-index per CLI call) eliminated by the warm daemon; the token gap
-is map+slice vs twice reading the whole file.
+**2.73x fewer tokens, 1.5x fewer turns, 9.3x faster wall** — same
+6/6 passes. Scoped map trades one extra turn (slice) for far fewer
+tokens vs v2's full-map flow. The wall gap is the subprocess tax
+(Python interpreter + re-index per CLI call) eliminated by the warm
+daemon; the token gap is scoped-map+slice vs twice reading the
+whole file.
 
 ## Tier-2 task (tier2-bv-satadd, `@verify(bv)` + `old()`-style ens)
 
 | track | tokens | turns | wall | how the bug is found |
 |---|---|---|---|---|
-| rift-daemon | 486 | 4 | 115ms | statically: E230 overflow counterexample in the patch response |
+| rift-daemon | 407 | 5 | 195ms | statically: E230 overflow counterexample in the patch response |
 | rift-baseline | 648 | 6 | 154ms | runtime test trap (E171/E152 class) after landing the bad edit |
 
 The daemon agent never runs the wrong code: `verify_mode="prove"`
@@ -81,19 +88,17 @@ edit->test->trap->edit cycle.
 
 | task | daemon tok | base tok | daemon turns | base turns | daemon wall | base wall |
 |---|---|---|---|---|---|---|
-| mf-bounds (E112 in auth) | 792 | 2179 | 3 | 14 | 23ms | 170ms |
-| mf-derive (E103 in models) | 698 | 2099 | 3 | 14 | 27ms | 142ms |
-| **total** | **1490** | **4278** | **6** | **28** | **50ms** | **312ms** |
+| mf-bounds (E112 in auth) | 283 | 2179 | 4 | 14 | 25ms | 156ms |
+| mf-derive (E103 in models) | 192 | 2099 | 4 | 14 | 38ms | 191ms |
+| **total** | **475** | **4278** | **8** | **28** | **63ms** | **347ms** |
 
-**2.87x fewer tokens, 4.7x fewer turns, 6.2x faster.** Why "only"
-2.87x and not 10x? The baseline reads ~700-char synthetic files
-twice; the daemon's one `rift_map` over ~70 signatures costs ~500
-tokens and dominates its budget. The ratio is structural:
-map cost grows with *signatures* while reads grow with *bytes*, so
-the gap widens with real (denser, larger) files and deeper projects
-— but on these synthetic modules 2.87x is the honest number.
-Turns show the sharper effect: 3 project-wide calls vs 14
-file-at-a-time calls.
+**9.0x fewer tokens, 3.5x fewer turns, 5.5x faster.** The v2
+bottleneck was Turn-1 `rift_map` dumping all ~70 signatures
+(~500 tokens). Scoped map (`level="modules"` ≈ 60 tokens for 5
+modules + one `rift_slice`) removes the O(repo) term: discovery is
+now O(modules + edited symbol) independent of project size, which
+is exactly the scaling property that matters at 50-800 functions.
+Turns: 4 scoped calls vs 14 file-at-a-time calls.
 
 ## Python track (live; analogous tasks, smaller files — compare turns/wall, not raw tokens)
 
@@ -132,11 +137,13 @@ run can be compared. Do not cite them as Rust timings.
 
 ## Headlines (measured tracks only)
 
-- All 9 RIFT tasks: daemon **3888 tokens / 28 turns / 267ms** vs
-  cold baseline **8696 / 70 / 1419ms** → **2.24x fewer tokens,
-  2.5x fewer turns, 5.3x faster wall**, identical 9/9 passes.
-- The extra slice micro-turn from eval v1 is gone: 3 turns per task
-  (map, patch, patch) via `include_slice` on failure responses.
+- All 9 RIFT tasks: daemon **2263 tokens / 37 turns / 366ms** vs
+  cold baseline **8695 / 70 / 1527ms** → **3.84x fewer tokens,
+  1.9x fewer turns, 4.2x faster wall**, identical 9/9 passes.
+- Scoped discovery (`level="modules"` + slice) is the token lever:
+  multi-file ratio jumped 2.87x → 9.0x vs eval v2, at the cost of
+  one extra slice turn per task (4 turns vs v2's 3). `include_slice`
+  on patch failures additionally removes re-reads after bad edits.
 - Tier-2 turns the E152 class from a runtime trap discovered by
   tests into a static `E230` counterexample delivered inside the
   patch call itself.

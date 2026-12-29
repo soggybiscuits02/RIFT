@@ -72,8 +72,14 @@ Tier-2 prover (`prove.py`), async/par lowering. Those stay Python;
 
 Mirror `lexer.py` exactly:
 
-- `Span { start: u32, end: u32, line: u32, col: u32 }` — byte offsets
-  into the UTF-8 source; line/col 1-based. `Span::ZERO = 0,0,0,0`.
+- `Span { start: u32, end: u32, line: u32, col: u32 }` — **byte**
+  offsets into the UTF-8 source; line 1-based; **col is a byte column**
+  (bytes from line start + 1), matching Python (`TestUtf8ByteOffsets`
+  pins this: a diagnostic after `☃☃` reports the byte-shifted col).
+  `Span::ZERO = 0,0,0,0`. The lexer must accumulate
+  `char.len_utf8()` per char — Python's lexer already tracks byte
+  positions this way (verified: span.start is a byte offset), so Rust
+  mirrors it natively; never index `&str` by char position.
 - `TokKind`: `Ident, Int, Float, Str, Op/keywords…` — token enum must
   cover the 20 hard keywords as distinct variants
   (`KwFn, KwLet(?), KwRet, KwIf, KwElse, KwFor, KwWhile, KwMatch,
@@ -104,6 +110,14 @@ Mirror `lexer.py` exactly:
   comparable field-by-field. `value` is a tagged union
   (`Int(i64) | Float(f64) | Str(String) | Bool(bool) | Name(String) |
   Op(&'static str) | None`).
+- **Serialization for shadow-diff**: `#[derive(Serialize)]` with
+  `#[serde(tag = "kind")]` on the kind enum, fields named exactly as
+  Python's (`a`, `b`, `items`, `value`, `span: [start, end, line,
+  col]`). Python's AST is dataclasses, not dicts, so M0 adds a tiny
+  oracle-side projection (`ast_projection` in `store.py` or a test
+  helper) emitting the same tagged-JSON shape; shadow-diff compares
+  **parsed structures**, never strings. This JSON shape is a test
+  artifact only — it is **never hashed** (§3.8).
 - `Stmt`, `FnDef` (incl. `kind: Fn|Test|Prop|Verify`, `is_async`,
   leading `reqs`/`enss`), `TypeDef`, `EnumDef`, `Param { own:
   "", "~", "own" }`, `TyRef { name, args, own, opt }` with
@@ -228,6 +242,48 @@ order:
 This is the phase with the most behavioral surface; budget it as
 ~60% of phase-1 effort. Acceptance = golden-corpus diagnostic
 parity (§7), not "compiles".
+
+### 3.8 Parity traps (locked decisions)
+
+Three divergence traps, decided now so M0 cannot drift:
+
+1. **Hash algorithm & inputs.** Stay on **BLAKE2b with 16-byte
+   output** (`hashlib.blake2b(digest_size=16)`), via the Rust
+   `blake2` crate's variable-output `Blake2bVar(16)` — bit-identical
+   to Python's. Switching algorithms later requires a
+   `CACHE_VERSION` bump (`rir-v7` → `rir-v8`) and store-schema bump,
+   never silent. **Hash inputs are canonical bytes, never JSON**:
+   store hashes cover `fmt` source text (UTF-8 bytes). Cache keys
+   cover `CACHE_VERSION || length-prefixed fields` where each field
+   is encoded as `u64le(len) || bytes` in fixed order; floats encode
+   by bit pattern (`f64::to_bits` LE / Python `struct.pack('<d')`),
+   integers as fixed i64 LE. `json.dumps` spacing, key order, and
+   `1.0` vs `1` float formatting must never enter a hash — Python
+   cache keys today are strings like `rir-v7|mod::fn=<hash>`; the
+   Rust side reproduces that exact string form for the key *text*
+   (it is already canonical: version tag + qualified name + hex),
+   hashing only canonical components.
+2. **UTF-8 byte offsets everywhere.** Python `str` indexing is by
+   codepoint, but RIFT's lexer spans, store `byte_span`s, diagnostic
+   `fix.offset`s, and even `loc` cols are all **byte-based** today
+   (the lexer accumulates encoded lengths; the store splices encoded
+   bytes). Rust must store byte offsets in `Span` from the first
+   commit and use `&str` byte indexing only. Golden corpus (§7)
+   includes non-ASCII cases (`TestUtf8ByteOffsets` inputs) so any
+   char-index drift fails loudly in M0, not as a patch-splice bug
+   in M3.
+3. **Tagged-AST shape.** `#[serde(tag = "kind")]` enums mirroring
+   Python kind strings (§3.2) let M1 shadow-diff run with zero
+   adapter glue: Rust `serde_json::to_value(ast)` vs Python
+   `ast_projection(ast)` compared structurally over the whole
+   corpus + fuzz inputs.
+
+Related landed APIs the Rust store/tools must mirror (Python-first,
+already in `devmcp.py`/`store.py`): scoped `rift_map`
+(`level="modules"` count lines, `module=`/`query=` filters),
+`rift_impact` (reverse call graph), patch `verify_mode`
+(check/test/prove), `include_slice` on failures, and the
+stat-fingerprint + BLAKE2b freshness policy of §3.6.
 
 ## 4. Latency budget (the point of the port)
 

@@ -670,8 +670,31 @@ def _store_for(target):
 
 def cmd_map(args):
     store = _store_for(args.target or ".")
-    for ln in store.map_lines():
+    for ln in store.map_lines(module=getattr(args, "module", None),
+                              query=getattr(args, "query", None),
+                              level=getattr(args, "level", "full")):
         print(ln)
+    return 0
+
+
+def cmd_impact(args):
+    from .devmcp import compute_impact
+    target = args.target or "."
+    try:
+        result = compute_impact(target, args.symbol)
+    except KeyError as e:
+        if agent_on(args):
+            print(json.dumps({"id": "E091", "msg": str(e).strip("'")}, separators=(",", ":")))
+        else:
+            eprint(str(e))
+        return 1
+    if agent_on(args):
+        print(json.dumps(result, separators=(",", ":")))
+    else:
+        print(f"{result['symbol']}:")
+        for group in ("direct", "transitive", "affected_tests"):
+            for q in result[group]:
+                print(f"  {group}: {q}")
     return 0
 
 
@@ -965,7 +988,11 @@ def build_parser():
     sp.add_argument("files", nargs="*"); sp.add_argument("--check", action="store_true")
     sp.add_argument("--stdout", action="store_true")
     sp.set_defaults(fn=cmd_fmt)
-    sp = sub.add_parser("map", parents=[common]); sp.add_argument("target", nargs="?"); sp.set_defaults(fn=cmd_map)
+    sp = sub.add_parser("map", parents=[common]); sp.add_argument("target", nargs="?")
+    sp.add_argument("--level", choices=["full", "modules"], default="full")
+    sp.add_argument("--module"); sp.add_argument("--query")
+    sp.set_defaults(fn=cmd_map)
+    sp = sub.add_parser("impact", parents=[common]); sp.add_argument("symbol"); sp.add_argument("target", nargs="?"); sp.set_defaults(fn=cmd_impact)
     sp = sub.add_parser("slice", parents=[common]); sp.add_argument("symbol"); sp.add_argument("target", nargs="?"); sp.set_defaults(fn=cmd_slice)
     sp = sub.add_parser("patch", parents=[common])
     sp.add_argument("symbol"); sp.add_argument("target", nargs="?")

@@ -5,9 +5,9 @@
       "title": "Index into possibly-empty list (E112)",
       "agent": "rift-daemon",
       "pass": true,
-      "tokens": 341,
-      "turns": 3,
-      "wall_ms": 15.9
+      "tokens": 242,
+      "turns": 4,
+      "wall_ms": 20.6
     },
     {
       "task": "bounds-e112",
@@ -16,16 +16,16 @@
       "pass": true,
       "tokens": 631,
       "turns": 6,
-      "wall_ms": 152.7
+      "wall_ms": 177.8
     },
     {
       "task": "effect-e201",
       "title": "Missing !FS effect on fs.read (E201)",
       "agent": "rift-daemon",
       "pass": true,
-      "tokens": 270,
-      "turns": 3,
-      "wall_ms": 11.1
+      "tokens": 179,
+      "turns": 4,
+      "wall_ms": 12.4
     },
     {
       "task": "effect-e201",
@@ -34,16 +34,16 @@
       "pass": true,
       "tokens": 550,
       "turns": 6,
-      "wall_ms": 151.5
+      "wall_ms": 150.5
     },
     {
       "task": "race-e151",
       "title": "Two par branches mutate one list (E151)",
       "agent": "rift-daemon",
       "pass": true,
-      "tokens": 348,
-      "turns": 3,
-      "wall_ms": 14.5
+      "tokens": 271,
+      "turns": 4,
+      "wall_ms": 15.8
     },
     {
       "task": "race-e151",
@@ -52,34 +52,34 @@
       "pass": true,
       "tokens": 719,
       "turns": 6,
-      "wall_ms": 133.0
+      "wall_ms": 170.6
     },
     {
       "task": "overflow-e152",
       "title": "Unchecked u64 addition overflows (E152, runtime only)",
       "agent": "rift-daemon",
       "pass": true,
-      "tokens": 275,
-      "turns": 3,
-      "wall_ms": 32.6
+      "tokens": 172,
+      "turns": 4,
+      "wall_ms": 31.2
     },
     {
       "task": "overflow-e152",
       "title": "Unchecked u64 addition overflows (E152, runtime only)",
       "agent": "rift-baseline",
       "pass": true,
-      "tokens": 596,
+      "tokens": 595,
       "turns": 6,
-      "wall_ms": 187.7
+      "wall_ms": 191.7
     },
     {
       "task": "derive-e103",
       "title": "to_json() without @derive(Json) (E103)",
       "agent": "rift-daemon",
       "pass": true,
-      "tokens": 294,
-      "turns": 3,
-      "wall_ms": 15.0
+      "tokens": 204,
+      "turns": 4,
+      "wall_ms": 13.7
     },
     {
       "task": "derive-e103",
@@ -88,16 +88,16 @@
       "pass": true,
       "tokens": 590,
       "turns": 6,
-      "wall_ms": 182.9
+      "wall_ms": 155.7
     },
     {
       "task": "lockorder-e150",
       "title": "Lock acquisition inverts @lvl order (E150)",
       "agent": "rift-daemon",
       "pass": true,
-      "tokens": 384,
-      "turns": 3,
-      "wall_ms": 13.6
+      "tokens": 313,
+      "turns": 4,
+      "wall_ms": 14.7
     },
     {
       "task": "lockorder-e150",
@@ -106,16 +106,16 @@
       "pass": true,
       "tokens": 684,
       "turns": 6,
-      "wall_ms": 144.5
+      "wall_ms": 165.1
     },
     {
       "task": "tier2-bv-satadd",
       "title": "@verify(bv) saturation proof (E152 statically, E230)",
       "agent": "rift-daemon",
       "pass": true,
-      "tokens": 486,
-      "turns": 4,
-      "wall_ms": 114.9
+      "tokens": 407,
+      "turns": 5,
+      "wall_ms": 194.8
     },
     {
       "task": "tier2-bv-satadd",
@@ -124,16 +124,16 @@
       "pass": true,
       "tokens": 648,
       "turns": 6,
-      "wall_ms": 154.4
+      "wall_ms": 168.4
     },
     {
       "task": "mf-bounds",
       "title": "Multi-file: unproven index in auth (E112)",
       "agent": "rift-daemon",
       "pass": true,
-      "tokens": 792,
-      "turns": 3,
-      "wall_ms": 22.7
+      "tokens": 283,
+      "turns": 4,
+      "wall_ms": 25.3
     },
     {
       "task": "mf-bounds",
@@ -142,16 +142,16 @@
       "pass": true,
       "tokens": 2179,
       "turns": 14,
-      "wall_ms": 170.2
+      "wall_ms": 156.4
     },
     {
       "task": "mf-derive",
       "title": "Multi-file: missing @derive(Json) in models (E103)",
       "agent": "rift-daemon",
       "pass": true,
-      "tokens": 698,
-      "turns": 3,
-      "wall_ms": 26.7
+      "tokens": 192,
+      "turns": 4,
+      "wall_ms": 37.9
     },
     {
       "task": "mf-derive",
@@ -160,7 +160,7 @@
       "pass": true,
       "tokens": 2099,
       "turns": 14,
-      "wall_ms": 141.8
+      "wall_ms": 190.8
     },
     {
       "task": "py-bounds",
@@ -169,7 +169,7 @@
       "pass": true,
       "tokens": 337,
       "turns": 6,
-      "wall_ms": 59.7
+      "wall_ms": 68.6
     },
     {
       "task": "py-io-error",
@@ -178,7 +178,7 @@
       "pass": true,
       "tokens": 319,
       "turns": 6,
-      "wall_ms": 59.4
+      "wall_ms": 66.0
     },
     {
       "task": "py-race",
@@ -187,7 +187,7 @@
       "pass": true,
       "tokens": 401,
       "turns": 6,
-      "wall_ms": 72.9
+      "wall_ms": 73.4
     },
     {
       "task": "py-overflow",
@@ -196,7 +196,7 @@
       "pass": true,
       "tokens": 474,
       "turns": 6,
-      "wall_ms": 59.0
+      "wall_ms": 62.4
     },
     {
       "task": "py-derive",
@@ -205,7 +205,7 @@
       "pass": true,
       "tokens": 387,
       "turns": 6,
-      "wall_ms": 66.8
+      "wall_ms": 71.2
     },
     {
       "task": "py-lockorder",
@@ -214,7 +214,7 @@
       "pass": true,
       "tokens": 244,
       "turns": 6,
-      "wall_ms": 71.1
+      "wall_ms": 76.7
     },
     {
       "task": "bounds-e112",
@@ -281,23 +281,23 @@
     "rift-daemon": {
       "pass": 9,
       "tasks": 9,
-      "tokens": 3888,
-      "turns": 28,
-      "wall_ms": 267.0
+      "tokens": 2263,
+      "turns": 37,
+      "wall_ms": 366.4
     },
     "rift-baseline": {
       "pass": 9,
       "tasks": 9,
-      "tokens": 8696,
+      "tokens": 8695,
       "turns": 70,
-      "wall_ms": 1418.7
+      "wall_ms": 1527.0
     },
     "python-live": {
       "pass": 6,
       "tasks": 6,
       "tokens": 2162,
       "turns": 36,
-      "wall_ms": 388.9
+      "wall_ms": 418.3
     },
     "rust-structural-floor": {
       "pass": 0,
@@ -309,16 +309,16 @@
     "single6-daemon": {
       "pass": 6,
       "tasks": 6,
-      "tokens": 1912,
-      "turns": 18,
-      "wall_ms": 102.7
+      "tokens": 1381,
+      "turns": 24,
+      "wall_ms": 108.4
     },
     "single6-baseline": {
       "pass": 6,
       "tasks": 6,
-      "tokens": 3770,
+      "tokens": 3769,
       "turns": 36,
-      "wall_ms": 952.3
+      "wall_ms": 1011.4
     }
   },
   "method": "scripted competent editors; tokens=ceil(chars/4) of context crossings; rift-daemon via warm unix-socket daemon (verify_mode=test/prove, include_slice); rust-structural is a read+edit token FLOOR with no wall-clock (no rustc/cargo in sandbox)",

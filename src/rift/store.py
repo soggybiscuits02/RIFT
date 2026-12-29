@@ -201,16 +201,41 @@ class ItemStore:
         new_item = self.resolve(target.symbol)
         return new_item.ast_hash if new_item else ""
 
-    def map_lines(self) -> list:
-        lines = []
+    def map_lines(self, module=None, query=None, level="full") -> list:
+        """Scoped project map.
+
+        level="full" (default): `# mod X` headers + one signature line
+        per item. level="modules": one count line per module
+        (`# mod X: N fns, M types`) — O(modules) discovery cost.
+        module= restricts to one module; query= keeps only items whose
+        name or signature contains the substring (case-insensitive).
+        """
         by_mod: dict = {}
         for it in self.items.values():
             by_mod.setdefault(it.module, []).append(it)
+        if level == "modules":
+            out = []
+            for mod in sorted(by_mod):
+                if module and mod != module:
+                    continue
+                items = by_mod[mod]
+                nf = sum(1 for it in items if it.kind in ("fn", "test"))
+                nt = sum(1 for it in items if it.kind in ("type", "enum"))
+                out.append(f"# mod {mod}: {nf} fns, {nt} types")
+            return out
+        q = query.lower() if query else None
+        lines = []
         for mod in sorted(by_mod):
-            lines.append(f"# mod {mod}")
+            if module and mod != module:
+                continue
+            rows = []
             for it in sorted(by_mod[mod], key=lambda x: x.name):
-                head = it.signature.split("\n")[0]
-                lines.append(head)
+                if q and q not in it.name.lower() and q not in it.signature.lower():
+                    continue
+                rows.append(it.signature.split("\n")[0])
+            if rows:
+                lines.append(f"# mod {mod}")
+                lines.extend(rows)
         return lines
 
 
