@@ -51,6 +51,17 @@ class Diagnostic:
 # ('void',) ('var',id) ('list',e) ('opt',e) ('struct',name)
 # ('enum',name,(variants...)) ('refined',base,(lo,hi),min_len,name)
 # ('vec',elem,n) ('any',) ('fn',params,ret)
+def _ty_has_var(t) -> bool:
+    """True when a checker Ty mentions a generic type variable."""
+    if isinstance(t, tuple):
+        if len(t) == 2 and t[0] == "var" and isinstance(t[1], int):
+            return True
+        return any(_ty_has_var(x) for x in t)
+    if isinstance(t, list):
+        return any(_ty_has_var(x) for x in t)
+    return False
+
+
 def ty_str(t) -> str:
     if t is None:
         return "?"
@@ -500,6 +511,58 @@ class Checker:
                     self.check_fn(mod, it)
         return self.diags
 
+    def _check_equiv_attr(self, sym, mod, decl, a):
+        # @equiv(ref): differential-equivalence declaration. Verified
+        # by `rift equiv` (Tier-1 fuzz / Tier-2 prove); the checker
+        # only validates that the target exists and the signatures
+        # are interchangeable (same arity, equal concrete param tys).
+        if not a.args:
+            self.diag("E186", sym, decl.span,
+                      "@equiv needs a reference function name",
+                      have="missing target", need="@equiv(fn)")
+            return
+        if len(a.args) == 1:
+            ref = a.args[0]
+        elif len(a.args) == 2:
+            ref = f"{a.args[0]}::{a.args[1]}"
+        else:
+            self.diag("E186", sym, decl.span,
+                      f"malformed @equiv target '{' '.join(str(x) for x in a.args)}'",
+                      have=" ".join(str(x) for x in a.args),
+                      need="fn or mod::fn")
+            return
+        qname = ref if "::" in ref else f"{mod}::{ref}"
+        if qname == sym:
+            self.diag("E187", sym, decl.span,
+                      "@equiv target is the function itself",
+                      have=qname, need="a different fn to compare against")
+            return
+        ref_sig = self.prog.fns.get(qname)
+        if ref_sig is None:
+            self.diag("E186", sym, decl.span,
+                      f"@equiv target '{qname}' not found",
+                      have=qname, need="declared fn name (fn or mod::fn)")
+            return
+        own_sig = self.prog.fns.get(sym)
+        own_params = own_sig.params if own_sig else []
+        ref_params = ref_sig.params
+        if len(own_params) != len(ref_params):
+            self.diag("E187", sym, decl.span,
+                      f"@equiv signature mismatch: '{sym}' takes "
+                      f"{len(own_params)} params, '{qname}' takes {len(ref_params)}",
+                      have=f"{len(own_params)} params",
+                      need=f"{len(ref_params)} params")
+            return
+        for (on, oty, _oo, _os), (_rn, rty, _ro, _rs) in zip(own_params, ref_params):
+            if _ty_has_var(oty) or _ty_has_var(rty):
+                continue
+            if oty != rty:
+                self.diag("E187", sym, decl.span,
+                          f"@equiv signature mismatch: param '{on}' is "
+                          f"{ty_str(oty)} in '{sym}' but {ty_str(rty)} in '{qname}'",
+                          have=ty_str(oty), need=ty_str(rty))
+                return
+
     def check_fn(self, mod: str, decl: FnDef):
         sym = f"{mod}::{decl.name}"
         self.cur_sym = sym
@@ -514,6 +577,10 @@ class Checker:
                 self.diag("E167", sym, decl.span,
                           "await is not allowed inside req/ens contracts",
                           have="await in contract", need="plain contract expression")
+                break
+        for a in decl.attrs:
+            if a.name == "equiv":
+                self._check_equiv_attr(sym, mod, decl, a)
                 break
         self.held_locks = []
         self.generic_map = {g: self.fresh() for g, _ in decl.generics}
@@ -1336,6 +1403,11 @@ class Checker:
             if name in self.prog.struct_fields:
                 # positional struct construction: Item("a", 1.0)
                 fields = self.prog.struct_fields[name]
+                if len(expr.items) != len(fields):
+                    self.diag("E128", self.cur_sym, sp,
+                              f"struct '{name}' expects {len(fields)} fields, got {len(expr.items)}",
+                              have=f"{len(expr.items)} args",
+                              need=f"{len(fields)} args")
                 for i, a in enumerate(expr.items):
                     av = self.check_expr(a, env, allowed)
                     if av.own == "~":
@@ -1391,6 +1463,11 @@ class Checker:
             for a in expr.items:
                 self.check_expr(a, env, allowed)
             return ValInfo.of(self.fresh())
+        if len(expr.items) != len(sig.params):
+            self.diag("E128", self.cur_sym, sp,
+                      f"call to '{dotted}' expects {len(sig.params)} args, got {len(expr.items)}",
+                      have=f"{len(expr.items)} args",
+                      need=f"{len(sig.params)} args")
         for eff in sorted(sig.effects):
             if eff not in allowed and not getattr(sig.decl, "is_async", False):
                 self.diag("E201", self.cur_sym, sp,

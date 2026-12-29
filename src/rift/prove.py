@@ -181,9 +181,29 @@ def solve_query(text, timeout_ms=TIMEOUT_MS):
         if r == z3.sat:
             m = solver.model()
             model = {}
+            # m.decls() can be empty for parsed SMT (consts created
+            # by parse_smt2_string are not registered decls), so
+            # also harvest consts straight from the formula and
+            # evaluate with model completion (unconstrained vars
+            # otherwise vanish from the model entirely).
+            consts = {}
+
+            def _harvest(e):
+                if z3.is_const(e):
+                    consts[e.decl()] = e
+                for c in e.children():
+                    _harvest(c)
+
+            try:
+                for a in asserts:
+                    _harvest(a)
+            except Exception:
+                pass
             for d in m.decls():
+                consts.setdefault(d, None)
+            for d, e in consts.items():
                 try:
-                    v = m[d]
+                    v = m.eval(d if e is None else e, model_completion=True)
                     if z3.is_bv_value(v):
                         model[d.name()] = _bv_num(v)
                     elif z3.is_int_value(v):
@@ -1429,6 +1449,143 @@ def check_total_termination(prog, decl, dec_name):
         out["status"] = "proved"
     return out
 
+def _equiv_ref_qname(mod, decl):
+    """Resolve a decl's @equiv attr to a qualified fn name (mirrors
+    checker validation in types.py). None when absent/malformed."""
+    for a in decl.attrs:
+        if a.name != "equiv":
+            continue
+        if len(a.args) == 1:
+            ref = a.args[0]
+        elif len(a.args) == 2:
+            ref = f"{a.args[0]}::{a.args[1]}"
+        else:
+            return None
+        return ref if "::" in ref else f"{mod}::{ref}"
+    return None
+
+
+def _rename_param_vars(node, mapping):
+    """Deep-walk an AST copy, renaming Var nodes per mapping."""
+    if isinstance(node, list):
+        for x in node:
+            _rename_param_vars(x, mapping)
+        return
+    if isinstance(node, tuple):
+        for x in node:
+            _rename_param_vars(x, mapping)
+        return
+    if hasattr(node, "__dict__"):
+        if type(node).__name__ == "Expr" and getattr(node, "kind", None) == "var" \
+                and getattr(node, "value", None) in mapping:
+            node.value = mapping[node.value]
+        for v in vars(node).values():
+            _rename_param_vars(v, mapping)
+
+
+def _uniquify_smt_names(texts, taken, keep):
+    """Rename solver consts in `texts` that collide with `taken`
+    (same fresh-var names from a second symexec run) by appending
+    '__n'; names in `keep` (shared params) are left alone."""
+    import re as _re
+    out = list(texts)
+    for name in sorted(taken - keep):
+        pat = _re.compile(r"(?<![A-Za-z0-9_])" + _re.escape(name) +
+                          r"(?![A-Za-z0-9_])")
+        new = name + "__n"
+        out = [pat.sub(new, t) for t in out]
+    return out
+
+
+def prove_equiv(prog, old_q, new_q, bv=False):
+    """Tier-2 differential equivalence for one pair.
+
+    Symbolically executes both fns over shared inputs (the new fn's
+    params renamed to the old fn's), then asks the solver for a
+    model satisfying both reqs with old(x) != new(x). UNSAT proves
+    value-equivalence on the modelled subset (scalar/bool results
+    where both reqs hold; body traps and collection contents are
+    outside the model — Tier-1 fuzz covers those). SAT yields a
+    concrete counterexample. Returns a dict with status in
+    proved|refuted|unknown|unsupported|solver-missing.
+    """
+    out = {"old": old_q, "new": new_q, "status": "unknown",
+           "counterexample": None, "unsupported": 0}
+    if not solver_available():
+        out["status"] = "solver-missing"
+        return out
+    decls = {}
+    for q in (old_q, new_q):
+        sig = prog.fns.get(q)
+        decls[q] = sig.decl if sig else None
+    old_decl, new_decl = decls[old_q], decls[new_q]
+    if old_decl is None or new_decl is None:
+        out["status"] = "unsupported"
+        return out
+    if len(old_decl.params) != len(new_decl.params):
+        out["status"] = "unsupported"
+        return out
+    import copy
+    nd = copy.deepcopy(new_decl)
+    mapping = {}
+    for op, np_ in zip(old_decl.params, nd.params):
+        mapping[np_.name] = op.name
+        np_.name = op.name
+    _rename_param_vars(nd, mapping)
+    try:
+        sxo = run_symexec(old_decl, bv)
+        sxn = run_symexec(nd, bv)
+    except Exception:
+        out["status"] = "unsupported"
+        return out
+    out["unsupported"] = sxo.unsupported + sxn.unsupported
+    if sxo.res is None or sxn.res is None or not sxo.res_known or not sxn.res_known:
+        out["status"] = "unsupported"
+        return out
+    if bool(sxo.res[1]) != bool(sxn.res[1]):
+        out["status"] = "unsupported"
+        return out
+    if sxo.res_len is not None or sxn.res_len is not None:
+        out["status"] = "unsupported"
+        return out
+    # Merge solver contexts: drop the new run's re-declares of the
+    # shared params, uniquify its fresh consts against the old run's.
+    shared = {p.name for p in old_decl.params}
+    shared |= {f"len__{p.name}" for p in old_decl.params}
+    drop_prefixes = tuple(f"(declare-const {p} " for p in shared)
+    n_declares = [d for d in sxn.declares if not d.startswith(drop_prefixes)]
+    decl_re = re.compile(r"\(declare-const\s+(\S+)")
+    old_names = set()
+    for d in sxo.declares:
+        m = decl_re.search(d)
+        if m:
+            old_names.add(m.group(1))
+    new_texts = list(n_declares) + list(sxn.entry_asserts) + list(sxn.req_asserts)
+    new_texts = _uniquify_smt_names(new_texts, old_names, shared)
+    n_declares, n_entry, n_req = (new_texts[:len(n_declares)],
+                                  new_texts[len(n_declares):len(n_declares) + len(sxn.entry_asserts)],
+                                  new_texts[len(n_declares) + len(sxn.entry_asserts):])
+    n_res = _uniquify_smt_names([sxn.res[0]], old_names, shared)[0]
+    lines = [f"(set-option :timeout {TIMEOUT_MS})",
+             f"(set-logic {'QF_BV' if bv else 'QF_LIA'})"]
+    lines.extend(sxo.declares)
+    lines.extend(n_declares)
+    for a in list(sxo.entry_asserts) + list(sxo.req_asserts) + n_entry + n_req:
+        lines.append(f"(assert {a})")
+    goal = f"(= {sxo.res[0]} {n_res})"
+    lines.append(f"(assert (not {goal}))")
+    lines.append("(check-sat)")
+    status, model = solve_query("\n".join(lines) + "\n")
+    out["status"] = status
+    if status == "refuted":
+        cx = _counterexample(model, sxo, bv)
+        out["counterexample"] = cx
+        out["counterexample_args"] = [cx.get(p.name) for p in old_decl.params]
+    elif status == "proved" and out["unsupported"]:
+        out["status"] = "unsupported"
+    return out
+
+
 def proven_results(prog):
     """Tier-2 results for @verify/@total fns, or [] when no solver is
     available (callers then simply get no proof-driven elision)."""
@@ -1446,7 +1603,8 @@ def prove_program(prog, only_marked=True):
         attrs = {a.name: a for a in decl.attrs}
         is_verify = "verify" in attrs
         is_total = "total" in attrs
-        if only_marked and not (is_verify or is_total):
+        is_equiv = "equiv" in attrs
+        if only_marked and not (is_verify or is_total or is_equiv):
             continue
         issues = []
         term_info = None
@@ -1482,5 +1640,25 @@ def prove_program(prog, only_marked=True):
                 entry["status"] = "failed"
         elif issues:
             entry["status"] = "failed"
+        if is_equiv:
+            ref_q = _equiv_ref_qname(qname.split("::", 1)[0], decl)
+            _bv = bv if (is_verify or is_total) else False
+            eq = prove_equiv(prog, qname, ref_q, _bv) if ref_q else {
+                "old": qname, "new": None, "status": "unsupported",
+                "counterexample": None, "unsupported": 0}
+            entry["equiv"] = eq
+            entry["detail"] = list(entry.get("detail") or []) + [{
+                "kind": "equiv", "line": decl.span.line if decl.span else 0,
+                "msg": f"equivalent to {ref_q}",
+                "status": eq["status"],
+                "counterexample": eq.get("counterexample") or {}}]
+            entry["obligations"] = len(entry["detail"])
+            entry["unsupported"] = (entry.get("unsupported") or 0) + \
+                (eq.get("unsupported") or 0)
+            if entry.get("status") != "failed":
+                agg = _aggregate(entry["detail"], entry["unsupported"])
+                if agg == "proved" and eq["status"] == "unsupported":
+                    agg = "unsupported"
+                entry["status"] = agg
         results.append(entry)
     return results

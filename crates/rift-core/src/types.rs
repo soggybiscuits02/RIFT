@@ -61,6 +61,23 @@ pub const T_U64: Ty = Ty::Int(false, 64);
 pub const T_I64: Ty = Ty::Int(true, 64);
 pub const T_F64: Ty = Ty::Float(64);
 
+fn ty_has_var(t: &Ty) -> bool {
+    match t {
+        Ty::Var(_) => true,
+        Ty::Opt(a) => ty_has_var(a),
+        Ty::List(a) => ty_has_var(a),
+        Ty::VecT(a, _) => ty_has_var(a),
+        Ty::Refined(b, _, _, _) => ty_has_var(b),
+        Ty::Mutex(a, _) => ty_has_var(a),
+        Ty::Task(a, _) => ty_has_var(a),
+        Ty::Dict(k, v) => ty_has_var(k) || ty_has_var(v),
+        Ty::Set(a) => ty_has_var(a),
+        Ty::Result(a, b) => ty_has_var(a) || ty_has_var(b),
+        Ty::Fn(args, ret) => args.iter().any(ty_has_var) || ty_has_var(ret),
+        _ => false,
+    }
+}
+
 pub fn ty_str(t: &Ty) -> String {
     match t {
         Ty::Int(signed, bits) => format!("{}{}", if *signed { "i" } else { "u" }, bits),
@@ -1112,6 +1129,70 @@ impl Checker {
         self.diags.clone()
     }
 
+    fn check_equiv_attr(&mut self, sym: &str, mod_name: &str, decl: &FnDef, a: &Attr) {
+        // @equiv(ref): differential-equivalence declaration. Verified
+        // by `rift equiv` (Tier-1 fuzz / Tier-2 prove); the checker
+        // only validates that the target exists and the signatures
+        // are interchangeable (same arity, equal concrete param tys).
+        if a.args.is_empty() {
+            self.diag("E186", sym, decl.span, "@equiv needs a reference function name".to_string(), "missing target", "@equiv(fn)", None, None);
+            return;
+        }
+        let refr = if a.args.len() == 1 {
+            a.args[0].clone()
+        } else if a.args.len() == 2 {
+            format!("{}::{}", a.args[0], a.args[1])
+        } else {
+            self.diag("E186", sym, decl.span, format!("malformed @equiv target '{}'", a.args.join(" ")), &a.args.join(" "), "fn or mod::fn", None, None);
+            return;
+        };
+        let qname = if refr.contains("::") { refr } else { format!("{}::{}", mod_name, refr) };
+        if qname == sym {
+            self.diag("E187", sym, decl.span, "@equiv target is the function itself".to_string(), &qname, "a different fn to compare against", None, None);
+            return;
+        }
+        let ref_sig = match self.lookup_fn(&qname) {
+            Some(s) => s,
+            None => {
+                self.diag("E186", sym, decl.span, format!("@equiv target '{}' not found", qname), &qname, "declared fn name (fn or mod::fn)", None, None);
+                return;
+            }
+        };
+        let own_params: Vec<(String, Ty, String, bool)> =
+            self.lookup_fn(sym).map(|s| s.params).unwrap_or_default();
+        if own_params.len() != ref_sig.params.len() {
+            self.diag(
+                "E187",
+                sym,
+                decl.span,
+                format!("@equiv signature mismatch: '{}' takes {} params, '{}' takes {}", sym, own_params.len(), qname, ref_sig.params.len()),
+                &format!("{} params", own_params.len()),
+                &format!("{} params", ref_sig.params.len()),
+                None,
+                None,
+            );
+            return;
+        }
+        for ((on, oty, _, _), (_, rty, _, _)) in own_params.iter().zip(ref_sig.params.iter()) {
+            if ty_has_var(oty) || ty_has_var(rty) {
+                continue;
+            }
+            if *oty != *rty {
+                self.diag(
+                    "E187",
+                    sym,
+                    decl.span,
+                    format!("@equiv signature mismatch: param '{}' is {} in '{}' but {} in '{}'", on, ty_str(oty), sym, ty_str(rty), qname),
+                    &ty_str(oty),
+                    &ty_str(rty),
+                    None,
+                    None,
+                );
+                return;
+            }
+        }
+    }
+
     pub fn check_fn(&mut self, mod_name: &str, decl: &FnDef) {
         let sym = format!("{}::{}", mod_name, decl.name);
         self.cur_sym = sym.clone();
@@ -1141,6 +1222,12 @@ impl Checker {
                     None,
                     None,
                 );
+                break;
+            }
+        }
+        for a in &decl.attrs {
+            if a.name == "equiv" {
+                self.check_equiv_attr(&sym, mod_name, decl, a);
                 break;
             }
         }
@@ -3352,6 +3439,18 @@ impl Checker {
             }
             if self.prog.struct_field_ty(&name).is_some() {
                 let fields = self.prog.struct_field_ty(&name).unwrap().clone();
+                if expr.expr_items().len() != fields.len() {
+                    self.diag(
+                        "E128",
+                        &cur,
+                        sp,
+                        format!("struct '{}' expects {} fields, got {}", name, fields.len(), expr.expr_items().len()),
+                        &format!("{} args", expr.expr_items().len()),
+                        &format!("{} args", fields.len()),
+                        None,
+                        None,
+                    );
+                }
                 for (i, a) in expr.expr_items().iter().enumerate() {
                     let av = self.check_expr(a, env, allowed, true);
                     if av.own == "~" {
@@ -3485,6 +3584,18 @@ impl Checker {
                 return ValInfo::of(self.fresh());
             }
         };
+        if expr.expr_items().len() != sig.params.len() {
+            self.diag(
+                "E128",
+                &cur,
+                sp,
+                format!("call to '{}' expects {} args, got {}", dotted, sig.params.len(), expr.expr_items().len()),
+                &format!("{} args", expr.expr_items().len()),
+                &format!("{} args", sig.params.len()),
+                None,
+                None,
+            );
+        }
         let is_async_decl = sig.decl_is_async();
         for eff in &sig.effects {
             if !allowed.contains(eff) && !is_async_decl {

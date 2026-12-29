@@ -149,6 +149,83 @@ pub fn dev_tools() -> Json {
             ),
         ),
         tool(
+            "rift_tx",
+            "Atomic multi-symbol transaction: apply every {symbol, replacement, expect_hash?} patch in memory, verify the WHOLE program (Tier-0 check of all modules together, so signature changes + caller updates land or fail as one), then write all touched files only when verification passes. verify_mode: 'check' (default), 'test' (check + run test/prop/verify suites in memory before writing), 'prove' (check + Tier-2 obligations of patched symbols), 'none' (blind write). lock_spec=true refuses patches that change locked req/ens/@total/@verify/@equiv headers (E092). On any failure nothing is written and the store rolls back: {ok:false, rolled_back:true, diagnostics:[...]}.",
+            schema(
+                vec![
+                    (
+                        "patches",
+                        obj(vec![
+                            ("type", js("array")),
+                            (
+                                "items",
+                                obj(vec![
+                                    ("type", js("object")),
+                                    (
+                                        "properties",
+                                        Json::Object(vec![
+                                            ("symbol".to_string(), s()),
+                                            (
+                                                "replacement".to_string(),
+                                                sdesc("Full replacement source text for the symbol"),
+                                            ),
+                                            ("expect_hash".to_string(), s()),
+                                        ]),
+                                    ),
+                                    (
+                                        "required",
+                                        Json::Array(vec![js("symbol"), js("replacement")]),
+                                    ),
+                                ]),
+                            ),
+                        ]),
+                    ),
+                    (
+                        "verify_mode",
+                        obj(vec![
+                            ("type", js("string")),
+                            (
+                                "enum",
+                                Json::Array(vec![js("check"), js("test"), js("prove"), js("none")]),
+                            ),
+                            ("default", js("check")),
+                        ]),
+                    ),
+                    (
+                        "lock_spec",
+                        obj(vec![("type", js("boolean")), ("default", Json::Bool(false))]),
+                    ),
+                    ("filter", s()),
+                    ("target", s()),
+                ],
+                &["patches"],
+            ),
+        ),
+        tool(
+            "rift_equiv",
+            "Differential equivalence of two fns: Tier-1 fuzz (identical inputs to fresh identical machines; greedy-shrunk counterexample on divergence) plus optional Tier-2 Z3 prove (prove=true runs it first; a refuted counterexample must reproduce under the interpreter). Returns {ok, old, new, status: proved|equivalent|divergent|refuted|error, tier2, iterations, skipped, counterexample, old_outcome, new_outcome}.",
+            schema(
+                vec![
+                    ("old", s()),
+                    ("new", s()),
+                    (
+                        "prove",
+                        obj(vec![("type", js("boolean")), ("default", Json::Bool(false))]),
+                    ),
+                    (
+                        "iterations",
+                        obj(vec![("type", js("integer")), ("default", Json::Int(200))]),
+                    ),
+                    (
+                        "seed",
+                        obj(vec![("type", js("integer")), ("default", Json::Int(0))]),
+                    ),
+                    ("target", s()),
+                ],
+                &["old", "new"],
+            ),
+        ),
+        tool(
             "rift_check",
             "Parse + Tier-0 check; returns NDJSON-shaped diagnostics. With auto_fix=true, applies safe checker fixes (E201 effect tags) + fmt, writes, and re-checks (applied count + remaining diagnostics in the result). With include_slice=true and symbol set, failures include that symbol's slice.",
             schema(
@@ -382,7 +459,7 @@ impl DevMcp {
         let known = matches!(
             name,
             "rift_map" | "rift_impact" | "rift_slice" | "rift_patch" | "rift_check" | "rift_mutate"
-                | "rift_test"
+                | "rift_test" | "rift_tx" | "rift_equiv"
         );
         if !known {
             // §5.3 fallback: unknown tools proxy to Python first.
@@ -417,6 +494,8 @@ impl DevMcp {
             "rift_check" => self.tool_check(args),
             "rift_mutate" => self.tool_mutate(args),
             "rift_test" => self.tool_test(args),
+            "rift_tx" => self.tool_tx(args),
+            "rift_equiv" => self.tool_equiv(args),
             _ => Ok(err_dict(&format!("unknown tool '{}'", name))),
         }
     }
@@ -1053,6 +1132,724 @@ impl DevMcp {
                 ("msg", js(&m)),
             ])),
         }
+    }
+
+    // ------------------------------------------------------------ equiv
+    fn tool_equiv(&self, args: &Json) -> CResult<Json> {
+        let target = self.target_of(args);
+        let loaded = match load_program(&target) {
+            Ok(l) => l,
+            Err(LoadError::Failure(f)) => {
+                return Ok(obj(vec![
+                    ("ok", Json::Bool(false)),
+                    ("status", js("error")),
+                    ("error", js(&f.py_str())),
+                ]));
+            }
+            Err(LoadError::Other(m)) => {
+                return Ok(obj(vec![
+                    ("ok", Json::Bool(false)),
+                    ("status", js("error")),
+                    ("error", js(&m)),
+                ]));
+            }
+        };
+        if !loaded.diags.is_empty() {
+            let lines = emit_diags(&loaded.diags, &loaded.filemap, true);
+            let dobjs: Vec<Json> = lines
+                .iter()
+                .map(|l| Json::parse(l).unwrap_or(Json::Null))
+                .collect();
+            return Ok(obj(vec![
+                ("ok", Json::Bool(false)),
+                ("status", js("error")),
+                ("diagnostics", Json::Array(dobjs)),
+            ]));
+        }
+        let prog = &loaded.checker.prog;
+        let old_s = arg_string(args, "old", "");
+        let new_s = arg_string(args, "new", "");
+        let old_q = rift_interp::equiv::resolve_qname(prog, &old_s, None);
+        let new_q = rift_interp::equiv::resolve_qname(prog, &new_s, None);
+        let (old_q, new_q) = match (old_q, new_q) {
+            (Some(o), Some(n)) => (o, n),
+            (o, n) => {
+                let bad = if o.is_none() { &old_s } else { &new_s };
+                return Ok(obj(vec![
+                    ("ok", Json::Bool(false)),
+                    ("status", js("error")),
+                    (
+                        "error",
+                        js(&format!("equiv target '{}' not found", bad)),
+                    ),
+                ]));
+            }
+        };
+        let fns = rift_interp::lower_cached(&loaded.checker, &loaded.root);
+        let cwd = std::env::current_dir()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let make_machine = |seed: i64| -> rift_interp::machine::Machine<'_> {
+            let mut ctx = rift_interp::runtime::Ctx::new();
+            ctx.fuel = Some(10_000_000);
+            ctx.seed = seed as i128;
+            ctx.deterministic = true;
+            ctx.fs_root = Some(cwd.clone());
+            ctx.net_allowed = false;
+            rift_interp::machine::Machine::new(Some(prog), fns.clone(), ctx, true)
+        };
+        let iterations = match args.get("iterations") {
+            Some(Json::Int(i)) if *i != 0 => *i,
+            _ => 200,
+        };
+        let seed = match args.get("seed") {
+            Some(Json::Int(i)) => *i as i64,
+            _ => 0,
+        };
+        let payload = rift_interp::equiv::run_equiv(
+            &make_machine,
+            prog,
+            &old_q,
+            &new_q,
+            arg_truthy(args, "prove"),
+            iterations,
+            seed,
+        );
+        let ok = payload.status == "proved" || payload.status == "equivalent";
+        let mut pairs: Vec<(String, Json)> = vec![("ok".to_string(), Json::Bool(ok))];
+        pairs.extend(payload.pairs());
+        Ok(Json::Object(pairs))
+    }
+
+    // ------------------------------------------------------------ tx
+    fn tx_prepare(
+        texts: &[(String, String, String, String)],
+    ) -> (Vec<(String, FileAst)>, Vec<(String, String)>, Option<Json>) {
+        // Whole-program build from in-memory store texts, mirroring
+        // loader merge (imports/items extended per file in store
+        // order). Returns (files, filemap, error_dict|None).
+        let mut files: Vec<(String, FileAst)> = Vec::new();
+        let mut filemap: Vec<(String, String)> = Vec::new();
+        for (_ap, module, display, text) in texts {
+            if !filemap.iter().any(|(m, _)| m == module) {
+                filemap.push((module.clone(), display.clone()));
+            }
+            match parse_source(text, module, display) {
+                Ok(fast) => {
+                    if let Some(existing) = files.iter_mut().find(|(m, _)| m == module) {
+                        existing.1.imports.extend(fast.imports);
+                        existing.1.items.extend(fast.items);
+                    } else {
+                        files.push((module.clone(), fast));
+                    }
+                }
+                Err(e) => {
+                    return (
+                        files,
+                        filemap,
+                        Some(obj(vec![
+                            ("id", js(e.code())),
+                            ("msg", js(e.msg())),
+                            (
+                                "loc",
+                                js(&format!(
+                                    "{}:{}:{}",
+                                    display,
+                                    e.span().line,
+                                    e.span().col
+                                )),
+                            ),
+                        ])),
+                    );
+                }
+            }
+        }
+        (files, filemap, None)
+    }
+
+    fn tx_run_tests(
+        &self,
+        checker: &mut rift_core::types::Checker,
+        filter: Option<&str>,
+        root: &str,
+    ) -> Json {
+        // In-memory test/prop/verify run over a prepared program
+        // (mirrors Python devmcp._tx_run_tests).
+        struct TxCase {
+            qname: String,
+            label: String,
+            kind: String,
+            decl: FnDef,
+            param_tys: Vec<rift_core::types::Ty>,
+        }
+        let mut cases: Vec<TxCase> = Vec::new();
+        {
+            let mut mods: Vec<&(String, FileAst)> = checker.prog.modules.iter().collect();
+            mods.sort_by(|a, b| a.0.cmp(&b.0));
+            for (mod_name, file) in mods {
+                for item in &file.items {
+                    let decl = match item {
+                        Item::Fn(d) => d,
+                        _ => continue,
+                    };
+                    if !["test", "prop", "verify"].contains(&decl.kind.as_str()) {
+                        continue;
+                    }
+                    cases.push(TxCase {
+                        qname: format!("{}::{}", mod_name, decl.name),
+                        label: if decl.title.is_empty() {
+                            decl.name.clone()
+                        } else {
+                            decl.title.clone()
+                        },
+                        kind: decl.kind.clone(),
+                        decl: decl.clone(),
+                        param_tys: Vec::new(),
+                    });
+                }
+            }
+        }
+        for case in cases.iter_mut() {
+            let mut tys = Vec::new();
+            for p in &case.decl.params {
+                match &p.ty {
+                    Some(tr) => tys.push(checker.tyref_to_ty(Some(tr), None)),
+                    None => tys.push(rift_core::types::Ty::Any),
+                }
+            }
+            case.param_tys = tys;
+        }
+        let prog = &checker.prog;
+        let fns = rift_interp::lower_cached(checker, root);
+        let make_machine = |seed: i64| -> rift_interp::machine::Machine<'_> {
+            let mut ctx = rift_interp::runtime::Ctx::new();
+            ctx.fuel = Some(10_000_000);
+            ctx.seed = seed as i128;
+            ctx.deterministic = true;
+            ctx.fs_root = Some(
+                std::env::current_dir()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+            );
+            ctx.net_allowed = false;
+            rift_interp::machine::Machine::new(Some(prog), fns.clone(), ctx, true)
+        };
+        let mut passed: i128 = 0;
+        let mut failed: i128 = 0;
+        let mut failures: Vec<Json> = Vec::new();
+        for case in &cases {
+            if let Some(f) = filter {
+                if !case.label.contains(f) && !case.qname.contains(f) {
+                    continue;
+                }
+            }
+            let qname = &case.qname;
+            let mut failure: Option<String> = None;
+            match case.kind.as_str() {
+                "test" => {
+                    let mut machine = make_machine(0);
+                    if let Err(t) = machine.call(qname, Vec::new()) {
+                        failure = Some(format!("{}: {}", t.code, t.msg));
+                        let bindings = t
+                            .detail
+                            .iter()
+                            .find(|(k, _)| k == "bindings")
+                            .map(|(_, v)| v.clone())
+                            .unwrap_or_else(|| Json::Object(vec![]));
+                        failures.push(obj(vec![
+                            ("test", js(qname)),
+                            ("kind", js("test")),
+                            ("pass", Json::Bool(false)),
+                            ("id", js(&t.code)),
+                            ("msg", js(&t.msg)),
+                            ("bindings", bindings),
+                        ]));
+                    }
+                }
+                "prop" => {
+                    let res = rift_interp::fuzz::run_prop(
+                        &make_machine,
+                        prog,
+                        qname,
+                        200,
+                        0,
+                        &case.decl,
+                        &case.param_tys,
+                    );
+                    if !res.ok {
+                        let msg = res
+                            .error
+                            .clone()
+                            .unwrap_or_else(|| "prop failed".to_string());
+                        failure = Some(msg.clone());
+                        failures.push(obj(vec![
+                            ("test", js(qname)),
+                            ("kind", js("prop")),
+                            ("pass", Json::Bool(false)),
+                            ("msg", js(&msg)),
+                            (
+                                "counterexample",
+                                Json::Array(
+                                    res.counterexample.iter().map(|x| js(x)).collect(),
+                                ),
+                            ),
+                        ]));
+                    }
+                }
+                "verify" => {
+                    let res = rift_interp::fuzz::run_verify(&make_machine, qname);
+                    if !res.ok {
+                        let msg = res
+                            .error
+                            .clone()
+                            .unwrap_or_else(|| "verify failed".to_string());
+                        failure = Some(msg.clone());
+                        failures.push(obj(vec![
+                            ("test", js(qname)),
+                            ("kind", js("verify")),
+                            ("pass", Json::Bool(false)),
+                            ("msg", js(&msg)),
+                            ("seed", res.seed.map(Json::Int).unwrap_or(Json::Null)),
+                        ]));
+                    }
+                }
+                _ => {}
+            }
+            if failure.is_none() {
+                passed += 1;
+            } else {
+                failed += 1;
+            }
+        }
+        obj(vec![
+            ("ok", Json::Bool(failed == 0)),
+            ("passed", Json::Int(passed)),
+            ("failed", Json::Int(failed)),
+            ("total", Json::Int(passed + failed)),
+            ("failures", Json::Array(failures)),
+        ])
+    }
+
+    fn tool_tx(&self, args: &Json) -> CResult<Json> {
+        // Atomic multi-symbol transaction: apply all patches in
+        // memory, verify the whole program, write only on success;
+        // any failure rolls the store back and writes nothing.
+        let target = self.target_of(args);
+        let mode: String = match args.get("verify_mode") {
+            Some(Json::Str(s)) if !s.is_empty() => s.clone(),
+            Some(v) if json_truthy(Some(v)) => py_str_of(v),
+            _ => "check".to_string(),
+        };
+        if !matches!(mode.as_str(), "check" | "test" | "prove" | "none") {
+            return Ok(err_dict(&format!("bad verify_mode '{}'", mode)));
+        }
+        let patches_arr: Vec<Json> = match args.get("patches") {
+            Some(Json::Array(a)) if !a.is_empty() => a.clone(),
+            _ => return Ok(err_dict("rift_tx needs a non-empty patches list")),
+        };
+        struct TxPatch {
+            symbol: String,
+            replacement: String,
+            expect_hash: Option<String>,
+        }
+        let mut tpatches: Vec<TxPatch> = Vec::new();
+        for p in &patches_arr {
+            let sym = p.get("symbol").and_then(|v| v.as_str()).unwrap_or("");
+            if sym.is_empty() {
+                return Ok(err_dict("each tx patch needs a symbol"));
+            }
+            tpatches.push(TxPatch {
+                symbol: sym.to_string(),
+                replacement: p
+                    .get("replacement")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                expect_hash: p
+                    .get("expect_hash")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string()),
+            });
+        }
+        let verify = mode != "none";
+        let lock_spec = arg_truthy(args, "lock_spec");
+
+        fn tx_fail(mut pairs: Vec<(String, Json)>, verify: bool) -> Json {
+            if !pairs.iter().any(|(k, _)| k == "applied") {
+                pairs.push(("applied".to_string(), Json::Array(vec![])));
+            }
+            pairs.retain(|(k, _)| k != "rolled_back");
+            pairs.push(("rolled_back".to_string(), Json::Bool(verify)));
+            Json::Object(pairs)
+        }
+        fn agent_diags(diags: &[Diagnostic], filemap: &[(String, String)]) -> Vec<Json> {
+            emit_diags(diags, filemap, true)
+                .iter()
+                .map(|l| Json::parse(l).unwrap_or(Json::Null))
+                .collect()
+        }
+
+        enum TxPhase {
+            Done(Json),
+            Prepared {
+                snapshot: (HashMap<String, String>, Vec<String>, Vec<IndexedItem>),
+                seen: Vec<String>,
+                hashes: Vec<(String, String)>,
+                touched: Vec<String>,
+                prepared_files: Vec<(String, FileAst)>,
+                filemap: Vec<(String, String)>,
+                parse_err: Option<Json>,
+            },
+        }
+
+        let phase = self.with_store(&target, |store| -> CResult<TxPhase> {
+            let mut seen: Vec<String> = Vec::new();
+            let mut first_file = String::new();
+            for p in &tpatches {
+                let item = match store.resolve(&p.symbol) {
+                    Some(it) => it.clone(),
+                    None => {
+                        return Ok(TxPhase::Done(obj(vec![
+                            ("ok", Json::Bool(false)),
+                            ("id", js("E090")),
+                            (
+                                "msg",
+                                js(&format!(
+                                    "E091: symbol '{}' not found",
+                                    p.symbol
+                                )),
+                            ),
+                        ])));
+                    }
+                };
+                if seen.contains(&item.symbol) {
+                    return Ok(TxPhase::Done(err_dict(&format!(
+                        "duplicate symbol '{}' in tx",
+                        item.symbol
+                    ))));
+                }
+                if seen.is_empty() {
+                    first_file = item.file.clone();
+                }
+                seen.push(item.symbol.clone());
+            }
+            let snapshot = store.snapshot();
+            let mut hashes: Vec<(String, String)> = Vec::new();
+            let mut touched: Vec<String> = Vec::new();
+            for p in &tpatches {
+                match store.patch(&p.symbol, &p.replacement, p.expect_hash.as_deref(), false) {
+                    Ok(h) => {
+                        if let Some(it) = store.resolve(&p.symbol) {
+                            let (symq, ap) = (it.symbol.clone(), it.abspath.clone());
+                            hashes.push((symq, h));
+                            if !touched.contains(&ap) {
+                                touched.push(ap);
+                            }
+                        }
+                    }
+                    Err(PatchError::Key(m)) => {
+                        store.restore(snapshot.clone());
+                        return Ok(TxPhase::Done(tx_fail(
+                            vec![
+                                ("ok".to_string(), Json::Bool(false)),
+                                ("id".to_string(), js("E090")),
+                                ("msg".to_string(), js(&keyerror_str(&m))),
+                            ],
+                            verify,
+                        )));
+                    }
+                    Err(PatchError::Lex(e)) => {
+                        store.restore(snapshot.clone());
+                        let loc = format!(
+                            "{}:{}:{}",
+                            first_file, e.span.line, e.span.col
+                        );
+                        return Ok(TxPhase::Done(tx_fail(
+                            vec![
+                                ("ok".to_string(), Json::Bool(false)),
+                                (
+                                    "diagnostics".to_string(),
+                                    Json::Array(vec![obj(vec![
+                                        ("id", js(&e.code)),
+                                        ("msg", js(&e.msg)),
+                                        ("loc", js(&loc)),
+                                    ])]),
+                                ),
+                            ],
+                            verify,
+                        )));
+                    }
+                    Err(PatchError::Io(m)) => {
+                        store.restore(snapshot.clone());
+                        return Ok(TxPhase::Done(tx_fail(
+                            vec![
+                                ("ok".to_string(), Json::Bool(false)),
+                                ("error".to_string(), js(&m)),
+                            ],
+                            verify,
+                        )));
+                    }
+                }
+            }
+            if !verify {
+                for ap in &touched {
+                    let text = store.files.get(ap).cloned().unwrap_or_default();
+                    std::fs::write(ap, text)
+                        .map_err(|e| CallErr::Msg(format!("{}", e)))?;
+                }
+                return Ok(TxPhase::Done(obj(vec![
+                    ("ok", Json::Bool(true)),
+                    (
+                        "applied",
+                        Json::Array(seen.iter().map(|s| js(s)).collect()),
+                    ),
+                    (
+                        "hashes",
+                        Json::Object(
+                            hashes
+                                .iter()
+                                .map(|(k, v)| (k.clone(), js(v)))
+                                .collect(),
+                        ),
+                    ),
+                    ("diagnostics", Json::Array(vec![])),
+                    ("rolled_back", Json::Bool(false)),
+                ])));
+            }
+            let mut meta: HashMap<String, (String, String)> = HashMap::new();
+            for it in &store.items {
+                meta.insert(
+                    it.abspath.clone(),
+                    (it.module.clone(), it.file.clone()),
+                );
+            }
+            let mut texts: Vec<(String, String, String, String)> = Vec::new();
+            for (ap, text) in &store.files {
+                if let Some((module, display)) = meta.get(ap) {
+                    texts.push((
+                        ap.clone(),
+                        module.clone(),
+                        display.clone(),
+                        text.clone(),
+                    ));
+                }
+            }
+            let (prepared_files, filemap, parse_err) = Self::tx_prepare(&texts);
+            Ok(TxPhase::Prepared {
+                snapshot,
+                seen,
+                hashes,
+                touched,
+                prepared_files,
+                filemap,
+                parse_err,
+            })
+        })?;
+
+        let (snapshot, seen, hashes, touched, mut prepared_files, filemap, parse_err) =
+            match phase {
+                TxPhase::Done(p) => return Ok(p),
+                TxPhase::Prepared {
+                    snapshot,
+                    seen,
+                    hashes,
+                    touched,
+                    prepared_files,
+                    filemap,
+                    parse_err,
+                } => (
+                    snapshot,
+                    seen,
+                    hashes,
+                    touched,
+                    prepared_files,
+                    filemap,
+                    parse_err,
+                ),
+            };
+
+        let do_rollback =
+            |snap: &(HashMap<String, String>, Vec<String>, Vec<IndexedItem>)| -> CResult<()> {
+                let snap = snap.clone();
+                self.with_store(&target, |store| {
+                    store.restore(snap);
+                    Ok(())
+                })
+            };
+        let rollback_and_fail = |pairs: Vec<(String, Json)>| -> CResult<Json> {
+            do_rollback(&snapshot)?;
+            Ok(tx_fail(pairs, verify))
+        };
+
+        if let Some(perr) = parse_err {
+            return rollback_and_fail(vec![
+                ("ok".to_string(), Json::Bool(false)),
+                (
+                    "diagnostics".to_string(),
+                    Json::Array(vec![perr]),
+                ),
+            ]);
+        }
+
+        let mut checker = prepare_program(&mut prepared_files);
+        if lock_spec {
+            let dir = rift_core::loader::target_dir(&target);
+            let sds = rift_core::loader::spec_lock_diags(&checker.prog, &dir);
+            if !sds.is_empty() {
+                let dobjs = agent_diags(&sds, &filemap);
+                return rollback_and_fail(vec![
+                    ("ok".to_string(), Json::Bool(false)),
+                    (
+                        "diagnostics".to_string(),
+                        Json::Array(dobjs),
+                    ),
+                ]);
+            }
+        }
+        let mut vdiags = checker.check_program();
+        if !vdiags.is_empty() {
+            let dir = rift_core::loader::target_dir(&target);
+            vdiags.extend(rift_core::loader::firewall_diags(&dir, &checker.prog));
+        }
+        if !vdiags.is_empty() {
+            let dobjs = agent_diags(&vdiags, &filemap);
+            return rollback_and_fail(vec![
+                ("ok".to_string(), Json::Bool(false)),
+                (
+                    "diagnostics".to_string(),
+                    Json::Array(dobjs),
+                ),
+            ]);
+        }
+
+        let mut result_pairs: Vec<(String, Json)> = vec![
+            ("ok".to_string(), Json::Bool(true)),
+            (
+                "applied".to_string(),
+                Json::Array(seen.iter().map(|s| js(s)).collect()),
+            ),
+            (
+                "hashes".to_string(),
+                Json::Object(
+                    hashes
+                        .iter()
+                        .map(|(k, v)| (k.clone(), js(v)))
+                        .collect(),
+                ),
+            ),
+            ("diagnostics".to_string(), Json::Array(vec![])),
+        ];
+
+        if mode == "prove" {
+            let entries = rift_interp::prove::prove_program(&checker.prog, true);
+            let mut pdiags: Vec<Json> = Vec::new();
+            let mut psummary: Vec<(String, Json)> = Vec::new();
+            for entry in &entries {
+                if !seen.contains(&entry.symbol) {
+                    continue;
+                }
+                psummary.push((entry.symbol.clone(), js(&entry.status)));
+                if entry.status != "proved" && entry.status != "skipped" {
+                    for ob in &entry.detail {
+                        if ob.status == "refuted" {
+                            let mut d: Vec<(String, Json)> = vec![
+                                (
+                                    "id".to_string(),
+                                    js(if ob.kind == "termination" {
+                                        "E221"
+                                    } else {
+                                        "E230"
+                                    }),
+                                ),
+                                ("sym".to_string(), js(&entry.symbol)),
+                                ("kind".to_string(), js(&ob.kind)),
+                                ("line".to_string(), Json::Int(ob.line as i128)),
+                                ("msg".to_string(), js(&ob.msg)),
+                                (
+                                    "counterexample".to_string(),
+                                    ob.counterexample
+                                        .clone()
+                                        .unwrap_or_else(|| Json::Object(vec![])),
+                                ),
+                            ];
+                            if let Some(ins) = &ob.fix {
+                                d.push((
+                                    "fix".to_string(),
+                                    Json::Object(vec![("ins".to_string(), js(ins))]),
+                                ));
+                            }
+                            pdiags.push(Json::Object(d));
+                        }
+                    }
+                }
+            }
+            result_pairs.push(("prove".to_string(), Json::Object(psummary)));
+            if !pdiags.is_empty() {
+                for (k, v) in result_pairs.iter_mut() {
+                    if k == "ok" {
+                        *v = Json::Bool(false);
+                    }
+                    if k == "diagnostics" {
+                        *v = Json::Array(pdiags.clone());
+                    }
+                }
+                return rollback_and_fail(result_pairs);
+            }
+        }
+
+        if mode == "test" {
+            let filter = arg_filter(args, "filter");
+            let t = self.tx_run_tests(&mut checker, filter.as_deref(), &target);
+            let ok = matches!(t.get("ok"), Some(Json::Bool(true)));
+            result_pairs.push(("test".to_string(), t));
+            if !ok {
+                for (k, v) in result_pairs.iter_mut() {
+                    if k == "ok" {
+                        *v = Json::Bool(false);
+                    }
+                }
+                return rollback_and_fail(result_pairs);
+            }
+        }
+
+        // All verification passed: write the touched files from the
+        // patched store texts; on OSError restore the originals.
+        let texts: Vec<(String, String)> = self.with_store(&target, |store| {
+            Ok(touched
+                .iter()
+                .map(|ap| {
+                    (
+                        ap.clone(),
+                        store.files.get(ap).cloned().unwrap_or_default(),
+                    )
+                })
+                .collect())
+        })?;
+        let backups: Vec<(String, String)> = touched
+            .iter()
+            .map(|ap| {
+                (
+                    ap.clone(),
+                    snapshot.0.get(ap).cloned().unwrap_or_default(),
+                )
+            })
+            .collect();
+        for (ap, text) in &texts {
+            if let Err(e) = std::fs::write(ap, text) {
+                for (bap, btext) in &backups {
+                    let _ = std::fs::write(bap, btext);
+                }
+                return rollback_and_fail(vec![
+                    ("ok".to_string(), Json::Bool(false)),
+                    (
+                        "error".to_string(),
+                        js(&format!("tx write failed: {}", e)),
+                    ),
+                ]);
+            }
+        }
+        result_pairs.push(("rolled_back".to_string(), Json::Bool(false)));
+        Ok(Json::Object(result_pairs))
     }
 
     fn tool_test(&self, args: &Json) -> CResult<Json> {
