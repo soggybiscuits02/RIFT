@@ -50,6 +50,17 @@ SNIPPETS = {
         "  ens res * 2 == x\n"
         "  ret x / 2\n"
     ),
+    "total_shebang.rf": (
+        "#!/usr/bin/env rift run\n"
+        "@total(dec n)\n"
+        "fn countdown(n: u64) -> u64:\n"
+        "  if n == 0:\n"
+        "    ret 0\n"
+        "  ret countdown(n - 1)\n"
+        "\n"
+        "fn main() !IO:\n"
+        "  print(countdown(3))\n"
+    ),
 }
 
 

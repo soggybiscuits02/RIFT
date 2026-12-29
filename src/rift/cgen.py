@@ -774,20 +774,35 @@ static Val *mutex_new_val(Val *init, long long level, const char *sym) {
     v->user = mm;
     return v;
 }
+/* Per-thread held-lock stack: same-thread re-lock traps E166 instead
+   of deadlocking, and unlock validates ownership by this thread.
+   (The shared "locked" field is kept for program-visible state but
+   must never gate contention decisions — reading it pre-lock races
+   with the holder and spuriously traps E166 under normal contention.) */
+static _Thread_local Val *rift_held[64];
+static _Thread_local int rift_held_n = 0;
 static Val *mutex_lock_val(Val *m, const char *sym) {
     if (!m || m->tag != T_STRUCT || !m->user)
         trap_now("E166", "lock of non-mutex value", sym);
-    Val *lk = field_get(m, "locked", sym);
-    if (lk && lk->i) trap_now("E166", "mutex already locked (deadlock)", sym);
+    for (int i = 0; i < rift_held_n; i++)
+        if (rift_held[i] == m)
+            trap_now("E166", "mutex already locked (deadlock)", sym);
+    if (rift_held_n >= 64)
+        trap_now("E166", "lock depth exceeded", sym);
     pthread_mutex_lock((pthread_mutex_t*)m->user);
+    rift_held[rift_held_n++] = m;
     field_set(m, "locked", mk_bool(1), sym);
     return mk_none();
 }
 static Val *mutex_unlock_val(Val *m, const char *sym) {
     if (!m || m->tag != T_STRUCT || !m->user)
         trap_now("E166", "unlock of non-mutex value", sym);
-    Val *lk = field_get(m, "locked", sym);
-    if (!lk || !lk->i) trap_now("E166", "unlock of unlocked mutex", sym);
+    int idx = -1;
+    for (int i = 0; i < rift_held_n; i++)
+        if (rift_held[i] == m) { idx = i; break; }
+    if (idx < 0)
+        trap_now("E166", "unlock of mutex not held by this thread", sym);
+    rift_held[idx] = rift_held[--rift_held_n];
     field_set(m, "locked", mk_bool(0), sym);
     pthread_mutex_unlock((pthread_mutex_t*)m->user);
     return mk_none();
