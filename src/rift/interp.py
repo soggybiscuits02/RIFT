@@ -14,7 +14,9 @@ from .runtime import Ctx, MockHandler, RiftTrap, fmt_value
 
 sys.setrecursionlimit(100_000)
 
-MAX_DEPTH = 4000
+MAX_DEPTH = 1000
+I64_MIN = -(2**63)
+I64_MAX = 2**63 - 1
 CAP_EFFECT = {"fs": "FS", "net": "Net", "http": "Net", "clock": "Clock",
               "rand": "Rand", "log": "Log", "io": "IO", "env": "IO"}
 
@@ -90,6 +92,9 @@ class Machine:
                             v = inst.get("val")
                             if isinstance(v, list) and len(v) == 2 and v[0] == "__enum__":
                                 v = ("__enum__", v[1])
+                            if type(v) is int and not (I64_MIN <= v <= I64_MAX):
+                                raise RiftTrap("E152", "integer overflow", sym,
+                                               detail={"value": v})
                             regs[inst["dst"]] = v
                         elif op == "load":
                             regs[inst["dst"]] = slots.get(inst["slot"])
@@ -156,7 +161,14 @@ class Machine:
                                                             regs.get(inst["b"]), sym)
                         elif op == "unop":
                             v = regs.get(inst["a"])
-                            regs[inst["dst"]] = (not v) if inst.get("un") == "!" else -v
+                            if inst.get("un") == "!":
+                                regs[inst["dst"]] = not v
+                            elif type(v) is int:
+                                if v == I64_MIN:
+                                    raise RiftTrap("E152", "integer overflow", sym)
+                                regs[inst["dst"]] = -v
+                            else:
+                                regs[inst["dst"]] = -v
                         elif op == "range":
                             lo = int(regs.get(inst["lo"]))
                             hi = int(regs.get(inst["hi"]))
@@ -245,6 +257,30 @@ class Machine:
         raise RiftTrap("E150", f"cannot index {fmt_value(arr)[:60]}", sym)
 
     def _binop(self, op, a, b, sym):
+        if type(a) is int and type(b) is int:
+            if op in ("+", "-", "*"):
+                r = a + b if op == "+" else a - b if op == "-" else a * b
+                if not (I64_MIN <= r <= I64_MAX):
+                    raise RiftTrap("E152", "integer overflow", sym, detail={"op": op})
+                return r
+            if op == "/":
+                if b == 0:
+                    raise RiftTrap("E152", "division by zero", sym)
+                if a == I64_MIN and b == -1:
+                    raise RiftTrap("E152", "integer overflow", sym)
+                q = abs(a) // abs(b)
+                return -q if (a < 0) != (b < 0) else q
+            if op == "%":
+                if b == 0:
+                    raise RiftTrap("E152", "division by zero", sym)
+                q = abs(a) // abs(b)
+                if (a < 0) != (b < 0):
+                    q = -q
+                return a - q * b
+            if op == "&":
+                return a & b
+            if op == "^":
+                return a ^ b
         try:
             if op == "+":
                 return a + b
@@ -365,7 +401,7 @@ class Machine:
         if method == "sum":
             total = 0
             for x in obj:
-                total = total + x
+                total = self._binop("+", total, x, sym)
             return total
         if method == "iter":
             return list(obj)

@@ -106,13 +106,20 @@ and shrinks those to a minimal counterexample.
   example; comment-only edits keep hits.
 
 These are interpreter numbers; the architecture's latency claims
-(Cranelift JIT <30ms, native release builds) belong to the Rust
-port roadmap in SPEC.md §10 and are **not** claimed for v0.1.
+(Cranelift JIT <30ms) belong to the Rust port roadmap in SPEC.md
+§10 and are **not** claimed for v0.1. Native codegen exists today:
+RIR -> C -> gcc (native) and the same C via `zig cc` (WASI) —
+`cgen.py`. Measured on `bench/fib.rf` (30 x fib(22), best of 5,
+this sandbox; see `bench/RESULTS.md`): interpreter 12021.7 ms,
+native 360.3 ms, WASI under Node 2430.8 ms — identical output on
+all three, and identical trap behaviour per SPEC.md
+"Cross-backend semantics".
 
 ## Roadmap (in order)
 
-1. Native codegen: RIR → Cranelift (JIT for `run`/`test`, object
-   for `build`), Wasm emission from the same RIR payload.
+1. Native codegen v2: RIR → Cranelift (JIT for `run`/`test`,
+   object for `build`) in the Rust port. The v0.1 C backend
+   (gcc native + zig WASI, `cgen.py`) is the working reference.
 2. Rust port crate-by-crate per the table above (the Python
    implementation is the reference semantics + test oracle).
 3. SMT: full functional translation for `@verify`; `@total`

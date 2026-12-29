@@ -175,12 +175,35 @@ patch|record|replay|mcp|spec|eval|migrate|import-py|import-ts`.
   files in a directory share a module, visibility is `pub` or private,
   and calls resolve by short name across modules.
 
+## Cross-backend semantics (locked)
+
+All three backends (interpreter, native, WASI) agree exactly:
+
+- `int` is signed 64-bit and **never wraps**: overflow of `+ - *`,
+  unary `-` of `INT64_MIN`, and `INT64_MIN / -1` trap `E152`.
+  Division/modulo by zero traps `E152`. Division truncates toward
+  zero; `%` takes the dividend's sign.
+- Call depth is bounded at 1000 nested calls (`E163`); unbounded
+  recursion traps instead of crashing the host.
+- Runtime traps print to stderr as `ERROR <code> <msg> (at <sym>)`
+  with exit code 1 (`E901` fuel, `E902` memory, `E903` capability
+  denied, `E152` arithmetic, `E163` depth, ...).
+- Fuel/memory limits are enforced identically (`--fuel`/`--mem`;
+  `RIFT_FUEL`/`RIFT_MEM` env vars in native/WASI binaries).
+
+`tests/test_backends.py` runs the same programs on every available
+backend and asserts byte-identical stdout and trap lines.
+
 ## 10. v0.1 limitations (explicit, not hidden)
 
-1. **Execution engine**: RIR is executed by a register interpreter
-   (the "instant JIT" slot in the pipeline). Cranelift/LLVM native
-   codegen and Wasm component *code emission* are roadmap; `--wasm`
-   emits the RIR component payload a backend will consume.
+1. **Execution engines**: RIR runs on three backends with locked
+   cross-backend semantics (see "Cross-backend semantics" below):
+   the register interpreter (`rift run`), native binaries via
+   RIR -> C -> gcc (`rift build`, `rift run --native`), and WASI
+   modules via the same C (`rift build --wasm`, zig cc
+   `wasm32-wasi`). The native/WASI subset is explicit: constructs
+   outside it fail codegen with `E300` instead of silently changing
+   semantics. Cranelift/LLVM remain roadmap for the Rust port.
 2. **Tier-2 SMT**: linear integer arithmetic over params (+ `res`
    for single-`ret` bodies). Full functional translation is roadmap.
 3. `@derive(...)` is parsed and recorded; derive codegen
@@ -190,5 +213,6 @@ patch|record|replay|mcp|spec|eval|migrate|import-py|import-ts`.
    `app:`/`target:` manifest form is roadmap.
 6. Imports are resolved by short name (flat modules); `use` lines are
    checked for well-formedness, not enforced as visibility gates.
-7. `rift build` produces a self-contained zipapp executable (Python
-   runtime bundled by the zipapp format), not a native ELF — see (1).
+7. `rift build` (default) produces a native ELF via gcc; `--zipapp`
+   produces a self-contained interpreter executable (Python runtime
+   bundled by the zipapp format) for instant distribution.

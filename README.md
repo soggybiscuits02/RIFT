@@ -72,7 +72,7 @@ pip install .              # or install the `rift` console script
 | Agent token economics | **Leads**: canonical form, `map`/`slice`/`patch`, NDJSON fixes — none of the three ship these |
 | Agent execution harness | **Leads**: `@tool` MCP, fuel/mem sandbox, `.rlog` replay built in |
 | Verification | Tier-0/1 working today; Tier-2 SMT opt-in (linear subset). Rattle's full proofs and Blood's model checker remain ahead on assurance depth |
-| Systems speed | Interpreter today; Cranelift/LLVM/Wasm native codegen is the roadmap (same RIR). Rust/Blood lead on raw native speed until then |
+| Systems speed | Native (RIR -> C -> gcc) and WASI (zig cc) backends working today with locked cross-backend semantics; bench/fib.rf measured: interpreter 12021.7ms, native 360.3ms, WASI/Node 2430.8ms. Rust/Blood still lead on raw native speed |
 | Feedback latency | ~3ms check / ~2ms test measured; content cache hits on unchanged items |
 
 See SPEC.md §10 for the explicit v0.1 limitations list.

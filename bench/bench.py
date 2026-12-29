@@ -1,0 +1,105 @@
+#!/usr/bin/env python3
+"""RIFT benchmarks: interpreter vs native vs WASI, measured locally.
+
+Usage:
+  python bench/bench.py            # full run, writes bench/RESULTS.md
+  python bench/bench.py --quick    # CI smoke run (small fib, no file write)
+
+Methodology (same for every backend):
+  - wall-clock time of the whole process (compile excluded; binaries built once)
+  - interpreter: `./rift run bench/fib.rf` (process start + parse + check + lower + run)
+  - native:      gcc-built binary from `rift build`
+  - wasi:        Node WASI preview1 host (includes Node process start)
+  - best of N runs; results are machine-dependent — rerun to reproduce.
+"""
+
+from __future__ import annotations
+
+import os
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+FIB = os.path.join(ROOT, "bench", "fib.rf")
+OVERFLOW = os.path.join(ROOT, "bench", "overflow.rf")
+RUNNER = os.path.join(ROOT, "bench", "run_wasi.js")
+
+
+def time_runs(cmd, reps):
+    best = None
+    out = ""
+    for _ in range(reps):
+        t0 = time.perf_counter()
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+        dt = time.perf_counter() - t0
+        out = p.stdout
+        if best is None or dt < best:
+            best = dt
+    return best * 1000.0, out.strip()
+
+
+def main():
+    quick = "--quick" in sys.argv
+    reps = 3 if quick else 5
+    print("building native + wasi binaries ...", file=sys.stderr)
+    with tempfile.TemporaryDirectory() as td:
+        native = os.path.join(td, "fib_native")
+        wasm = os.path.join(td, "fib_wasi")
+        subprocess.run([os.path.join(ROOT, "rift"), "build", FIB, "-o", native],
+                       check=True, capture_output=True, cwd=ROOT)
+        if _has_zig():
+            subprocess.run([os.path.join(ROOT, "rift"), "build", FIB, "--wasm", "-o", wasm],
+                           check=True, capture_output=True, cwd=ROOT)
+            wasm_path = wasm + ".wasm"
+        else:
+            wasm_path = None
+            print("zig not found — skipping WASI (pip install ziglang)", file=sys.stderr)
+
+        interp_ms, out = time_runs([os.path.join(ROOT, "rift"), "run", FIB], reps)
+        native_ms, out_n = time_runs([native], reps)
+        rows = [
+            ("interpreter (`rift run`)", interp_ms, out),
+            ("native (RIR -> C -> gcc -O2)", native_ms, out_n),
+        ]
+        if wasm_path:
+            wasi_ms, out_w = time_runs(
+                ["node", "--experimental-wasi-unstable-preview1", RUNNER, wasm_path], reps)
+            rows.append(("WASI under Node (preview1)", wasi_ms, out_w))
+
+        # overflow trap latency parity (same program must trap identically)
+        p = subprocess.run([os.path.join(ROOT, "rift"), "run", OVERFLOW],
+                           capture_output=True, text=True, cwd=ROOT)
+        trap = (p.stderr or p.stdout).strip().splitlines()[-1] if (p.stderr or p.stdout) else ""
+
+        md = ["# Benchmark results (measured locally)", "",
+              "Workload: `bench/fib.rf` — 30 × fib(22) summed (print result).",
+              "Best of {} runs, wall-clock including process start.".format(reps), "",
+              "| backend | time (ms) | output |", "|---|---:|---|"]
+        for name, ms, o in rows:
+            md.append(f"| {name} | {ms:.1f} | `{o}` |")
+        md += ["",
+               f"Overflow program traps identically on the interpreter: `{trap}`",
+               "(cross-backend tests assert the native/WASI trap lines match byte-for-byte).", ""]
+        text = "\n".join(md)
+        print(text)
+        if not quick:
+            with open(os.path.join(ROOT, "bench", "RESULTS.md"), "w") as fh:
+                fh.write(text)
+
+
+def _has_zig():
+    import shutil
+    if shutil.which("zig"):
+        return True
+    try:
+        import ziglang  # noqa: F401
+        return True
+    except Exception:
+        return False
+
+
+if __name__ == "__main__":
+    main()

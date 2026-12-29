@@ -22,6 +22,8 @@ from .parser import ParseError, parse_source
 from .runtime import Ctx, RiftTrap
 from .store import ItemStore, cache_get, cache_put, content_hash
 
+CACHE_VERSION = "rir-v4"  # bump whenever RIR lowering or runtime semantics change
+
 try:
     import _bundle as _bundled_module
     BUNDLED_SOURCES = _bundled_module.SOURCES  # [[display, module, source], ...]
@@ -142,12 +144,12 @@ def lower_cached(prog, checker, root, files):
                 keys.append(f"{mod}::{it.name}=" + content_hash(format_item(it)))
     # CACHE_VERSION must be bumped whenever lowering semantics change,
     # otherwise stale RIR bundles survive code fixes.
-    bundle_key = content_hash("rir-v3|" + "|".join(sorted(keys)))
+    bundle_key = content_hash(CACHE_VERSION + "|" + "|".join(sorted(keys)))
     cached = cache_get(root, "bundle_" + bundle_key)
     if cached and "fns" in cached:
         try:  # backfill per-item markers for `check` cache stats
             for k in keys:
-                cache_put(root, "item_" + content_hash("rir-v3|" + k), {"key": k})
+                cache_put(root, "item_" + content_hash(CACHE_VERSION + "|" + k), {"key": k})
         except OSError:
             pass
         return cached["fns"], True, keys, bundle_key
@@ -155,7 +157,7 @@ def lower_cached(prog, checker, root, files):
     try:
         cache_put(root, "bundle_" + bundle_key, {"fns": fns})
         for k in keys:
-            kk = content_hash("rir-v3|" + k)
+            kk = content_hash(CACHE_VERSION + "|" + k)
             cache_put(root, "item_" + kk, {"key": k})
     except OSError:
         pass
@@ -220,7 +222,7 @@ def run_main(prog, checker, files, target, args, ctx, agent):
         if agent:
             print(t.to_agent(files[0][0] if files else ""))
         else:
-            eprint(f"{t.code} {t.msg}" + (f" [{t.sym}]" if t.sym else ""))
+            eprint(f"ERROR {t.code} {t.msg}" + (f" (at {t.sym})" if t.sym else ""))
             for ln in ctx.logs:
                 eprint(f"  log: {ln}")
         return 1
@@ -309,7 +311,7 @@ def cmd_check(args):
             for it in f.items:
                 if type(it).__name__ == "FnDef":
                     keys.append(f"{mod}::{it.name}=" + content_hash(format_item(it)))
-        keys = ["rir-v3|" + k for k in keys]
+        keys = [CACHE_VERSION + "|" + k for k in keys]
         hits, misses = cache_stats(keys, root)
     except OSError:
         pass
@@ -392,8 +394,41 @@ def cmd_run(args, sandbox=False):
     if loaded is None:
         return 1
     prog, checker, files, root, diags, filemap = loaded
+    if getattr(args, "native", False):
+        return _run_native(prog, checker, files, root, args, agent)
     ctx = _run_args_ctx(args, sandbox)
     return run_main(prog, checker, files, args.target, args, ctx, agent)
+
+
+def _run_native(prog, checker, files, root, args, agent):
+    import subprocess as _sp
+    from .cgen import CodegenError, compile_c, generate_c
+    fns, _hit, _keys, bundle_key = lower_cached(prog, checker, root, files)
+    entry = find_main(prog, files[0][1] if files else None)
+    if entry is None:
+        eprint("error: no fn main() found")
+        return 1
+    bindir = os.path.join(root, ".rift", "native")
+    os.makedirs(bindir, exist_ok=True)
+    binary = os.path.join(bindir, bundle_key)
+    if not os.path.exists(binary):
+        try:
+            csrc = generate_c(prog, fns, entry)
+            compile_c(csrc, binary, "native")
+        except CodegenError as e:
+            if agent:
+                print(json.dumps({"id": "E300", "msg": str(e)}, separators=(",", ":")))
+            else:
+                eprint(f"error: {e}")
+            return 1
+    env = dict(os.environ)
+    if getattr(args, "fuel", None):
+        env["RIFT_FUEL"] = str(parse_int_reward(args.fuel))
+    if getattr(args, "mem", None):
+        env["RIFT_MEM"] = str(parse_int_reward(args.mem))
+    if getattr(args, "seed", None):
+        env["RIFT_SEED"] = str(args.seed)
+    return _sp.run([binary], env=env).returncode
 
 
 def cmd_sandbox(args):
@@ -624,37 +659,57 @@ def cmd_patch(args):
 
 
 def cmd_build(args):
-    loaded_files = discover_files(args.target)
-    if not loaded_files:
-        eprint("error: no .rf files found")
+    agent = agent_on(args)
+    loaded = _load_or_report(args.target, agent)
+    if loaded is None:
         return 1
-    out = args.out or os.path.splitext(os.path.basename(loaded_files[0][0]))[0]
-    if getattr(args, "wasm", False):
-        # Portable payload: RIR component manifest (v0.1). Native code
-        # generation for wasm32 is roadmap; the JSON carries the exact
-        # lowered RIR a wasm backend consumes.
-        agent = agent_on(args)
-        loaded = _load_or_report(args.target, agent)
-        if loaded is None:
-            return 1
-        loaded = _check_gate(loaded, agent)
-        if loaded is None:
-            return 1
-        prog, checker, files, root, diags, filemap = loaded
-        fns, _h, _k, _b = lower_cached(prog, checker, root, files)
-        payload = {"component": "rift/v0.1", "target": "wasm",
-                   "symbols": sorted(fns.keys()), "rir": fns}
-        with open(out + ".wasm.json", "w", encoding="utf-8") as fh:
-            json.dump(payload, fh, separators=(",", ":"))
-        print(f"built {out}.wasm.json (RIR component payload, {len(fns)} fns)")
+    loaded = _check_gate(loaded, agent)
+    if loaded is None:
+        return 1
+    prog, checker, files, root, diags, filemap = loaded
+    stem = os.path.splitext(os.path.basename(files[0][0]))[0] if files else "app"
+    out = getattr(args, "out", None) or stem
+    if getattr(args, "zipapp", False) or getattr(args, "lib", False):
+        sources = [[d, m, s] for (d, m, _ap, s) in files]
+        with open(out, "wb") as fh:
+            fh.write(build_zipapp_bytes(sources))
+        os.chmod(out, 0o755)
+        print(f"built {out} (self-contained rift executable, zipapp)")
         return 0
-    # native-ish: self-contained zipapp executable (shebang + zip)
-    sources = [[d, m, s] for (d, m, _ap, s) in loaded_files]
-    with open(os.path.join(out), "wb") as fh:
-        fh.write(build_zipapp_bytes(sources))
-    os.chmod(out, 0o755)
-    print(f"built {out} (self-contained rift executable)")
-    return 0
+    from .cgen import CodegenError, compile_c, generate_c
+    fns, _hit, _keys, bundle_key = lower_cached(prog, checker, root, files)
+    entry = find_main(prog, files[0][1] if files else None)
+    if entry is None:
+        eprint("error: no fn main() found (native/wasm builds need an entry point)")
+        return 1
+    try:
+        csrc = generate_c(prog, fns, entry)
+    except CodegenError as e:
+        if agent:
+            print(json.dumps({"id": "E300", "msg": str(e)}, separators=(",", ":")))
+        else:
+            eprint(f"error: {e}")
+        return 1
+    try:
+        if getattr(args, "wasm", False):
+            wasm_out = out if out.endswith(".wasm") else out + ".wasm"
+            compile_c(csrc, wasm_out, "wasi")
+            manifest = {"component": "rift/v0.1", "target": "wasm32-wasi",
+                        "entry": entry, "symbols": sorted(fns.keys())}
+            with open(wasm_out + ".json", "w", encoding="utf-8") as fh:
+                json.dump(manifest, fh, separators=(",", ":"))
+            print(f"built {wasm_out} (WASI module, entry {entry})")
+            return 0
+        compile_c(csrc, out, "native")
+        os.chmod(out, 0o755)
+        print(f"built {out} (native binary via RIR -> C -> gcc)")
+        return 0
+    except CodegenError as e:
+        if agent:
+            print(json.dumps({"id": "E300", "msg": str(e)}, separators=(",", ":")))
+        else:
+            eprint(f"error: {e}")
+        return 1
 
 
 def build_zipapp_bytes(sources) -> bytes:
@@ -786,6 +841,8 @@ def build_parser():
     for name, fn in (("run", cmd_run), ("sandbox", cmd_sandbox)):
         sp = sub.add_parser(name, parents=[common])
         sp.add_argument("target", nargs="?")
+        sp.add_argument("--native", action="store_true",
+                        help="compile RIR to a native binary (gcc) and run it")
         sp.add_argument("--fuel"); sp.add_argument("--mem")
         sp.add_argument("--allow", action="append", default=[])
         sp.add_argument("--seed", type=int, default=0)
@@ -805,6 +862,7 @@ def build_parser():
     sp = sub.add_parser("build", parents=[common])
     sp.add_argument("target", nargs="?"); sp.add_argument("-o", "--out")
     sp.add_argument("--release", action="store_true"); sp.add_argument("--wasm", action="store_true")
+    sp.add_argument("--zipapp", action="store_true")
     sp.add_argument("--lib", action="store_true")
     sp.set_defaults(fn=cmd_build)
     sp = sub.add_parser("fmt", parents=[common])

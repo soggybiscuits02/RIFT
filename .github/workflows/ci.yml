@@ -1,0 +1,39 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install gcc (native backend) and ziglang (WASI backend)
+        run: |
+          sudo apt-get update -y && sudo apt-get install -y gcc
+          pip install ziglang
+      - name: Unit tests (incl. cross-backend interp/native/WASI consistency)
+        run: python -m unittest discover -s tests -v
+      - name: Examples check/run/test
+        run: |
+          for f in examples/*.rf; do
+            ./rift check "$f" && ./rift run "$f" && ./rift test "$f" || exit 1
+          done
+      - name: Native build smoke test
+        run: |
+          ./rift build examples/hello.rf -o /tmp/hello_native
+          diff <(/tmp/hello_native) <(./rift run examples/hello.rf)
+      - name: WASI build smoke test (Node preview1 host)
+        run: |
+          ./rift build examples/hello.rf --wasm -o /tmp/hello_wasi
+          node --experimental-wasi-unstable-preview1 bench/run_wasi.js /tmp/hello_wasi.wasm > /tmp/hello_wasi.out 2>/dev/null
+          diff /tmp/hello_wasi.out <(./rift run examples/hello.rf)
+      - name: Benchmarks
+        run: python bench/bench.py --quick
