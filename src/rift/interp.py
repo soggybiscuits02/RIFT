@@ -102,6 +102,27 @@ class Machine:
         Returns the function value via StopIteration.value."""
         ctx = self.ctx
         sym = fn.get("symbol", "?")
+        if fn.get("extern"):
+            # extern fn: native-only. Without an active Unsafe.mock this
+            # is a loud E904, never a silent stub result.
+            fname = sym.rsplit("::", 1)[-1]
+            handler = None
+            for eff, h in reversed(getattr(ctx, "mocks", [])):
+                if eff == "Unsafe":
+                    handler = h
+                    break
+            if handler is None:
+                raise RiftTrap("E904",
+                               f"extern fn '{fname}' requires a native build "
+                               f"(or Unsafe.mock in tests)", sym)
+            fnval = handler.map.get(fn["extern"])
+            if fnval is None:
+                fnval = handler.map.get(fname)
+            if fnval is None:
+                raise RiftTrap("E905",
+                               f"mock !Unsafe miss: no entry for '{fn['extern']}'",
+                               sym, fallible=True)
+            return self._call_value(fnval, list(args), sym, False)
         if self.depth > MAX_DEPTH:
             raise RiftTrap("E163", "call depth exceeded (possible unbounded recursion)", sym)
         self.depth += 1

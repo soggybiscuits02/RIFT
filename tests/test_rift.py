@@ -1620,5 +1620,94 @@ class TestUtf8ByteOffsets(unittest.TestCase):
             self.assertIn("salut ☃☃", sl)
 
 
+class TestExternFFI(unittest.TestCase):
+    """extern fn FFI: Tier-0 gate (E201/E210/E101), interp E904, mock
+    dispatch, fmt round-trip, CLI E095 guards."""
+
+    def test_missing_unsafe_e201_with_fix(self):
+        _p, _c, diags = compile_src("extern fn cos(x: f64) -> f64\n")
+        e201 = [d for d in diags if d.id == "E201"]
+        self.assertEqual(len(e201), 1)
+        agent = json.loads(e201[0].to_agent("t.rf"))
+        self.assertEqual(agent["fix"]["ins"], " !Unsafe")
+
+    def test_secret_param_e210(self):
+        _p, _c, diags = compile_src(
+            "extern fn leak(@secret k: str) -> str !Unsafe\n")
+        self.assertIn("E210", [d.id for d in diags])
+
+    def test_unmarshallable_types_e101(self):
+        _p, _c, diags = compile_src(
+            "extern fn f(xs: [u64]) -> u64 !Unsafe\n")
+        self.assertIn("E101", [d.id for d in diags])
+        _p, _c, diags = compile_src(
+            "extern fn g(s: str?) -> u64 !Unsafe\n")
+        self.assertIn("E101", [d.id for d in diags])
+        _p, _c, diags = compile_src(
+            "extern fn h() -> i64? !Unsafe\n")
+        self.assertIn("E101", [d.id for d in diags])
+
+    def test_interp_e904_unmocked(self):
+        src = ("extern fn cos(x: f64) -> f64 !Unsafe\n\n"
+               "fn main() !IO,Unsafe:\n  print(cos(0.0))\n")
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "app.rf")
+            with open(path, "w") as fh:
+                fh.write(src)
+            p = cli(["run", path], cwd=td)
+            self.assertEqual(p.returncode, 1)
+            self.assertIn("E904", p.stderr)
+
+    def test_mock_dispatch_in_tests(self):
+        src = ("extern fn cos(x: f64) -> f64 !Unsafe\n\n"
+               'test "mocked cos":\n'
+               '  with Unsafe.mock({"cos": |x: f64| 42.0}):\n'
+               "    assert cos(0.0) == 42.0\n")
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "app.rf")
+            with open(path, "w") as fh:
+                fh.write(src)
+            p = cli(["test", path], cwd=td)
+            self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
+
+    def test_fmt_roundtrip_and_sym_forms(self):
+        canon = ('@sym(my_cos)\n'
+                 'extern fn cos(x: f64) -> f64 !Unsafe\n\n'
+                 'fn main() !IO,Unsafe:\n  print(cos(0.0))\n')
+        self.assertEqual(format_source(canon), canon)
+        # quoted form parses to the same symbol
+        quoted = canon.replace("@sym(my_cos)", '@sym("my_cos")')
+        _p, _c, diags = compile_src(quoted)
+        self.assertEqual([d.id for d in diags], [])
+
+    def test_threaded_wasm_e095_cli(self):
+        src = ("fn inc(m: Mutex[u64, @lvl(1)]) -> u64:\n"
+               "  m.lock()\n  m.set(m.get() + 1)\n  m.unlock()\n"
+               "  ret m.get()\n\n"
+               "fn main() !IO:\n"
+               "  mut m: Mutex[u64, @lvl(1)] = Mutex(0)\n"
+               "  let rs = par [inc(m), inc(m)]\n  print(rs)\n")
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "app.rf")
+            with open(path, "w") as fh:
+                fh.write(src)
+            p = cli(["build", path, "-o", os.path.join(td, "x"),
+                     "--threaded", "--wasm", "--agent"], cwd=td)
+            self.assertEqual(p.returncode, 1)
+            self.assertEqual(json.loads(p.stdout.strip())["id"], "E095")
+
+    def test_threaded_record_replay_e095_cli(self):
+        src = "fn main() !IO:\n  print(1)\n"
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "app.rf")
+            with open(path, "w") as fh:
+                fh.write(src)
+            for cmd in ("record", "replay"):
+                p = cli([cmd, path, "--threaded", "--agent"], cwd=td)
+                self.assertEqual(p.returncode, 1, cmd)
+                self.assertEqual(json.loads(p.stdout.strip())["id"],
+                                 "E095", cmd)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

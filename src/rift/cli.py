@@ -22,7 +22,7 @@ from .parser import ParseError, parse_source
 from .runtime import Ctx, RiftTrap
 from .store import ItemStore, cache_get, cache_put, content_hash
 
-CACHE_VERSION = "rir-v7"  # bump whenever RIR lowering or runtime semantics change
+CACHE_VERSION = "rir-v8"  # bump whenever RIR lowering or runtime semantics change
 
 try:
     import _bundle as _bundled_module
@@ -409,6 +409,21 @@ def _run_args_ctx(args, sandbox):
                     fs_root=fs_root, allow_net=allow_net)
 
 
+def _e095(agent, msg):
+    if agent:
+        print(json.dumps({"id": "E095", "msg": msg}, separators=(",", ":")))
+    else:
+        eprint(f"error: E095: {msg}")
+    return 1
+
+
+def _link_args(args):
+    out = list(getattr(args, "link_obj", None) or [])
+    for lib in (getattr(args, "link", None) or []):
+        out.append(lib if str(lib).startswith("-") else "-l" + str(lib))
+    return out
+
+
 def cmd_run(args, sandbox=False):
     agent = agent_on(args)
     loaded = _load_or_report(args.target, agent)
@@ -418,7 +433,10 @@ def cmd_run(args, sandbox=False):
     if loaded is None:
         return 1
     prog, checker, files, root, diags, filemap = loaded
-    if getattr(args, "native", False):
+    if getattr(args, "threaded", False) and sandbox:
+        return _e095(agent, "--threaded is not available under `rift sandbox` "
+                           "(sandbox runs are interpreted)")
+    if getattr(args, "native", False) or getattr(args, "threaded", False):
         return _run_native(prog, checker, files, root, args, agent)
     ctx = _run_args_ctx(args, sandbox)
     return run_main(prog, checker, files, args.target, args, ctx, agent)
@@ -434,11 +452,17 @@ def _run_native(prog, checker, files, root, args, agent):
         return 1
     bindir = os.path.join(root, ".rift", "native")
     os.makedirs(bindir, exist_ok=True)
-    binary = os.path.join(bindir, bundle_key)
+    threaded = bool(getattr(args, "threaded", False))
+    link_args = _link_args(args)
+    cache_tag = bundle_key + ("_thr" if threaded else "")
+    if link_args:
+        cache_tag += "_lnk" + content_hash("|".join(link_args))[:8]
+    binary = os.path.join(bindir, cache_tag)
     if not os.path.exists(binary):
         try:
-            csrc = generate_c(prog, fns, entry)
-            compile_c(csrc, binary, "native")
+            csrc = generate_c(prog, fns, entry, threaded=threaded)
+            compile_c(csrc, binary, "native", link_args=link_args,
+                      threaded=threaded)
         except CodegenError as e:
             if agent:
                 print(json.dumps({"id": "E300", "msg": str(e)}, separators=(",", ":")))
@@ -460,6 +484,9 @@ def cmd_sandbox(args):
 
 
 def cmd_record(args):
+    if getattr(args, "threaded", False):
+        return _e095(agent_on(args), "--threaded opts out of deterministic "
+                       "replay: recording requires the sequential par schedule")
     agent = agent_on(args)
     loaded = _load_or_report(args.target, agent)
     if loaded is None:
@@ -475,6 +502,9 @@ def cmd_record(args):
 
 
 def cmd_replay(args):
+    if getattr(args, "threaded", False):
+        return _e095(agent_on(args), "--threaded opts out of deterministic "
+                       "replay: replay requires the sequential par schedule")
     agent = agent_on(args)
     trace_path = getattr(args, "trace", None) or "trace.rlog"
     if not os.path.exists(trace_path):
@@ -786,13 +816,20 @@ def cmd_build(args):
         print(f"built {out} (self-contained rift executable, zipapp)")
         return 0
     from .cgen import CodegenError, compile_c, generate_c
+    threaded = bool(getattr(args, "threaded", False))
+    link_args = _link_args(args)
+    if getattr(args, "wasm", False) and threaded:
+        return _e095(agent, "threaded par not supported on wasm32-wasi")
+    if getattr(args, "wasm", False) and link_args:
+        return _e095(agent, "--link-obj/--link are native-only "
+                           "(not supported for --wasm)")
     fns, _hit, _keys, bundle_key = lower_cached(prog, checker, root, files)
     entry = find_main(prog, files[0][1] if files else None)
     if entry is None:
         eprint("error: no fn main() found (native/wasm builds need an entry point)")
         return 1
     try:
-        csrc = generate_c(prog, fns, entry)
+        csrc = generate_c(prog, fns, entry, threaded=threaded)
     except CodegenError as e:
         if agent:
             print(json.dumps({"id": "E300", "msg": str(e)}, separators=(",", ":")))
@@ -809,7 +846,7 @@ def cmd_build(args):
                 json.dump(manifest, fh, separators=(",", ":"))
             print(f"built {wasm_out} (WASI module, entry {entry})")
             return 0
-        compile_c(csrc, out, "native")
+        compile_c(csrc, out, "native", link_args=link_args, threaded=threaded)
         os.chmod(out, 0o755)
         print(f"built {out} (native binary via RIR -> C -> gcc)")
         return 0
@@ -962,6 +999,13 @@ def build_parser():
         sp.add_argument("target", nargs="?")
         sp.add_argument("--native", action="store_true",
                         help="compile RIR to a native binary (gcc) and run it")
+        sp.add_argument("--threaded", action="store_true",
+                        help="run natively with real pthreads for par (implies --native; "
+                             "opts out of deterministic replay)")
+        sp.add_argument("--link-obj", action="append", default=[],
+                        help="link a native object file into the binary (repeatable)")
+        sp.add_argument("--link", action="append", default=[],
+                        help="link a native library by name, e.g. --link sqlite3 (repeatable)")
         sp.add_argument("--fuel"); sp.add_argument("--mem")
         sp.add_argument("--allow", action="append", default=[])
         sp.add_argument("--seed", type=int, default=0)
@@ -969,10 +1013,14 @@ def build_parser():
     sp = sub.add_parser("record", parents=[common])
     sp.add_argument("target", nargs="?"); sp.add_argument("--out", default="trace.rlog")
     sp.add_argument("--fuel"); sp.add_argument("--mem"); sp.add_argument("--seed", type=int, default=0)
+    sp.add_argument("--threaded", action="store_true",
+                    help="rejected with E095: recording is sequential by design")
     sp.set_defaults(fn=cmd_record)
     sp = sub.add_parser("replay", parents=[common])
     sp.add_argument("target", nargs="?"); sp.add_argument("--trace", default="trace.rlog")
     sp.add_argument("--fuel"); sp.add_argument("--mem"); sp.add_argument("--seed", type=int, default=0)
+    sp.add_argument("--threaded", action="store_true",
+                    help="rejected with E095: replay is sequential by design")
     sp.set_defaults(fn=cmd_replay)
     sp = sub.add_parser("test", parents=[common])
     sp.add_argument("target", nargs="?"); sp.add_argument("filter", nargs="?")
@@ -983,6 +1031,12 @@ def build_parser():
     sp.add_argument("--release", action="store_true"); sp.add_argument("--wasm", action="store_true")
     sp.add_argument("--zipapp", action="store_true")
     sp.add_argument("--lib", action="store_true")
+    sp.add_argument("--threaded", action="store_true",
+                    help="lower par to real pthreads (native only; conflicts with --wasm)")
+    sp.add_argument("--link-obj", action="append", default=[],
+                    help="link a native object file into the binary (repeatable)")
+    sp.add_argument("--link", action="append", default=[],
+                    help="link a native library by name, e.g. --link sqlite3 (repeatable)")
     sp.set_defaults(fn=cmd_build)
     sp = sub.add_parser("fmt", parents=[common])
     sp.add_argument("files", nargs="*"); sp.add_argument("--check", action="store_true")

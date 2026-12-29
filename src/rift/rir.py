@@ -104,7 +104,9 @@ class Lowerer:
         for mod, f in self.prog.modules.items():
             for it in f.items:
                 if type(it).__name__ == "FnDef":
-                    if getattr(it, "is_async", False) and it.kind == "fn":
+                    if getattr(it, "is_extern", False):
+                        self.lower_extern(mod, it)
+                    elif getattr(it, "is_async", False) and it.kind == "fn":
                         self.lower_async(mod, it)
                     else:
                         self.lower_fn(mod, it)
@@ -113,6 +115,30 @@ class Lowerer:
             fn.pop("_next_val", None)
             fn.pop("_next_block", None)
         return self.fns
+
+    def lower_extern(self, mod, decl):
+        """extern fn -> stub RIR fn marked with the C symbol; interp
+        raises E904 (or dispatches Unsafe.mock), cgen emits marshalling."""
+        sym = f"{mod}::{decl.name}"
+        fn = self.new_fn(sym, [p.name for p in decl.params])
+        entry = self.new_block(fn)
+        fn["entry"] = entry
+        param_slots = []
+        for p in decl.params:
+            param_slots.append(self.fresh_slot(fn, p.name, "arc"))
+        fn["param_slots"] = param_slots
+        csym = decl.name
+        for a in decl.attrs:
+            if a.name == "sym" and a.args:
+                csym = str(a.args[0])
+        fn["extern"] = csym
+        self._cur = entry
+        none_v = self.const(fn, entry, None)
+        self.set_term(fn, entry, {"kind": "ret", "val": none_v})
+        self.fns[sym] = fn
+        fn.pop("_next_val", None)
+        fn.pop("_next_block", None)
+        return fn
 
     # ------------------------------------------------------------ async
     def lower_async(self, mod, decl):

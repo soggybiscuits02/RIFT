@@ -69,13 +69,14 @@ class ItemStore:
                 continue
             if depth == 0 and t.kind in ("At", "KwPub", "KwFn", "KwType",
                                          "KwEnum", "KwTest", "KwProp") or \
-                    (depth == 0 and t.kind == "Ident" and t.value == "verify"):
+                    (depth == 0 and t.kind == "Ident" and t.value in ("verify", "extern")):
                 i = self._index_item(toks, i, module, display, abspath, bsrc)
                 continue
             i += 1
 
     def _index_item(self, toks, idx, module, display, abspath, bsrc):
         item_start = toks[idx].span.start
+        is_extern = toks[idx].kind == "Ident" and toks[idx].value == "extern"
         kind = "fn"
         name = ""
         refs: set = set()
@@ -107,6 +108,10 @@ class ItemStore:
                 sig_end = tk.span.start
                 found_body = True
                 j += 2
+                break
+            elif tk.kind == "Newline" and is_extern:
+                sig_end = tk.span.end
+                j += 1
                 break
             elif tk.kind == "Newline" and kind in ("type", "enum"):
                 sig_end = tk.span.end

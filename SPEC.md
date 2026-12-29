@@ -172,6 +172,39 @@ vtable (see ARCHITECTURE.md), which is also what makes sandboxed
 denial (`E903`), deterministic `record`/`replay` (`.rlog`), and
 MCP `@tool` firewalls possible without recompiling.
 
+### FFI: `extern fn`
+
+Native code is imported, never assumed. A declaration at column 0:
+
+```
+extern fn cos(x: f64) -> f64 !Unsafe
+@sym("sqlite3_open")   # optional: C symbol differs from the Rift name
+extern fn db_open(path: str, out: Ptr) -> i32 !Unsafe
+```
+
+- `extern` is a contextual keyword (like `async`); the declaration
+  has no body and no contracts. Every `extern fn` **must** declare
+  `!Unsafe` — a missing gate is `E201` with fix `!Unsafe` inserted,
+  so `rift sandbox`/`rift mcp` can never silently invoke native
+  symbols (`!Unsafe` is denied by default, `E903`, unless granted).
+- `@secret` parameters cannot cross the boundary (`E210`; pass
+  `redact(...)` output instead), and `~T` borrows are rejected.
+- Link with `rift build --link-obj foo.o --link sqlite3` (same flags
+  on `rift run --native/--threaded`). Both are native-only: with
+  `--wasm` they fail loudly with `E095`.
+- The interpreter never calls native code: an unmocked `extern fn`
+  traps `E904`. Tests may supply a fake:
+  `with Unsafe.mock({"cos": |x: f64| 42.0}): ...`.
+- Marshalling (C11): `i64/u64/i32/u32` ↔ exact-width C ints (narrowing
+  args are range-checked, `E152`); `f64/f32` ↔ `double/float`;
+  `bool` ↔ `_Bool`; omitted `->` ↔ `void`; `str` params are
+  NUL-terminated UTF-8 (interior NUL traps `E153`), `str` returns are
+  copied (`NULL` traps `E153`); return-only `str?` maps `NULL` to
+  `None`; `Ptr`/`Ptr?` ↔ `void*` opaque handles (no arithmetic, no
+  dereference; `Ptr` traps on `NULL`, `Ptr?` maps `NULL` to `None`).
+  Other types (lists, structs, `str?` params, `i64?` returns) are
+  rejected at Tier-0 with `E101`.
+
 ## 6. Verification tiers
 
 | Tier | Trigger | Engine | Cost target |
@@ -223,10 +256,16 @@ One binary: `rift init|check|run|build|test|sandbox|fmt|map|slice|
 patch|record|replay|mcp|spec|eval|migrate|import-py|import-ts`.
 
 - `check [--prove] [--emit-smt]` — Tier-0 (+Tier-2 obligations).
-- `run|record|replay|sandbox [--fuel=N] [--mem=BYTES] [--allow=fs:PATH] [--allow=net:HOST] [--seed=N]`
+- `run|record|replay|sandbox [--fuel=N] [--mem=BYTES] [--allow=fs:PATH] [--allow=net:HOST] [--seed=N] [--native] [--threaded] [--link-obj=FILE]... [--link=LIB]...`
+  `--threaded` lowers `par` to real pthreads (native only, implies
+  `--native` on `run`); combined with `--wasm`, `--trace`, `record`,
+  or `replay` it fails loudly with `E095` — threaded execution opts
+  out of deterministic replay by design.
 - `test [file] [filter] [--iterations=N]` — `test`/`prop`/`verify`.
-- `build [--release] [--wasm] [-o OUT]` — self-contained executable
-  zipapp (native) or RIR component JSON (`--wasm`).
+- `build [--release] [--wasm] [-o OUT] [--threaded] [--link-obj=FILE]... [--link=LIB]...`
+  — self-contained executable zipapp (native) or RIR component JSON
+  (`--wasm`). `--link-obj`/`--link` wire native objects/libraries
+  into `extern fn` calls (native only).
 - `fmt [--check] [--stdout]` — canonical, idempotent.
 - `map` — ~signature skeleton. `slice <sym>` — self-contained buffer
   (target + transitive types + callee signatures). `patch <sym>
@@ -265,6 +304,14 @@ patch|record|replay|mcp|spec|eval|migrate|import-py|import-ts`.
 - Ranges are lazy. Integer division truncates. `for` over a list
   binds elements; over `0..n` binds indices (bounds proven for
   `req i < xs.len()`-style headers).
+- `par` is sequential-by-default on every backend (branch order,
+  100% interp == native == WASI parity, deterministic `.rlog`
+  replay). `--threaded` (native builds only) extracts each branch
+  to its own pthread with per-thread fuel/memory state merged at
+  join, and `Mutex` becomes a real `pthread_mutex_t`; branch-order
+  observability (e.g. result ordering) then follows the OS schedule,
+  while Tier-0 `E150`/`E151` still guarantee data-race-free,
+  lock-order-safe programs, so mutex-guarded results are identical.
 - Modules are flat and order-independent: a directory is a namespace,
   files in a directory share a module, visibility is `pub` or private,
   and calls resolve by short name across modules.

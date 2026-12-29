@@ -327,6 +327,8 @@ class Checker:
             base = ("int", True, int(name[1:]))
         elif name in ("f32", "f64"):
             base = ("float", int(name[1:]))
+        elif name == "Ptr":
+            base = ("ptr",)
         elif name == "bool":
             base = T_BOOL
         elif name == "str":
@@ -520,6 +522,11 @@ class Checker:
             eenv["res"] = ValInfo.of(ret_ty)
             self.check_expr(e, eenv, set(decl.effects) if decl.kind == "fn" else set(ALL_EFFECTS))
         self._contract_ctx = None
+        if getattr(decl, "is_extern", False):
+            self._check_extern(decl, sym, ret_ty)
+            self.slot_modes[sym] = modes
+            self.generic_map = {}
+            return
         allowed = set(ALL_EFFECTS) if decl.kind != "fn" else set(decl.effects)
         self.check_block(decl.body, env, allowed, sym)
         # implicit void return
@@ -528,6 +535,59 @@ class Checker:
             # intentionally Tier-0 lenient: interp returns None -> trap check.
         self.slot_modes[sym] = modes
         self.generic_map = {}
+
+    def _check_extern(self, decl, sym, ret_ty):
+        """Tier-0 rules for `extern fn`: mandatory !Unsafe gate (E201),
+        FFI-marshallable types only (E101), no @secret across the
+        boundary (E210), no ~T borrows (E101)."""
+        if "Unsafe" not in decl.effects:
+            ins = " !Unsafe" if not decl.effects else ", Unsafe"
+            self.diag("E201", sym, decl.span,
+                      "extern fn must declare !Unsafe (native code is outside the sandbox)",
+                      have=", ".join(decl.effects) or "pure",
+                      need="!Unsafe", fix_ins=ins,
+                      fix_at=decl.effect_span_end)
+
+        def ffi_base(ty):
+            ty = self.resolve(ty)
+            if ty[0] == "opt":
+                return self.resolve(ty[1]), True
+            return ty, False
+
+        def ok_scalar(ty, allow_void=False):
+            if ty[0] in ("int", "float", "bool", "str", "ptr"):
+                return True
+            return allow_void and ty == T_VOID
+
+        for p in decl.params:
+            if p.secret:
+                self.diag("E210", sym, p.span,
+                          f"@secret parameter '{p.name}' cannot cross an extern fn boundary",
+                          have="@secret", need="redact(...) before the call")
+            if p.own == "~":
+                self.diag("E101", sym, p.span,
+                          f"borrowed parameter '{p.name}' cannot cross an extern fn boundary",
+                          have="~T", need="owned value")
+            pty = self.tyref_to_ty(p.ty, self.generic_map) if p.ty else T_ANY
+            base, is_opt = ffi_base(pty)
+            if is_opt and base == T_STR:
+                self.diag("E101", sym, p.span,
+                          f"optional str parameter '{p.name}' is return-only at the FFI boundary",
+                          have="str?", need="str")
+                continue
+            if not ok_scalar(base):
+                self.diag("E101", sym, p.span,
+                          f"parameter '{p.name}' type cannot cross an extern fn boundary",
+                          have=str(base), need="i64/u64/i32/u32/f32/f64/bool/str/Ptr")
+        rbase, ropt = ffi_base(ret_ty)
+        if ropt and rbase not in (T_STR, ("ptr",)):
+            self.diag("E101", sym, decl.span,
+                      "optional return at the FFI boundary is only supported for str?/Ptr?",
+                      have=str(ret_ty), need="str? or Ptr?")
+        elif not ok_scalar(rbase, allow_void=True):
+            self.diag("E101", sym, decl.span,
+                      "return type cannot cross an extern fn boundary",
+                      have=str(ret_ty), need="i64/u64/i32/u32/f32/f64/bool/str/Ptr/str?/Ptr?/void")
 
     # ------------------------------------------------------------ helpers
     def _len_target(self, expr):

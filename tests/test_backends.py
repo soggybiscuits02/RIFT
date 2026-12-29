@@ -354,5 +354,145 @@ def run_interpreted_fuel(src, fuel):
     return out, err
 
 
+class TestFFINative(unittest.TestCase):
+    """extern fn marshalling on the native backend (libm + custom .o),
+    interp E904, and threaded-par cross-backend parity."""
+
+    def _csrc(self, src, threaded=False):
+        from rift.cgen import generate_c
+        f = parse_source(src, "prog", "prog.rf")
+        prog, chk = prepare_program({"prog": f})
+        diags = chk.check_program()
+        if diags:
+            raise AssertionError(f"check errors: {[d.id for d in diags]}")
+        fns = lower_program(prog, chk)
+        return generate_c(prog, fns, "prog::main", threaded=threaded)
+
+    def _build_ex(self, src, link_args=(), threaded=False):
+        from rift.cgen import compile_c
+        csrc = self._csrc(src, threaded=threaded)
+        td = tempfile.mkdtemp(prefix="rift-ffi-")
+        out = os.path.join(td, "prog")
+        compile_c(csrc, out, "native", link_args=link_args,
+                  threaded=threaded)
+        os.chmod(out, 0o755)
+        return out
+
+    @unittest.skipUnless(HAS_GCC, "gcc required")
+    def test_libm_cos(self):
+        src = ("extern fn cos(x: f64) -> f64 !Unsafe\n\n"
+               "fn main() !IO,Unsafe:\n  print(cos(0.0))\n")
+        path = self._build_ex(src, link_args=("-lm",))
+        try:
+            lines, err, rc = run_native(path)
+        finally:
+            shutil.rmtree(os.path.dirname(path), ignore_errors=True)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(lines, ["1.0"])
+
+    @unittest.skipUnless(HAS_GCC, "gcc required")
+    def test_custom_object_str_ptr(self):
+        helper_c = r'''
+#include <stddef.h>
+#include <stdlib.h>
+#include <string.h>
+static char buf[128];
+const char *greet(const char *name) {
+    const char *pre = "hello ";
+    size_t n = strlen(pre);
+    memcpy(buf, pre, n); memcpy(buf + n, name, strlen(name) + 1);
+    return buf;
+}
+const char *maybe_greet(const char *name) {
+    if (!name || !*name) return NULL;
+    return greet(name);
+}
+void *box_long(long long v) { long long *p = (long long*)malloc(sizeof(long long)); *p = v; return p; }
+long long unbox_long(void *p) { return *(const long long*)p; }
+void *null_ptr(void) { return NULL; }
+'''
+        src = ("extern fn greet(name: str) -> str !Unsafe\n"
+               "extern fn maybe_greet(name: str) -> str? !Unsafe\n"
+               "extern fn box_long(v: i64) -> Ptr !Unsafe\n"
+               "extern fn unbox_long(p: Ptr) -> i64 !Unsafe\n"
+               "extern fn null_ptr() -> Ptr? !Unsafe\n\n"
+               "fn main() !IO,Unsafe:\n"
+               '  print(greet("rift"))\n'
+               '  print(maybe_greet("ffi"))\n'
+               '  print(maybe_greet(""))\n'
+               "  let p = box_long(123456789)\n"
+               "  print(unbox_long(p))\n"
+               "  print(null_ptr())\n")
+        with tempfile.TemporaryDirectory() as td:
+            cpath = os.path.join(td, "helper.c")
+            opath = os.path.join(td, "helper.o")
+            with open(cpath, "w") as fh:
+                fh.write(helper_c)
+            p = subprocess.run(["gcc", "-c", "-O2", cpath, "-o", opath],
+                               capture_output=True, text=True, timeout=60)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            path = self._build_ex(src, link_args=(opath,))
+            try:
+                lines, err, rc = run_native(path)
+            finally:
+                shutil.rmtree(os.path.dirname(path), ignore_errors=True)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(lines, ["hello rift", "hello ffi", "None",
+                                 "123456789", "None"])
+
+    def test_interp_e904(self):
+        src = ("extern fn cos(x: f64) -> f64 !Unsafe\n\n"
+               "fn main() !IO,Unsafe:\n  print(cos(0.0))\n")
+        _lines, err = run_interpreted(src)
+        self.assertIsNotNone(err)
+        self.assertEqual(err.code, "E904")
+
+    def test_threaded_wasm_and_link_wasi_e095(self):
+        from rift.cgen import CodegenError, compile_c
+        src = ("fn inc(m: Mutex[u64, @lvl(1)]) -> u64:\n"
+               "  m.lock()\n  m.set(m.get() + 1)\n  m.unlock()\n"
+               "  ret m.get()\n\n"
+               "fn main() !IO:\n"
+               "  mut m: Mutex[u64, @lvl(1)] = Mutex(0)\n"
+               "  let rs = par [inc(m), inc(m)]\n  print(rs)\n")
+        csrc_thr = self._csrc(src, threaded=True)
+        with tempfile.TemporaryDirectory() as td:
+            out = os.path.join(td, "x.wasm")
+            with self.assertRaises(CodegenError) as cm:
+                compile_c(csrc_thr, out, "wasi", threaded=True)
+            self.assertIn("E095", str(cm.exception))
+            with self.assertRaises(CodegenError) as cm:
+                compile_c(csrc_thr, out, "wasi", link_args=("foo.o",))
+            self.assertIn("E095", str(cm.exception))
+
+    def test_threaded_par_mutex_parity(self):
+        src = ("fn inc(m: Mutex[u64, @lvl(1)]) -> u64:\n"
+               "  m.lock()\n  m.set(m.get() + 1)\n  m.unlock()\n"
+               "  ret m.get()\n\n"
+               "fn main() !IO:\n"
+               "  mut m: Mutex[u64, @lvl(1)] = Mutex(0)\n"
+               "  let rs = par [inc(m), inc(m), inc(m), inc(m), inc(m)]\n"
+               "  mut total: u64 = 0\n"
+               "  for v in rs:\n"
+               "    total = total + v\n"
+               "  print(total)\n"
+               "  print(m.get())\n")
+        expected = ["15", "5"]
+        # interp + sequential native + WASI: identical order-insensitive
+        # aggregates (sum 1..5 == 15, counter == 5) on every backend.
+        for name, lines, stderr, rc in all_backends(src):
+            self.assertEqual(lines, expected, name)
+            self.assertEqual(rc, 0, f"{name}: {stderr}")
+        # threaded native: real pthreads, same aggregates.
+        if HAS_GCC:
+            path = self._build_ex(src, threaded=True)
+            try:
+                lines, err, rc = run_native(path)
+            finally:
+                shutil.rmtree(os.path.dirname(path), ignore_errors=True)
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(lines, expected)
+
+
 if __name__ == "__main__":
     unittest.main()

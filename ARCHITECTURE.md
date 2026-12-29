@@ -133,8 +133,16 @@ and edit-to-diagnosis latency via `rift patch --verify --agent`
    remaining: full functional translation (loop invariants,
    interprocedural summaries, array contents), `@total` variant
    proofs.
-4. Threaded native `par` (pthreads). (`par`/`Mutex[@lvl]` lower
-   with Tier-0 E150/E151 checks and interpreter interleaving
-   exploration; stackless `async` lowers to poll state machines;
-   `@derive` lowers AST-to-AST in `prepare_program`.)
+4. Threaded native `par` — **landed** (`--threaded`, native only):
+   cgen extracts each par branch's block range into its own C
+   function run on a pthread (`pthread_create`/`pthread_join`),
+   with a per-branch arg struct (slot pointers + captured registers)
+   and per-thread fuel/memory state merged back at join; `Mutex`
+   becomes a real `pthread_mutex_t`. Sequential remains the default
+   everywhere (deterministic `.rlog` replay); `--threaded` combined
+   with `--wasm`/`--trace`/`record`/`replay` fails loudly (`E095`).
+   (`par`/`Mutex[@lvl]` lower with Tier-0 E150/E151 checks and
+   interpreter interleaving exploration; stackless `async` lowers
+   to poll state machines; `@derive` lowers AST-to-AST in
+   `prepare_program`.)
 5. `riftd` daemon + LMDB store replacing the file cache.

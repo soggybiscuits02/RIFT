@@ -1,7 +1,7 @@
 SPEC_COMPACT = r"""RIFT v0.1 — compact spec for agents (full text: SPEC.md)
 
 KEYWORDS (20 hard): fn let mut type enum if else for in match ret use pub test prop req ens with as await
-CONTEXTUAL: where own verify old (while/assert are parser-contextual too)
+CONTEXTUAL: where own verify old extern async (while/assert are parser-contextual too)
 BLOCKS: indentation (2 spaces), `:` opens. No `;`, no braces for blocks.
 SIGILS: ? propagate, ! effect/force-unwrap, @attr/@secret/@tool/@verify/@total/@derive/@dep/@c_import, ~ borrow view, .. / ..= range.
 
@@ -20,6 +20,10 @@ FN:     [pub] fn name[T: Ord](params) -> Ret !Effects:
 PARAMS: [~|own] name: Type   @secret name: Type (taint: cannot reach !IO/!Net/!FS/!Log sink; use redact(x))
         Missing type annotation = E120. Signatures explicit; bodies infer (HM-lite).
 EFFECTS: !FS !Net !IO !Log !Clock !Rand !Unsafe !Err — pure fn has no ! clause.
+FFI: extern fn name(params) -> Ret !Unsafe   (native import; !Unsafe mandatory -> E201+fix;
+        @sym("csym") renames; @secret blocked E210; build --link-obj foo.o --link lib;
+        interp traps E904 unless Unsafe.mock(...); types: i64/u64/i32/u32/f32/f64/bool/
+        str (NUL-checked), return-only str?, Ptr/Ptr? opaque void*, void)
         Calling a fn whose effects are undeclared here = E201 (agent fix inserts ` !Eff`).
         with FS.mock({"/path": "..."}):   swaps capability handler in O(1) (also Net.mock).
 VALUES: literals 1 1.5 "s" 'multi-line' true false None
@@ -50,7 +54,10 @@ PRECEDENCE: or < and < range(..) < == != < < <= > >= < + - < * / % & ^ < unary <
 ASYNC: async fn f(...) -> T call -> Task[T] (body not run); t.poll() -> T? (None while suspended);
         await t (task var only, E167) drives t + dependency chain to T. In async fn, await must be a
         whole statement. await/poll need the async fn's effects (E201); creation is effect-free.
-PAR: par [e0, e1, ...] -> [v0, v1, ...] branch order; branches must be disjoint (E151:
+PAR: par [e0, e1, ...] -> [v0, v1, ...] sequential branch order by default (deterministic
+        replay); --threaded native builds only: real pthreads + pthread_mutex_t, per-thread
+        fuel/mem merged at join; --threaded+--wasm/--trace/record/replay -> E095.
+        Branches must be disjoint (E151:
         no write races read/write, no shared mutating cap op). Mutex[T, @lvl(N)] via Mutex(v),
         .lock()/.unlock()/.get()/.set(v); acquiring L while holding >=L is E150 lock_order_inversion.
 MEMORY: default T = Perceus ARC (no 'a lifetimes). own T linear zero-RC. ~T second-class:

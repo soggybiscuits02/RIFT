@@ -41,9 +41,11 @@ def _sy(qname: str) -> str:
 RUNTIME_C = r"""
 #define _POSIX_C_SOURCE 200809L
 #define _DEFAULT_SOURCE 1
+#define _DEFAULT_SOURCE 1
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <inttypes.h>
 #include <stdint.h>
 #include <stdbool.h>
 #include <math.h>
@@ -51,7 +53,7 @@ RUNTIME_C = r"""
 #include <ctype.h>
 #include <unistd.h>
 
-enum { T_NONE, T_INT, T_FLOAT, T_STR, T_BOOL, T_LIST, T_STRUCT, T_ENUM, T_ERR };
+enum { T_NONE, T_INT, T_FLOAT, T_STR, T_BOOL, T_LIST, T_STRUCT, T_ENUM, T_ERR, T_PTR };
 typedef struct Val Val;
 struct Val {
     int tag;
@@ -61,14 +63,19 @@ struct Val {
     Val **elems;            /* LIST items / STRUCT field values */
     char **fnames;          /* STRUCT field names */
     long len, cap;
+    void *user;             /* PTR payload / threaded Mutex pthread_mutex_t* */
 };
 
-static long long fuel_remaining = -1;
-static long long mem_used = 0;
-static long long mem_limit = -1;
-static int call_depth = 0;
-static const char *trap_code = "", *trap_msg = "", *trap_sym = "";
-static int trap_fallible = 0;
+/* Per-thread runtime state (threaded mode: _Thread_local; default:
+   single-threaded globals, same storage). Each par branch runs against
+   its own child state; fuel is split so the total budget is preserved,
+   and children merge usage back at join. */
+static _Thread_local long long fuel_remaining = -1;
+static _Thread_local long long mem_used = 0;
+static _Thread_local long long mem_limit = -1;
+static _Thread_local int call_depth = 0;
+static _Thread_local const char *trap_code = "", *trap_msg = "", *trap_sym = "";
+static _Thread_local int trap_fallible = 0;
 
 static void die_trap(void) {
     fprintf(stderr, "ERROR %s %s (at %s)\n", trap_code, trap_msg, trap_sym);
@@ -92,6 +99,7 @@ static Val *mk_none(void) { return box(T_NONE); }
 static Val *mk_int(int64_t x) { Val *v = box(T_INT); v->i = x; return v; }
 static Val *mk_float(double x) { Val *v = box(T_FLOAT); v->f = x; return v; }
 static Val *mk_bool(int x) { Val *v = box(T_BOOL); v->i = x ? 1 : 0; return v; }
+static Val *mk_ptr(void *p) { Val *v = box(T_PTR); v->user = p; return v; }
 static Val *mk_strn(const char *s, size_t n) {
     Val *v = box(T_STR); char *p = (char*)malloc(n + 1);
     memcpy(p, s, n); p[n] = 0; v->s = p; v->len = (long)n; return v;
@@ -155,6 +163,7 @@ static char *fmt_val(Val *v, char *buf, size_t cap) {
         case T_INT: snprintf(buf, cap, "%lld", (long long)v->i); break;
         case T_FLOAT: fmt_float(v->f, buf, cap); break;
         case T_ENUM: snprintf(buf, cap, "%s", v->s); break;
+        case T_PTR: snprintf(buf, cap, "ptr(%p)", v->user); break;
         case T_STR: snprintf(buf, cap, "%s", v->s); break;
         case T_LIST: {
             size_t o = 0; buf[0] = 0;
@@ -200,6 +209,7 @@ static int val_eq(Val *a, Val *b) {
         case T_NONE: return 1;
         case T_INT: case T_BOOL: return a->i == b->i;
         case T_FLOAT: return a->f == b->f;
+        case T_PTR: return a->user == b->user;
         case T_STR: case T_ENUM: return strcmp(a->s, b->s) == 0;
         case T_LIST:
             if (a->len != b->len) return 0;
@@ -688,6 +698,53 @@ static void init_limits(void) {
 """
 
 
+RUNTIME_THREAD_C = r"""
+__RUNTIME_BASE__
+#include <pthread.h>
+static Val *mutex_new_val(Val *init, long long level, const char *sym) {
+    char *names[3] = { "value", "locked", "level" };
+    Val *vals[3] = { init, mk_bool(0), mk_int(level) };
+    Val *v = mk_struct("Mutex", names, vals, 3);
+    pthread_mutex_t *mm = (pthread_mutex_t*)malloc(sizeof(pthread_mutex_t));
+    if (!mm || pthread_mutex_init(mm, NULL) != 0)
+        trap_now("E300", "pthread_mutex_init failed", sym);
+    v->user = mm;
+    return v;
+}
+static Val *mutex_lock_val(Val *m, const char *sym) {
+    if (!m || m->tag != T_STRUCT || !m->user)
+        trap_now("E166", "lock of non-mutex value", sym);
+    Val *lk = field_get(m, "locked", sym);
+    if (lk && lk->i) trap_now("E166", "mutex already locked (deadlock)", sym);
+    pthread_mutex_lock((pthread_mutex_t*)m->user);
+    field_set(m, "locked", mk_bool(1), sym);
+    return mk_none();
+}
+static Val *mutex_unlock_val(Val *m, const char *sym) {
+    if (!m || m->tag != T_STRUCT || !m->user)
+        trap_now("E166", "unlock of non-mutex value", sym);
+    Val *lk = field_get(m, "locked", sym);
+    if (!lk || !lk->i) trap_now("E166", "unlock of unlocked mutex", sym);
+    field_set(m, "locked", mk_bool(0), sym);
+    pthread_mutex_unlock((pthread_mutex_t*)m->user);
+    return mk_none();
+}
+"""
+
+_THREAD_GLOBALS = """static _Thread_local long long fuel_remaining = -1;
+static _Thread_local long long mem_used = 0;
+static _Thread_local long long mem_limit = -1;
+static _Thread_local int call_depth = 0;
+static _Thread_local const char *trap_code = "", *trap_msg = "", *trap_sym = "";
+static _Thread_local int trap_fallible = 0;"""
+_PLAIN_GLOBALS = """static long long fuel_remaining = -1;
+static long long mem_used = 0;
+static long long mem_limit = -1;
+static int call_depth = 0;
+static const char *trap_code = "", *trap_msg = "", *trap_sym = "";
+static int trap_fallible = 0;"""
+
+
 def _c_str(s: str) -> str:
     return json.dumps(s, ensure_ascii=False)
 
@@ -722,9 +779,10 @@ def _ty_spec(ty):
 
 
 class CGen:
-    def __init__(self, prog, fns):
+    def __init__(self, prog, fns, threaded=False):
         self.prog = prog
         self.fns = fns
+        self.threaded = threaded
         self.errors = []
         self.structs_c = self._struct_tables()
 
@@ -749,7 +807,11 @@ class CGen:
     def generate(self, entry_qname):
         if entry_qname not in self.fns:
             raise CodegenError(f"E300: entry function '{entry_qname}' not in RIR")
-        out = [RUNTIME_C, self.structs_c]
+        if self.threaded:
+            runtime = RUNTIME_THREAD_C.replace("__RUNTIME_BASE__", RUNTIME_C)
+        else:
+            runtime = RUNTIME_C.replace(_THREAD_GLOBALS, _PLAIN_GLOBALS)
+        out = [runtime, self.structs_c]
         # forward declarations
         for qname, fn in sorted(self.fns.items()):
             params = ", ".join("Val *a%d" % i for i in range(len(fn.get("params", []))))
@@ -847,7 +909,35 @@ class CGen:
             "}",
         ])
 
+    def _ffi_impl(self, qname, fn):
+        """Marshalling wrapper for an extern fn: RIFT Val* calling
+        convention (the _impl signature) -> C11 types -> C symbol."""
+        sig = self.prog.fns.get(qname)
+        csym = fn["extern"]
+        sym = _c_str(qname)
+        params = ", ".join("Val *a%d" % i for i in range(len(fn.get("params", []))))
+        lines = [f"static Val *{_sy(qname)}_impl({params}) {{"]
+        ctypes = []
+        for i, (_pn, pty, _own, _sec) in enumerate(sig.params):
+            ct = _ffi_ctype(pty)
+            ctypes.append(ct)
+            lines.extend(_ffi_unmarshal(i, pty, sym))
+        ret_ty = sig.ret
+        cret = _ffi_ctype(ret_ty)
+        lines.append(f"    extern {cret} {csym}({', '.join(ctypes) if ctypes else 'void'});")
+        call_args = ", ".join(f"c{i}" for i in range(len(sig.params)))
+        if cret == "void":
+            lines.append(f"    {csym}({call_args});")
+            lines.append("    return mk_none();")
+        else:
+            lines.append(f"    {cret} __r = {csym}({call_args});")
+            lines.append(f"    {_ffi_marshal_return(ret_ty, sym)}")
+        lines.append("}")
+        return "\n".join(lines)
+
     def _impl(self, qname, fn):
+        if fn.get("extern"):
+            return self._ffi_impl(qname, fn)
         sizes = {int(k): v for k, v in fn.get("val_sizes", {}).items()}
         # collect registers + slots (declare all)
         regs = set()
@@ -876,22 +966,214 @@ class CGen:
             for inst in blk["insts"]:
                 if inst.get("op") == "const" and isinstance(inst.get("dst"), int):
                     self._consts[inst["dst"]] = inst.get("val")
+        skip = {}
+        spawn_info = {}
+        pre = []
+        if self.threaded:
+            pre, skip, spawn_info = self._extract_pars(qname, fn, sizes)
         for bid in sorted(fn["blocks"], key=lambda x: int(x)):
+            if int(bid) in skip:
+                continue
             blk = fn["blocks"][bid]
             lines.append(f"  L{bid}:;")
             for inst in blk["insts"]:
-                lines.extend(self._inst(qname, inst, sizes))
+                if id(inst) in spawn_info:
+                    lines.extend(self._par_spawn_code(qname, spawn_info[id(inst)]))
+                else:
+                    lines.extend(self._inst(qname, inst, sizes))
             term = blk.get("term") or {"kind": "ret", "val": None}
             if term.get("kind") == "ret":
                 v = term.get("val")
                 lines.append(f"    return v{v};" if v is not None else "    return mk_none();")
             elif term.get("kind") == "jump":
-                lines.append(f"    goto L{term['to']};")
+                lines.append(f"    goto L{skip.get(term['to'], term['to'])};")
             elif term.get("kind") == "branch":
-                lines.append(f"    if (truthy(v{term['cond']})) goto L{term['then']}; else goto L{term['else']};")
+                lines.append(f"    if (truthy(v{term['cond']})) goto L{skip.get(term['then'], term['then'])}; else goto L{skip.get(term['else'], term['else'])};")
         lines.append("    return mk_none();")
         lines.append("}")
-        return "\n".join(lines)
+        return "\n".join(pre + lines)
+
+    # ------------------------------------------------------------ threaded par
+    def _extract_pars(self, qname, fn, sizes):
+        """Threaded-par extraction: each par branch block-range becomes
+        its own C function run on a pthread. Validation per site: no
+        `ret` terms inside branches, no control flow escaping the
+        branch ranges, disjoint ranges. Failing sites stay sequential
+        (flow-through in the parent function, results identical)."""
+        from .rir import _defs_uses
+        blocks = fn["blocks"]
+        pre, skip, spawn_info = [], {}, {}
+        par_counter = 0
+
+        def targets(term):
+            k = (term or {}).get("kind")
+            if k == "jump":
+                return [term["to"]]
+            if k == "branch":
+                return [term["then"], term["else"]]
+            return []
+
+        for bid in sorted(blocks, key=lambda x: int(x)):
+            for inst in blocks[bid]["insts"]:
+                if inst.get("op") != "parbegin":
+                    continue
+                tasks = inst.get("tasks") or []
+                join_bb = inst.get("join")
+                if not tasks or join_bb is None:
+                    continue
+                entries = [t["entry"] for t in tasks]
+                branch_sets, ok = [], True
+                for e in entries:
+                    stop_i = (set(entries) - {e}) | {join_bb}
+                    inset, stack = set(), [e]
+                    while stack:
+                        b = stack.pop()
+                        if b in inset or b in stop_i:
+                            continue
+                        if str(b) not in blocks:
+                            ok = False
+                            continue
+                        inset.add(b)
+                        term = blocks[str(b)].get("term") or {}
+                        if term.get("kind") == "ret":
+                            ok = False
+                        stack.extend(targets(term))
+                    for b in inset:
+                        for t in targets(blocks[str(b)].get("term")):
+                            if t not in inset and t not in stop_i:
+                                ok = False
+                    branch_sets.append(inset)
+                seen = set()
+                for sset in branch_sets:
+                    if seen & sset:
+                        ok = False
+                    seen |= sset
+                if not ok or seen & set(skip.keys()):
+                    continue
+                branches = []
+                for bi, inset in enumerate(branch_sets):
+                    stop_i = (set(entries) - {entries[bi]}) | {join_bb}
+                    meta = self._par_branch_fn(qname, blocks, sizes,
+                                               par_counter, bi, inset,
+                                               stop_i, _defs_uses)
+                    branches.append(meta)
+                    pre.append(meta["src"])
+                    for b in inset:
+                        skip[b] = join_bb
+                spawn_info[id(inst)] = {"branches": branches}
+                par_counter += 1
+        return pre, skip, spawn_info
+
+    def _par_branch_fn(self, qname, blocks, sizes, par_idx, bi, inset,
+                       stop, defs_uses):
+        base = _sy(qname)
+        argtype = f"ParArg_{base}_{par_idx}_{bi}"
+        fnname = f"{base}__par{par_idx}_{bi}"
+        slot_names, regs_ref, regs_def = set(), set(), set()
+        for b in inset:
+            blk = blocks[str(b)]
+            for inst in blk["insts"]:
+                defs, uses, _e, _c = defs_uses(inst)
+                regs_def.update(x for x in defs if isinstance(x, int))
+                regs_ref.update(x for x in uses if isinstance(x, int))
+                if inst.get("slot"):
+                    slot_names.add(inst["slot"])
+                for sname in inst.get("slots") or []:
+                    slot_names.add(sname)
+                if inst.get("op") == "drop" and isinstance(inst.get("val"), int):
+                    regs_ref.add(inst["val"])
+                if inst.get("op") == "const":
+                    regs_ref.discard(inst.get("val")) if isinstance(inst.get("val"), int) else None
+            term = blk.get("term") or {}
+            if isinstance(term.get("val"), int):
+                regs_ref.add(term["val"])
+            if isinstance(term.get("cond"), int):
+                regs_ref.add(term["cond"])
+        reg_ins = sorted(regs_ref - regs_def)
+        slot_list = sorted(slot_names)
+        fields = [f"Val **f_slot_{sanitize(s)};" for s in slot_list]
+        fields += [f"Val *f_v{r};" for r in reg_ins]
+        fields.append("long long take; long long mem_limit; int depth;"
+                      " long long consumed; long long mem_used;")
+        L = [f"typedef struct {{ {' '.join(fields)} }} {argtype};",
+             f"static void *{fnname}(void *arg) {{",
+             f"    {argtype} *A = ({argtype}*)arg;",
+             "    fuel_remaining = A->take;",
+             "    mem_limit = A->mem_limit;",
+             "    mem_used = 0;",
+             "    call_depth = A->depth;"]
+        for s in slot_list:
+            L.append(f"    Val *slot_{sanitize(s)} = *A->f_slot_{sanitize(s)};")
+        for r in reg_ins:
+            L.append(f"    Val *v{r} = A->f_v{r};")
+        for r in sorted((regs_ref | regs_def) - set(reg_ins)):
+            L.append(f"    Val *v{r} = NULL;")
+
+        def exit_lines():
+            out = [f"    *A->f_slot_{sanitize(s)} = slot_{sanitize(s)};"
+                   for s in slot_list]
+            out.append("    A->consumed = (A->take < 0) ? 0 : (A->take - fuel_remaining);")
+            out.append("    A->mem_used = mem_used;")
+            out.append("    return NULL;")
+            return out
+
+        for b in sorted(inset):
+            blk = blocks[str(b)]
+            L.append(f"  L{b}:;")
+            for inst in blk["insts"]:
+                L.extend(self._inst(qname, inst, sizes))
+            term = blk.get("term") or {}
+            k = term.get("kind")
+            if k == "jump":
+                if term["to"] in stop:
+                    L.extend(exit_lines())
+                else:
+                    L.append(f"    goto L{term['to']};")
+            elif k == "branch":
+                t_then, t_else = term["then"] in stop, term["else"] in stop
+                if t_then and t_else:
+                    L.extend(exit_lines())
+                elif t_then:
+                    L.append(f"    if (!truthy(v{term['cond']})) goto L{term['else']};")
+                    L.extend(exit_lines())
+                elif t_else:
+                    L.append(f"    if (truthy(v{term['cond']})) goto L{term['then']};")
+                    L.extend(exit_lines())
+                else:
+                    L.append(f"    if (truthy(v{term['cond']})) goto L{term['then']}; else goto L{term['else']};")
+            else:
+                L.extend(exit_lines())
+        L.append("    return NULL;")
+        L.append("}")
+        return {"src": "\n".join(L), "fnname": fnname, "argtype": argtype,
+                "slots": slot_list, "reg_ins": reg_ins}
+
+    def _par_spawn_code(self, qname, info):
+        sym = _c_str(qname)
+        L = ["    {"]
+        branches = info["branches"]
+        for i, m in enumerate(branches):
+            L.append(f"    {m['argtype']} A{i}; pthread_t th{i};")
+        for i, m in enumerate(branches):
+            for s in m["slots"]:
+                L.append(f"    A{i}.f_slot_{sanitize(s)} = &slot_{sanitize(s)};")
+            for r in m["reg_ins"]:
+                L.append(f"    A{i}.f_v{r} = v{r};")
+            L.append(f"    A{i}.take = fuel_remaining; A{i}.mem_limit = mem_limit;"
+                     f" A{i}.depth = call_depth; A{i}.consumed = 0; A{i}.mem_used = 0;")
+        for i, m in enumerate(branches):
+            L.append(f"    pthread_create(&th{i}, NULL, {m['fnname']}, &A{i});")
+        for i, m in enumerate(branches):
+            L.append(f"    pthread_join(th{i}, NULL);")
+        cons = " + ".join(f"A{i}.consumed" for i in range(len(branches)))
+        mems = " + ".join(f"A{i}.mem_used" for i in range(len(branches)))
+        L.append(f"    if (fuel_remaining >= 0) {{ fuel_remaining -= ({cons});"
+                 f" if (fuel_remaining < 0) trap_now(\"E901\", \"fuel exhausted\", {sym}); }}")
+        L.append(f"    mem_used += ({mems});"
+                 f" if (mem_limit >= 0 && mem_used > mem_limit)"
+                 f" trap_now(\"E902\", \"memory limit exceeded\", {sym});")
+        L.append("    }")
+        return L
 
     def _err_check(self, var, propagate):
         if propagate:
@@ -1069,10 +1351,16 @@ class CGen:
             L.append(f"    v{dst} = task_field_or_none(v{inst['obj']}, \"result\");")
         elif op == "taskawait":
             L.append(f"    v{dst} = task_await(v{inst['obj']}, {sym});")
+        elif op == "mutexnew" and self.threaded:
+            L.append(f"    v{dst} = mutex_new_val(v{inst.get('val')}, {int(inst.get('level', 0))}LL, {sym});")
         elif op == "mutexnew":
             L.append(f"    {{ Val *__vals[] = {{v{inst.get('val')}, mk_bool(0), mk_int({int(inst.get('level', 0))})}};"
                      f" char *__names[] = {{(char*)\"value\", (char*)\"locked\", (char*)\"level\"}};"
                      f" v{dst} = mk_struct(\"Mutex\", __names, __vals, 3); }}")
+        elif op == "lock" and self.threaded:
+            L.append(f"    v{dst} = mutex_lock_val(v{inst['obj']}, {sym});")
+        elif op == "unlock" and self.threaded:
+            L.append(f"    v{dst} = mutex_unlock_val(v{inst['obj']}, {sym});")
         elif op == "lock":
             L.append(f"    {{ Val *__m = v{inst['obj']};"
                      f" if (!__m || __m->tag != T_STRUCT) trap_now(\"E166\", \"lock of non-mutex value\", {sym});"
@@ -1257,8 +1545,97 @@ class CGen:
         return [f"    v{dst} = mk_none();"]
 
 
-def generate_c(prog, fns, entry_qname) -> str:
-    return CGen(prog, fns).generate(entry_qname)
+def _ffi_ctype(ty):
+    """RIFT checker type -> C11 type for extern marshalling."""
+    if ty[0] == "opt":
+        return _ffi_ctype(ty[1])
+    if ty[0] == "int":
+        bits = ty[2] if len(ty) > 2 else 64
+        return {(True, 64): "int64_t", (False, 64): "uint64_t",
+                (True, 32): "int32_t", (False, 32): "uint32_t",
+                (True, 16): "int32_t", (False, 16): "uint32_t",
+                (True, 8): "int32_t", (False, 8): "uint32_t"}.get((bool(ty[1]), bits), "int64_t")
+    if ty[0] == "float":
+        return "float" if (len(ty) > 1 and ty[1] == 32) else "double"
+    if ty[0] == "bool":
+        return "_Bool"
+    if ty[0] == "str":
+        return "const char*"
+    if ty[0] == "ptr":
+        return "void*"
+    if ty[0] == "void":
+        return "void"
+    return "int64_t"
+
+
+def _ffi_unmarshal(i, ty, sym):
+    """Val* a<i> -> C local c<i>, with safety checks."""
+    v = f"a{i}"
+    c = f"c{i}"
+    pre = f"    if (!{v}) trap_now(\"E153\", \"ffi argument is None\", {sym});"
+    if ty[0] == "opt":
+        inner = ty[1]
+        if inner[0] == "ptr":
+            return [pre,
+                    f"    void *{c} = ({v}->tag == T_NONE) ? NULL : "
+                    f"({v}->tag == T_PTR ? {v}->user : (trap_now(\"E153\", \"ffi Ptr? argument is not a Ptr\", {sym}), NULL));"]
+        return [pre, f"    {c} = {v}->i;"]  # unreachable (checker rejects)
+    if ty[0] == "int":
+        bits = ty[2] if len(ty) > 2 else 64
+        ct = _ffi_ctype(ty)
+        if bits == 32 and ty[1]:
+            return [f"    if (!{v} || {v}->tag != T_INT || {v}->i < INT32_MIN || {v}->i > INT32_MAX) "
+                    f"trap_now(\"E152\", \"ffi i32 argument out of range\", {sym});",
+                    f"    {ct} {c} = ({ct}){v}->i;"]
+        if bits == 32:
+            return [f"    if (!{v} || {v}->tag != T_INT || {v}->i < 0 || {v}->i > 4294967295LL) "
+                    f"trap_now(\"E152\", \"ffi u32 argument out of range\", {sym});",
+                    f"    {ct} {c} = ({ct}){v}->i;"]
+        return [pre, f"    {ct} {c} = ({ct}){v}->i;"]
+    if ty[0] == "float":
+        ct = _ffi_ctype(ty)
+        return [pre, f"    {ct} {c} = ({ct})({v}->tag == T_FLOAT ? {v}->f : (double){v}->i);"]
+    if ty[0] == "bool":
+        return [pre, f"    _Bool {c} = {v}->i != 0;"]
+    if ty[0] == "str":
+        return [f"    if (!{v} || {v}->tag != T_STR) trap_now(\"E153\", \"ffi str argument is not a string\", {sym});",
+                f"    if (strlen({v}->s) != (size_t){v}->len) trap_now(\"E153\", \"ffi str argument contains interior NUL\", {sym});",
+                f"    const char *{c} = {v}->s;"]
+    if ty[0] == "ptr":
+        return [f"    if (!{v} || {v}->tag != T_PTR) trap_now(\"E153\", \"ffi Ptr argument is not a Ptr\", {sym});",
+                f"    void *{c} = {v}->user;"]
+    return [pre, f"    int64_t {c} = {v}->i;"]
+
+
+def _ffi_marshal_return(ty, sym):
+    """C __r -> Val* return line."""
+    if ty[0] == "opt":
+        inner = ty[1]
+        if inner[0] == "str":
+            return f"    return __r ? mk_str(__r) : mk_none();"
+        if inner[0] == "ptr":
+            return f"    return __r ? mk_ptr(__r) : mk_none();"
+        return "    return mk_none();"
+    if ty[0] == "int":
+        bits = ty[2] if len(ty) > 2 else 64
+        if bits == 64 and not ty[1]:
+            return "    return mk_int((int64_t)(uint64_t)__r);"
+        return "    return mk_int((int64_t)__r);"
+    if ty[0] == "float":
+        return "    return mk_float((double)__r);"
+    if ty[0] == "bool":
+        return "    return mk_bool(__r ? 1 : 0);"
+    if ty[0] == "str":
+        return (f"    if (!__r) trap_now(\"E153\", \"ffi returned NULL for str\", {sym});\n"
+                "    return mk_str(__r);")
+    if ty[0] == "ptr":
+        return (f"    if (!__r) trap_now(\"E153\", \"ffi returned NULL for Ptr\", {sym});\n"
+                "    return mk_ptr(__r);")
+    return "    return mk_none();"
+
+
+def generate_c(prog, fns, entry_qname, threaded=False) -> str:
+    return CGen(prog, fns, threaded=threaded).generate(entry_qname)
 
 
 def find_zig():
@@ -1273,8 +1650,10 @@ def find_zig():
         return None
 
 
-def compile_c(csrc: str, out_path: str, target: str = "native") -> str:
-    """target: 'native' (gcc) or 'wasi' (zig cc). Returns out_path."""
+def compile_c(csrc: str, out_path: str, target: str = "native",
+              link_args=(), threaded=False) -> str:
+    """target: 'native' (gcc) or 'wasi' (zig cc). link_args are extra
+    linker inputs (object paths / -l<lib>). Returns out_path."""
     import os
     import tempfile
     src_path = out_path + ".c"
@@ -1285,8 +1664,15 @@ def compile_c(csrc: str, out_path: str, target: str = "native") -> str:
         if not cc:
             raise CodegenError("E300: native backend needs gcc/cc/clang on PATH")
         cmd = [cc, "-O2", "-std=c11", "-Wall", "-Wextra", "-Wno-unused-parameter",
-               "-Wno-unused-variable", src_path, "-o", out_path, "-lm"]
+               "-Wno-unused-variable", src_path, "-o", out_path]
+        if threaded:
+            cmd.append("-pthread")
+        cmd += list(link_args) + ["-lm"]
     elif target == "wasi":
+        if threaded:
+            raise CodegenError("E095: threaded par not supported on wasm32-wasi")
+        if link_args:
+            raise CodegenError("E095: --link-obj/--link are native-only (not supported for --wasm)")
         zig = find_zig()
         if not zig:
             raise CodegenError("E300: WASI backend needs `zig` (pip install ziglang)")
