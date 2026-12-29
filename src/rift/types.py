@@ -510,13 +510,16 @@ class Checker:
             v.mutable = False
             env[p.name] = v
             modes[p.name] = own
+        self._contract_ctx = "req"
         for r in decl.reqs:
             self.check_expr(r, env, set(decl.effects) if decl.kind == "fn" else set(ALL_EFFECTS))
             self.apply_predicate(r, env, True)
+        self._contract_ctx = "ens"
         for e in decl.enss:
             eenv = dict(env)
             eenv["res"] = ValInfo.of(ret_ty)
             self.check_expr(e, eenv, set(decl.effects) if decl.kind == "fn" else set(ALL_EFFECTS))
+        self._contract_ctx = None
         allowed = set(ALL_EFFECTS) if decl.kind != "fn" else set(decl.effects)
         self.check_block(decl.body, env, allowed, sym)
         # implicit void return
@@ -924,9 +927,20 @@ class Checker:
             return self.check_expr(expr.a, env, allowed, consume)
         if k == "old":
             inner = expr.items[0] if expr.items else None
-            if inner is not None and inner.kind == "var":
+            if getattr(self, "_contract_ctx", None) != "ens":
+                self.diag("E168", self.cur_sym, sp,
+                          "old() is only allowed in ens clauses (it reads the pre-call snapshot)",
+                          have="old() outside ens", need="ens old(x)")
+            if inner is None:
+                self.diag("E168", self.cur_sym, sp, "old() needs an argument",
+                          have="old()", need="old(x)")
+                return ValInfo.of(self.fresh())
+            if any(type(_n).__name__ == "Expr" and _n.kind == "old" for _n in _walk(inner)):
+                self.diag("E168", self.cur_sym, sp, "nested old(old(...)) is not allowed",
+                          have="old(old(...))", need="old(x)")
+            if inner.kind == "var":
                 return self.lookup_var(env, inner.value, inner.span, consume=False)
-            return ValInfo.of(self.fresh())
+            return self.check_expr(inner, env, allowed, consume=False)
         if k == "list":
             elem = self.fresh()
             taint = "public"
@@ -1346,6 +1360,17 @@ class Checker:
                               "cannot push ~T borrow into a list", have="~T", need="owned")
                 taint = "secret" if "secret" in (taint, av.taint) else "public"
             return ValInfo.of(T_VOID, taint=taint)
+        if method == "slice":
+            for a in expr.items:
+                self.check_expr(a, env, allowed)
+            if ot[0] == "list":
+                return ValInfo.of(("list", ot[1]), taint=taint)
+            return ValInfo.of(ot if ot[0] == "str" else ("list", T_ANY), taint=taint)
+        if method == "pop":
+            for a in expr.items:
+                self.check_expr(a, env, allowed)
+            elem = ot[1] if ot[0] == "list" else T_ANY
+            return ValInfo.of(("opt", elem), taint=taint)
         if method in ("filter", "map"):
             elem = ot[1] if ot[0] == "list" else self.fresh()
             lenv = {n: i.clone() for n, i in env.items()}

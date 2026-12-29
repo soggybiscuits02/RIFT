@@ -49,7 +49,12 @@ def _eval(expr, env, sym):
         old = env.get("__old__", {})
         if inner is not None and inner.kind == "var":
             return old.get(inner.value, env.get(inner.value))
-        raise RiftTrap("E102", "contract: old() needs a variable", sym)
+        if inner is not None:
+            key = old_key(inner)
+            if key in old:
+                return old[key]
+            return _eval(inner, env, sym)
+        raise RiftTrap("E102", "contract: old() needs an argument", sym)
     if k == "paren":
         return _eval(expr.a, env, sym)
     if k == "list":
@@ -128,3 +133,71 @@ def _eval(expr, env, sym):
             return _eval(expr.items[0], env, sym) in _eval(callee.a, env, sym)
         raise RiftTrap("E104", "contract: unsupported call", sym)
     raise RiftTrap("E199", f"contract: unsupported expression '{k}'", sym)
+
+
+# ------------------------------------------------------------ old() snapshots
+def old_key(expr):
+    """Structural key identifying one distinct old(...) argument."""
+    k = expr.kind
+    if k in ("int", "float", "str", "bool", "var"):
+        return f"{k}:{expr.value!r}"
+    if k == "none":
+        return "none:"
+    if k == "paren":
+        return old_key(expr.a)
+    parts = [k, repr(expr.value)]
+    if expr.a is not None:
+        parts.append(old_key(expr.a))
+    if expr.b is not None:
+        parts.append(old_key(expr.b))
+    for it in expr.items or []:
+        parts.append(old_key(it))
+    return "|".join(parts)
+
+
+def _walk_nodes(expr):
+    yield expr
+    if expr.a is not None:
+        yield from _walk_nodes(expr.a)
+    if expr.b is not None:
+        yield from _walk_nodes(expr.b)
+    for it in expr.items or []:
+        yield from _walk_nodes(it)
+
+
+def extract_old_args(enss):
+    """Distinct inner expressions of every old(...) in the ens clauses."""
+    seen = {}
+    for e in enss or []:
+        for node in _walk_nodes(e):
+            if node.kind == "old" and node.items:
+                inner = node.items[0]
+                seen.setdefault(old_key(inner), inner)
+    return seen
+
+
+def _shallow(v):
+    if isinstance(v, list):
+        return list(v)
+    if isinstance(v, dict):
+        return dict(v)
+    if isinstance(v, (set, bytearray)):
+        return type(v)(v)
+    return v
+
+
+def make_old_env(enss, env, sym="?"):
+    """Pre-call snapshot for old(): every distinct old(e) in ens is
+    evaluated against the entry env and stored (shallow-copied for
+    collections, so body mutation cannot rewrite the snapshot).
+    Variable arguments are also stored under their plain name."""
+    out = {}
+    for key, inner in extract_old_args(enss).items():
+        try:
+            v = _shallow(_eval(inner, env, sym))
+        except RiftTrap:
+            continue
+        out[key] = v
+        if inner.kind == "var":
+            out[inner.value] = v
+    return out

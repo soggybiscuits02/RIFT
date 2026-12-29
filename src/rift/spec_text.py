@@ -58,10 +58,11 @@ MEMORY: default T = Perceus ARC (no 'a lifetimes). own T linear zero-RC. ~T seco
         Passing own to ~ param borrows (no move); other reads of own move it (E141).
 TIERS: 0 rift check (types+effects+interval lattice, <15ms target) | 1 rift test (prop fuzz/shrink, verify)
        2 rift check --prove (@verify -> SMT-LIB2 z3/bitwuzla if installed; @total needs dec variant, E220)
-ERRORS: E001-E099 lex/parse/stale-hash (E090 patch) | E100-E199 type/refine/own (E112 bounds, E140 escape,
+ERRORS: E001-E099 lex/parse/stale-hash (E090 patch) | E100-E199 type/refine/own (E112 bounds, E140 escape, E168 old() misuse,
         E150 lock-order, E151 par-disjointness, E167 await-shape)
         E200-E299 effect/taint/contract (E201 effect, E210 secret) | E900-E999 runtime (E901 fuel,
         E902 mem, E903 cap-denied, E904 io-fail, E905 mock-miss)
+PROVE: @verify (QF_LIA) / @verify(bv) (QF_BV exact 64-bit) via `rift check --prove`: ens/assert/index/overflow/divzero obligations checked individually (2s timeout); sat -> E230 with counterexample model, unknown -> E232. Lengths modelled with len__x vars (push +1, pop -1 guarded, xs.slice(lo,hi) clamped). old(e) in ens = pre-call snapshot (shallow copy); E168 outside ens.
 CLI: rift init|check|run|build|test|sandbox|fmt|map|slice|patch|record|replay|mcp|spec|eval|migrate|import-py|import-ts
 DEV-MCP: rift dev-mcp [target] exposes tools rift_map, rift_slice, rift_patch (verify-first: Tier-0 checked in memory, written only when clean; NDJSON diagnostics otherwise), rift_check, rift_test over MCP stdio; `rift daemon <socket> [target]` serves the same handlers warm (~1ms/call).
         --agent (or RIFT_AGENT=1): single-line NDJSON diagnostics with loc/sym/have/need/fix.

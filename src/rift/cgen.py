@@ -1192,6 +1192,14 @@ class CGen:
         if method in ("push", "append"):
             return [f"    if ({obj}->tag != T_LIST) trap_now(\"E153\", \"push on non-list\", {sym});"
                     f"    list_push({obj}, {args[0]}); v{dst} = mk_none();"]
+        if method == "pop":
+            return [f"    {{ Val *__r = mk_none(); if ({obj}->tag == T_LIST && {obj}->len > 0) {{ __r = {obj}->elems[{obj}->len - 1]; {obj}->len--; }} v{dst} = __r; }}"]
+        if method == "slice":
+            return [f"    {{ long __lo = {args[0]} ? (long){args[0]}->i : 0; long __hi = {args[1]} ? (long){args[1]}->i : {obj}->len; long __n = {obj}->len;"
+                    f" if (__lo < 0) __lo = 0; if (__lo > __n) __lo = __n; if (__hi < 0) __hi = 0; if (__hi > __n) __hi = __n;"
+                    f" if (__hi < __lo) __hi = __lo;"
+                    f" if ({obj}->tag == T_STR) v{dst} = mk_strn({obj}->s + __lo, __hi - __lo);"
+                    f" else v{dst} = mk_list({obj}->elems + __lo, __hi - __lo); }}"]
         if method == "contains":
             return [f"    {{ int __f = 0; if ({obj}->tag == T_LIST) for (long k = 0; k < {obj}->len; k++) if (val_eq({obj}->elems[k], {args[0]})) __f = 1;"
                     f" if ({obj}->tag == T_STR) __f = strstr({obj}->s, {args[0]}->s) != NULL;"

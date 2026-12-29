@@ -178,18 +178,37 @@ MCP `@tool` firewalls possible without recompiling.
 |---|---|---|---|
 | 0 | `rift check` | HM inference + interval/length lattice + effect/taint flow + `~T`/`own` rules | linear, no solver |
 | 1 | `rift test` | `prop` fuzzing from signatures + req filtering + delta-shrinking; `verify` bounded exploration over seeded trajectories; contract enforcement at every call boundary | bounded iterations |
-| 2 | `rift check --prove` | `@verify` functions -> SMT-LIB2 (z3/bitwuzla/cvc5 if on PATH); `@total(dec …)` termination variant required (`E220`) | opt-in only |
+| 2 | `rift check --prove` | `@verify` (QF_LIA) / `@verify(bv)` (QF_BV, exact 64-bit) -> SMT-LIB2 via z3/bitwuzla/cvc5 binary or the `z3` Python package; `@total(dec …)` termination variant required (`E220`) | opt-in only |
 
 Contracts are enforced at runtime on every call boundary when
 contracts are enabled (`run`/`test`/`mcp`): violated `req` is `E171`,
 violated `ens` is `E172`, both with captured bindings.
 
+`old(e)` inside `ens` reads a pre-call snapshot: `e` is evaluated at
+call entry (collections shallow-copied, so body mutation cannot
+rewrite it) and stored in the contract environment. `old()` outside
+`ens`, or nested `old(old(...))`, is `E168`.
+
+Tier-2 (`@verify`) models bodies by straight-line symbolic execution
+(let/assign/ret/assert, simple `if`s, early returns): integer mode
+is QF_LIA with explicit `len__x` length variables (literals, `push`
++1, `pop` guarded −1, clamped `xs.slice(lo, hi)`); `@verify(bv)` is
+QF_BV over 64-bit words with narrow-type range assertions. Every
+`ens`, `assert`, index, overflow (`+ - *`, `INT_MIN / -1`) and
+division-by-zero becomes an individual obligation under a 2s solver
+timeout: `unsat` proves it, `sat` yields `E230` with the filtered
+counterexample model (params and `<param>_len`), `unknown` yields
+`E232` — never a silent pass. Constructs outside the modelled subset
+(loop bodies, user calls, struct fields) count as `unsupported` and
+downgrade the fn status instead of being dropped.
+
 ## 7. Errors and the agent protocol
 
 Codes: `E001–E099` lex/parse/stale-hash (`E090`), `E100–E199`
-type/refinement/ownership (`E112` bounds, `E121` immutable assign,
+type/refinement/ownership (`E112` bounds, `E121` immutable assign, `E168` `old()` misuse,
 `E140` borrow escape, `E141` use-after-move), `E200–E299`
-effect/taint/contract (`E201`, `E210`, `E220`), `E900–E999` runtime
+effect/taint/contract (`E201`, `E210`, `E220`, `E230` SMT
+counterexample, `E232` SMT unknown), `E900–E999` runtime
 sandbox (`E901` fuel, `E902` mem, `E903` cap-denied, `E904` io-fail,
 `E905` mock-miss).
 
@@ -273,8 +292,9 @@ backend and asserts byte-identical stdout and trap lines.
    `wasm32-wasi`). The native/WASI subset is explicit: constructs
    outside it fail codegen with `E300` instead of silently changing
    semantics. Cranelift/LLVM remain roadmap for the Rust port.
-2. **Tier-2 SMT**: linear integer arithmetic over params (+ `res`
-   for single-`ret` bodies). Full functional translation is roadmap.
+2. **Tier-2 SMT** covers the modelled subset above; full functional
+   translation (loops with invariants, interprocedural summaries,
+   array contents beyond lengths) is roadmap.
 3. `@derive(...)` supports `Eq`, `Hash`, `Json`, `Cli` on struct
    types (see §3). `Sql` and other traits, and `@derive` on
    enums/aliases, are rejected with `E180`.

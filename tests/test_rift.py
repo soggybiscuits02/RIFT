@@ -1138,5 +1138,239 @@ prop "first plus"(x: u64):
             self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
 
 
+
+def _solver_or_skip(case):
+    from rift.prove import solver_available
+    if not solver_available():
+        case.skipTest("no SMT solver (z3 binary or python z3 package)")
+
+
+def _prove_entry(src, suffix):
+    from rift.prove import prove_program
+    prog, _chk, _diags = compile_src(src)
+    for entry in prove_program(prog, only_marked=True):
+        if entry["symbol"].endswith(suffix):
+            return entry
+    raise AssertionError(f"no prove entry for {suffix}")
+
+
+class TestOldSnapshots(unittest.TestCase):
+    """old(x): pre-call snapshots, shallow-copied, ens-only (E168)."""
+
+    def test_old_len_survives_body_mutation(self):
+        src = """\
+fn grow(xs: [u64], v: u64) -> u64:
+  req xs.len() < 10
+  ens res == old(xs).len() + 1
+  xs.push(v)
+  ret xs.len()
+
+fn main() !IO:
+  mut ys = [1, 2]
+  print(grow(ys, 9))
+  print(ys.len())
+"""
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "app.rf"), "w") as fh:
+                fh.write(src)
+            r = cli(["run", "app.rf"], cwd=d)
+            self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+            self.assertEqual(r.stdout, "3\n3\n")  # ens held; caller list mutated
+
+    def test_old_general_expr(self):
+        src = """\
+fn bump(x: u64) -> u64:
+  req x < 100
+  ens res == old(x + 1) + 1
+  ret x + 2
+"""
+        _p, _c, diags = compile_src(src)
+        self.assertEqual([d.id for d in diags], [])
+        m, _prog, _fns = machine_for(src)
+        self.assertEqual(m.call_checked("main::bump", [5]), 7)
+
+    def test_old_outside_ens_e168(self):
+        for src in (
+            "fn f(x: u64) -> u64:\n  req old(x) > 0\n  ret x\n",
+            "fn f(x: u64) -> u64:\n  ret old(x)\n",
+            "fn f(x: u64) -> u64:\n  ens res == old(old(x))\n  ret x\n",
+        ):
+            _p, _c, diags = compile_src(src)
+            self.assertIn("E168", [d.id for d in diags], src)
+
+
+class TestTier2Prove(unittest.TestCase):
+    """Tier-2 SMT: lens/slice axioms, @verify(bv), E230/E232."""
+
+    def test_lia_ens_proved(self):
+        _solver_or_skip(self)
+        e = _prove_entry("""\
+@verify
+fn window(xs: [u64], lo: u64, hi: u64) -> [u64]:
+  req lo <= hi
+  req hi <= xs.len()
+  ens res.len() == hi - lo
+  ret xs.slice(lo, hi)
+""", "::window")
+        self.assertEqual(e["status"], "proved", e["detail"])
+        self.assertEqual(e["mode"], "int")
+
+    def test_lia_ens_refuted_counterexample(self):
+        _solver_or_skip(self)
+        e = _prove_entry("""\
+@verify
+fn window(xs: [u64], lo: u64, hi: u64) -> [u64]:
+  req hi <= xs.len()
+  ens res.len() == hi - lo
+  ret xs.slice(lo, hi)
+""", "::window")
+        self.assertEqual(e["status"], "refuted")
+        ce = [o for o in e["detail"] if o["kind"] == "ens"][0]["counterexample"]
+        self.assertIn("xs_len", ce)
+        self.assertGreater(ce["lo"], ce["hi"])  # the only way the ens can fail
+
+    def test_bounds_obligation_refuted(self):
+        _solver_or_skip(self)
+        # Tier-0 also flags this (E112); prove_program is exercised
+        # directly, as `check --prove` gates on Tier-0-clean programs.
+        e = _prove_entry("""\
+@verify
+fn get2(xs: [u64]) -> u64:
+  ens res >= 0
+  ret xs[2]
+""", "::get2")
+        bounds = [o for o in e["detail"] if o["kind"] == "bounds"]
+        self.assertTrue(bounds)
+        self.assertEqual(bounds[0]["status"], "refuted")
+        self.assertIn("xs_len", bounds[0]["counterexample"])
+
+    def test_bv_overflow_proved_and_refuted(self):
+        _solver_or_skip(self)
+        good = _prove_entry("""\
+@verify(bv)
+fn addc(a: u64, b: u64) -> u64:
+  req a <= 100
+  req b <= 100
+  ens res <= 200
+  ret a + b
+""", "::addc")
+        self.assertEqual(good["status"], "proved", good["detail"])
+        self.assertEqual(good["mode"], "bv")
+        bad = _prove_entry("""\
+@verify(bv)
+fn addc(a: u64, b: u64) -> u64:
+  ens res >= a
+  ret a + b
+""", "::addc")
+        self.assertEqual(bad["status"], "refuted")
+        ovf = [o for o in bad["detail"] if o["kind"] == "overflow"][0]
+        ce = ovf["counterexample"]
+        self.assertGreaterEqual(ce["a"] + ce["b"], 1 << 64)
+
+    def test_bv_sdiv_intmin_counterexample(self):
+        _solver_or_skip(self)
+        e = _prove_entry("""\
+@verify(bv)
+fn sdiv(a: i64, b: i64) -> i64:
+  req b != 0
+  ens res == a / b
+  ret a / b
+""", "::sdiv")
+        ovf = [o for o in e["detail"] if o["kind"] == "overflow"]
+        self.assertEqual(len(ovf), 1)
+        self.assertEqual(ovf[0]["counterexample"],
+                         {"a": -9223372036854775808, "b": -1})
+
+    def test_old_len_and_pop_axioms_proved(self):
+        _solver_or_skip(self)
+        e = _prove_entry("""\
+@verify
+fn grow(xs: [u64], v: u64) -> u64:
+  req xs.len() < 10
+  ens res == old(xs).len() + 1
+  xs.push(v)
+  ret xs.len()
+""", "::grow")
+        self.assertEqual(e["status"], "proved", e["detail"])
+        e = _prove_entry("""\
+@verify
+fn popit(xs: [u64]) -> u64:
+  req xs.len() > 0
+  ens res == old(xs).len() - 1
+  xs.pop()
+  ret xs.len()
+""", "::popit")
+        self.assertEqual(e["status"], "proved", e["detail"])
+        e = _prove_entry("""\
+@verify
+fn shrink(xs: [u64]) -> u64:
+  req xs.len() > 0
+  ens res == old(xs).len() - 1
+  let y = xs.pop()
+  ret xs.len()
+""", "::shrink")
+        self.assertEqual(e["status"], "proved", e["detail"])
+
+    def test_branch_and_early_ret_proved(self):
+        _solver_or_skip(self)
+        e = _prove_entry("""\
+@verify
+fn sign(x: i64) -> i64:
+  req x >= -100
+  req x <= 100
+  ens res >= 0
+  if x < 0:
+    ret -x
+  ret x
+""", "::sign")
+        self.assertEqual(e["status"], "proved", e["detail"])
+
+    def test_divzero_refuted(self):
+        _solver_or_skip(self)
+        e = _prove_entry("""\
+@verify
+fn zerodiv(a: u64, b: u64) -> u64:
+  ens res == a / b
+  ret a / b
+""", "::zerodiv")
+        dz = [o for o in e["detail"] if o["kind"] == "divzero"][0]
+        self.assertEqual(dz["status"], "refuted")
+        self.assertEqual(dz["counterexample"]["b"], 0)
+
+    def test_model_value_parsing(self):
+        from rift.prove import _model_pairs, _parse_smt_value
+        text = """(model
+  (define-fun a () Int (- 5))
+  (define-fun b () (_ BitVec 64) #x0000000000000007)
+  (define-fun c () (_ BitVec 64) (_ bv3 64))
+  (define-fun d () Int 42)
+)"""
+        pairs = _model_pairs(text)
+        self.assertEqual(_parse_smt_value(pairs["a"]), -5)
+        self.assertEqual(_parse_smt_value(pairs["b"]), 7)
+        self.assertEqual(_parse_smt_value(pairs["c"]), 3)
+        self.assertEqual(_parse_smt_value(pairs["d"]), 42)
+
+    def test_cli_prove_e230(self):
+        _solver_or_skip(self)
+        src = """\
+@verify
+fn window(xs: [u64], lo: u64, hi: u64) -> [u64]:
+  req hi <= xs.len()
+  ens res.len() == hi - lo
+  ret xs.slice(lo, hi)
+"""
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "app.rf"), "w") as fh:
+                fh.write(src)
+            r = cli(["check", "app.rf", "--prove", "--agent"], cwd=d)
+            self.assertEqual(r.returncode, 1)
+            rows = [json.loads(x) for x in r.stdout.splitlines() if x.startswith("{")]
+            diags = [x for x in rows if x.get("id") == "E230"]
+            self.assertEqual(len(diags), 1)
+            self.assertGreater(diags[0]["counterexample"]["lo"],
+                               diags[0]["counterexample"]["hi"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

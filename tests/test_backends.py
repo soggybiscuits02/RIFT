@@ -50,6 +50,7 @@ const wasi = new WASI({ version: 'preview1', args: process.argv.slice(3) });
 """
 
 
+
 def run_interpreted(src, fuel=10_000_000, mem=10_000_000):
     """Run a .rf source in the interpreter; return (stdout_lines, error_or_None)."""
     with tempfile.TemporaryDirectory() as td:
@@ -322,6 +323,18 @@ fn main() !IO:
             self.assertIn("ERROR E901", stderr)
             shutil.rmtree(os.path.dirname(path), ignore_errors=True)
 
+
+    def test_slice_pop_agree_everywhere(self):
+        src = """fn main() !IO:
+  mut xs = [1, 2, 3, 4]
+  print(xs.slice(1, 3).len())
+  print(xs.slice(3, 99).len())
+  print(xs.slice(2, 1).len())
+  print(xs.pop())
+  print(xs.len())
+  print(xs.slice(0, 2).sum())
+"""
+        self.assert_all_agree(src, ["2", "1", "0", "4", "3", "3"])
 
 def run_interpreted_fuel(src, fuel):
     f = parse_source(src, "prog", "prog.rf")

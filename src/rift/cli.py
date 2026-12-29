@@ -349,6 +349,31 @@ def _cmd_prove(args, loaded, agent):
             else:
                 eprint(f"{r['symbol']}: {iss}")
             worst = 1
+        for ob in r.get("detail", []):
+            if ob["status"] == "refuted":
+                line = ob.get("line") or 0
+                diag = {"id": "E230", "sym": r["symbol"],
+                        "loc": f"{r['symbol']}:{line}",
+                        "msg": ob["msg"],
+                        "counterexample": ob.get("counterexample") or {}}
+                if ob.get("fix"):
+                    diag["fix"] = ob["fix"]
+                if agent:
+                    print(json.dumps(diag, separators=(",", ":")))
+                else:
+                    eprint(f"{r['symbol']}:{line}: E230 {ob['msg']} "
+                           f"counterexample={diag['counterexample']}")
+                worst = 1
+            elif ob["status"] == "unknown":
+                line = ob.get("line") or 0
+                diag = {"id": "E232", "sym": r["symbol"],
+                        "loc": f"{r['symbol']}:{line}",
+                        "msg": f"smt unknown/timeout: {ob['msg']}"}
+                if agent:
+                    print(json.dumps(diag, separators=(",", ":")))
+                else:
+                    eprint(f"{r['symbol']}:{line}: E232 {diag['msg']}")
+                worst = 1
         if agent:
             print(json.dumps({"symbol": r["symbol"], "status": r["status"],
                               "obligations": r["obligations"],
@@ -357,12 +382,11 @@ def _cmd_prove(args, loaded, agent):
         else:
             print(f"{r['symbol']}: {r['status']} "
                   f"({r['obligations']} obligations, {r['unsupported']} unsupported)")
-        if r["status"] == "refuted":
-            worst = 1
+        if r["status"] in ("refuted", "unknown", "unsupported", "failed"):
+            worst = max(worst, 1)
         elif r["status"] == "solver-missing":
             worst = max(worst, 3)
     return worst
-
 
 def _run_args_ctx(args, sandbox):
     fuel = parse_int_reward(getattr(args, "fuel", None))

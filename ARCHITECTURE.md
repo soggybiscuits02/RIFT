@@ -127,8 +127,12 @@ and edit-to-diagnosis latency via `rift patch --verify --agent`
    (gcc native + zig WASI, `cgen.py`) is the working reference.
 2. Rust port crate-by-crate per the table above (the Python
    implementation is the reference semantics + test oracle).
-3. SMT: full functional translation for `@verify`; `@total`
-   variant proofs.
+3. SMT: Tier-2 landed for the modelled subset (`@verify` QF_LIA
+   length/slice axioms + `@verify(bv)` QF_BV overflow obligations,
+   `E230` counterexamples, `E232` timeouts, `old()` snapshots);
+   remaining: full functional translation (loop invariants,
+   interprocedural summaries, array contents), `@total` variant
+   proofs.
 4. Threaded native `par` (pthreads). (`par`/`Mutex[@lvl]` lower
    with Tier-0 E150/E151 checks and interpreter interleaving
    exploration; stackless `async` lowers to poll state machines;

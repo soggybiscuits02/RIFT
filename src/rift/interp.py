@@ -77,7 +77,8 @@ class Machine:
         env = {p.name: v for p, v in zip(decl.params, args)}
         for r in decl.reqs:
             eval_contract(r, env, q, "req")
-        old = dict(env)
+        from .contracts import make_old_env
+        old = make_old_env(decl.enss, env, q)
         result = self.call(q, args)
         env2 = dict(env)
         env2["res"] = result
@@ -614,10 +615,12 @@ class Machine:
                 env = {pn: v for pn, v in zip(fn.get("params", []), args)}
                 for r in decl.reqs:
                     eval_contract(r, env, qname, "req")
+                from .contracts import make_old_env
+                old_snap = make_old_env(decl.enss, env, qname)
                 result = yield from self.execute_gen(fn, args)
                 env2 = dict(env)
                 env2["res"] = result
-                env2["__old__"] = dict(env)
+                env2["__old__"] = old_snap
                 for e in decl.enss:
                     eval_contract(e, env2, qname, "ens")
                 return result
@@ -712,6 +715,21 @@ class Machine:
                 obj.append(args[0] if args else None)
                 return None
             raise RiftTrap("E153", "push on non-list", sym)
+        if method == "pop":
+            if isinstance(obj, list):
+                return obj.pop() if obj else None
+            if isinstance(obj, str):
+                return obj[-1] if obj else None
+            raise RiftTrap("E153", "pop on non-list", sym)
+        if method == "slice":
+            lo = int(args[0]) if len(args) > 0 else 0
+            hi = int(args[1]) if len(args) > 1 else len(obj)
+            if isinstance(obj, (list, str)):
+                n = len(obj)
+                lo = min(max(lo, 0), n)
+                hi = min(max(hi, 0), n)
+                return obj[lo:hi] if hi > lo else obj[0:0]
+            raise RiftTrap("E153", "slice on non-collection", sym)
         if method == "filter":
             pred = args[0] if args else None
             return [x for x in obj if self._call_value(pred, [x], sym, False)]

@@ -72,7 +72,9 @@ pip install .              # or install the `rift` console script
 4. **Correctness by tiers.** Tier-0 interval/effect/taint checking
    (`E112` unproven bounds, `E201` missing effect, `E210` secret
    leak), Tier-1 shrinking prop-fuzz + bounded `verify`, Tier-2
-   opt-in SMT for `@verify`/`@total`. No `'a` lifetimes: Perceus
+   opt-in SMT for `@verify` (QF_LIA lengths/slices, `@verify(bv)`
+   exact 64-bit overflow proofs, `E230` counterexamples). No `'a`
+   lifetimes: Perceus
    ARC by default, `own T` linear, `~T` second-class views.
 5. **Self-healing diagnostics.** `--agent` NDJSON with exact spans,
    have/need, and machine-applicable fixes; structured test
@@ -100,7 +102,7 @@ replay mcp spec eval migrate import-py import-ts` — run
 ## Development
 
 ```sh
-python3 -m unittest discover -s tests   # 70 tests, ~7s
+python3 -m unittest discover -s tests   # 86 tests, ~7s
 ```
 
 Layout: `src/rift/` (lexer, parser, checker, RIR, interpreter,
