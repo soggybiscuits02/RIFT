@@ -308,6 +308,12 @@ class Lowerer:
         fn["param_slots"] = param_slots
         cur = entry
         self._cur = entry
+        contract_snaps = None
+        if decl.kind == "fn" and not getattr(decl, "is_async", False) \
+                and not getattr(decl, "is_extern", False) \
+                and (decl.reqs or decl.enss) \
+                and self._contracts_lowerable(decl):
+            contract_snaps = self._lower_contract_entry(fn, entry, env, sym, decl)
         body = decl.body
         if body and body[-1].kind == "match" and not is_lambda and decl.kind == "fn":
             cur = self.lower_stmts(fn, cur, body[:-1], env, sym, restore=False)
@@ -321,10 +327,138 @@ class Lowerer:
         if fn["blocks"][str(cur)]["term"] is None:
             none_v = self.const(fn, cur, None)
             self.set_term(fn, cur, {"kind": "ret", "val": none_v})
+        if contract_snaps is not None and decl.enss:
+            self._lower_contract_exit(fn, env, sym, decl, contract_snaps)
         self.fns[sym] = fn
         fn.pop("_next_val", None)
         fn.pop("_next_block", None)
         return fn
+
+    # -------------------------------------------------------- contracts
+    @staticmethod
+    def _expr_children(e):
+        out = []
+        for x in (getattr(e, "a", None), getattr(e, "b", None)):
+            if x is not None and hasattr(x, "kind"):
+                out.append(x)
+        for x in (getattr(e, "items", None) or []):
+            if hasattr(x, "kind"):
+                out.append(x)
+            elif isinstance(x, (list, tuple)):
+                out.extend(y for y in x if hasattr(y, "kind"))
+        if hasattr(e, "body") and e.body is not None and hasattr(e.body, "kind"):
+            out.append(e.body)
+        return out
+
+    def _contracts_lowerable(self, decl):
+        """Native contract lowering supports straight-line contract
+        expressions only (no if/match branching inside req/ens);
+        anything else stays interpreter-enforced."""
+        bad = {"if", "match"}
+
+        def walk(e):
+            if e.kind in bad:
+                return False
+            return all(walk(c) for c in self._expr_children(e))
+
+        for r in decl.reqs:
+            if not walk(r):
+                return False
+        for e in decl.enss:
+            if not walk(e):
+                return False
+        return True
+
+    def _collect_old_inners(self, exprs):
+        out = []
+
+        def walk(e):
+            if e.kind == "old":
+                if e.items:
+                    out.append(e.items[0])
+                return
+            for c in self._expr_children(e):
+                walk(c)
+
+        for e in exprs:
+            walk(e)
+        return out
+
+    def _rewrite_old(self, e, snaps, counter):
+        if e.kind == "old":
+            i = counter[0]
+            counter[0] += 1
+            e.kind = "var"
+            e.value = f"__oldsnap{i}"
+            e.items = []
+            e.a = None
+            e.b = None
+            return e
+        for c in self._expr_children(e):
+            self._rewrite_old(c, snaps, counter)
+        return e
+
+    def _lower_contract_entry(self, fn, entry, env, sym, decl):
+        """req checks + old() snapshots spliced to the front of the
+        entry block (cgen/interp both start at the lowest block id,
+        which is the entry block created first). Order matches the
+        interpreter: reqs first, then snapshots."""
+        tmp = self.new_block(fn)
+        self._cur = tmp
+        for r in decl.reqs:
+            v = self.lower_expr(fn, tmp, r, env, sym)
+            self.emit(fn, self._cur, {"op": "contractcheck", "kind": "req",
+                                      "val": v, "span": r.span})
+        snaps = []
+        for i, inner in enumerate(self._collect_old_inners(decl.enss)):
+            rv = self.lower_expr(fn, self._cur, inner, env, sym)
+            dst = self.fresh_val(fn)
+            self.emit(fn, self._cur, {"op": "snapcopy", "dst": dst, "src": rv})
+            slot = self.fresh_slot(fn, f"__oldsnap{i}", "arc")
+            self.store_slot(fn, self._cur, slot, dst, getattr(inner, "span", None))
+            snaps.append(slot)
+        if fn["blocks"][str(self._cur)]["term"] is None and self._cur != tmp:
+            # branching contract expr (excluded by _contracts_lowerable
+            # for if/match; safety net: splice what we have and let
+            # leftovers be unreachable rather than crashing lowering)
+            pass
+        blk = fn["blocks"].pop(str(tmp), None)
+        if blk is not None:
+            fn["blocks"][str(entry)]["insts"] = blk["insts"] + \
+                fn["blocks"][str(entry)]["insts"]
+            if str(tmp) in fn.get("slots", []):
+                pass
+        self._cur = entry
+        return snaps
+
+    def _lower_contract_exit(self, fn, env, sym, decl, snaps):
+        """Append ens checks (res bound, old() rewritten to snapshot
+        slots) to every ret block."""
+        import copy as _copy
+        rewritten = []
+        for e in decl.enss:
+            rewritten.append(self._rewrite_old(_copy.deepcopy(e), snaps, [0]))
+        res_slot = self.fresh_slot(fn, "__res", "arc")
+        for bid in sorted(fn["blocks"], key=lambda x: int(x)):
+            blk = fn["blocks"][bid]
+            term = blk.get("term") or {}
+            if term.get("kind") != "ret":
+                continue
+            self._cur = int(bid)
+            rv = term.get("val")
+            if rv is None:
+                rv = self.const(fn, self._cur, None)
+            self.store_slot(fn, self._cur, res_slot, rv, decl.span)
+            env2 = dict(env)
+            env2["res"] = res_slot
+            for i, s in enumerate(snaps):
+                env2[f"__oldsnap{i}"] = s
+            for e in rewritten:
+                v = self.lower_expr(fn, self._cur, e, env2, sym)
+                self.emit(fn, self._cur, {"op": "contractcheck",
+                                          "kind": "ens", "val": v,
+                                          "span": e.span})
+            self._cur = int(bid)
 
     def lower_lambda(self, fn, cur, expr, env, sym):
         lname = f"{sym}::__lambda_{self.lambda_counter}"
@@ -996,6 +1130,10 @@ def _defs_uses(inst):
     if op == "taskset":
         uses = d(inst.get("obj"), inst.get("src"))
         return [], uses, uses, []
+    if op == "contractcheck":
+        return [], d(inst.get("val")), [], []
+    if op == "snapcopy":
+        return d(inst.get("dst")), d(inst.get("src")), d(inst.get("dst")), []
     if op == "optprop":
         return d(inst.get("dst")), d(inst.get("src")), [], []
     if op == "forceunwrap":

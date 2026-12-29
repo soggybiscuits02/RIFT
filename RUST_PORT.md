@@ -113,9 +113,13 @@ Mirror `lexer.py` exactly:
 - **Serialization for shadow-diff**: `#[derive(Serialize)]` with
   `#[serde(tag = "kind")]` on the kind enum, fields named exactly as
   Python's (`a`, `b`, `items`, `value`, `span: [start, end, line,
-  col]`). Python's AST is dataclasses, not dicts, so M0 adds a tiny
-  oracle-side projection (`ast_projection` in `store.py` or a test
-  helper) emitting the same tagged-JSON shape; shadow-diff compares
+  col]`). Python's AST is dataclasses, not dicts, so the oracle-side
+  projection lives in `src/rift/ast_projection.py` (landed): it emits
+  the same tagged-JSON shape, and `tests/export_golden.py` exports
+  the committed oracle `tests/golden/corpus.json` (fmt text, token
+  byte-spans, BLAKE2b-16 hashes, projections, NDJSON diagnostics
+  over examples + snippets; `export_golden.py --check` is pinned by
+  the Python suite). Shadow-diff compares
   **parsed structures**, never strings. This JSON shape is a test
   artifact only — it is **never hashed** (§3.8).
 - `Stmt`, `FnDef` (incl. `kind: Fn|Test|Prop|Verify`, `is_async`,

@@ -664,5 +664,149 @@ void sq_close(void *db) { sqlite3_close((sqlite3*)db); }
         self.assertEqual(lines, ["0", "0", "3", "60"])
 
 
+class TestScalarFastPath(unittest.TestCase):
+    """Scalar-signature specialization: eligible fns get unboxed
+    helpers; traps must remain bit-identical across backends."""
+
+    def assert_all_agree(self, src, expected_lines=None):
+        results = {}
+        for name, lines, stderr, rc in all_backends(src):
+            results[name] = (lines, norm_err(stderr, rc), rc)
+        base = results["interp"]
+        for name, (lines, err, rc) in results.items():
+            self.assertEqual(lines, base[0], f"{name} stdout differs")
+            self.assertEqual(err, base[1], f"{name} error differs")
+            if expected_lines is not None:
+                self.assertEqual(lines, expected_lines, f"{name} output")
+        return results
+
+    def test_scalar_recursion_u64(self):
+        src = ("fn count(n: u64) -> u64:\n"
+               "  if n == 0:\n"
+               "    ret 0\n"
+               "  ret count(n - 1) + 1\n\n"
+               "fn main() !IO:\n"
+               "  print(count(100))\n")
+        self.assert_all_agree(src, ["100"])
+
+    def test_scalar_overflow_traps_identically(self):
+        src = ("fn boom(x: i64) -> i64:\n"
+               "  ret x + 1\n\n"
+               "fn main() !IO:\n"
+               "  print(boom(9223372036854775807))\n")
+        res = self.assert_all_agree(src)
+        for name, (_l, err, _rc) in res.items():
+            self.assertTrue(err and err.startswith("ERROR E152 integer overflow"),
+                            f"{name}: {err}")
+
+    def test_scalar_divzero_traps_identically(self):
+        src = ("fn dv(x: i64) -> i64:\n"
+               "  ret 10 / x\n\n"
+               "fn main() !IO:\n"
+               "  print(dv(0))\n")
+        res = self.assert_all_agree(src)
+        for name, (_l, err, _rc) in res.items():
+            self.assertTrue(err and err.startswith("ERROR E152 division by zero"),
+                            f"{name}: {err}")
+
+    def test_scalar_float_and_bool(self):
+        src = ("fn poly(x: f64) -> f64:\n"
+               "  ret x * x + 1.5\n\n"
+               "fn both(a: bool, b: bool) -> bool:\n"
+               "  ret a and b\n\n"
+               "fn main() !IO:\n"
+               "  print(poly(2.0))\n"
+               "  print(both(true, false))\n")
+        self.assert_all_agree(src, ["5.5", "false"])
+
+    def test_scalar_depth_trap(self):
+        src = ("fn down(n: i64) -> i64:\n"
+               "  if n <= 0:\n"
+               "    ret 0\n"
+               "  ret down(n - 1)\n\n"
+               "fn main() !IO:\n"
+               "  print(down(100000))\n")
+        res = self.assert_all_agree(src)
+        for name, (_l, err, _rc) in res.items():
+            self.assertTrue(err and err.startswith("ERROR E163"),
+                            f"{name}: {err}")
+
+
+class TestContractParity(unittest.TestCase):
+    """req/ens/old() lowered to native guards: identical traps and
+    snapshot semantics on interp, native, native-threaded, WASI."""
+
+    def assert_all_agree(self, src, expected_lines=None):
+        results = {}
+        for name, lines, stderr, rc in all_backends(src):
+            results[name] = (lines, norm_err(stderr, rc), rc)
+        base = results["interp"]
+        for name, (lines, err, rc) in results.items():
+            self.assertEqual(lines, base[0], f"{name} stdout differs")
+            self.assertEqual(err, base[1], f"{name} error differs")
+            if expected_lines is not None:
+                self.assertEqual(lines, expected_lines, f"{name} output")
+        return results
+
+    def test_req_violation_e171_everywhere(self):
+        src = ("fn half(x: i64) -> i64:\n"
+               "  req x > 0\n"
+               "  ens res * 2 == x\n"
+               "  ret x / 2\n\n"
+               "fn main() !IO:\n"
+               "  print(half(0 - 3))\n")
+        res = self.assert_all_agree(src)
+        for name, (_l, err, _rc) in res.items():
+            self.assertTrue(err and err.startswith("ERROR E171 req violated"),
+                            f"{name}: {err}")
+
+    def test_ens_violation_e172_everywhere(self):
+        src = ("fn bad(x: i64) -> i64:\n"
+               "  ens res > x\n"
+               "  ret x\n\n"
+               "fn main() !IO:\n"
+               "  print(bad(5))\n")
+        res = self.assert_all_agree(src)
+        for name, (_l, err, _rc) in res.items():
+            self.assertTrue(err and err.startswith("ERROR E172 ens violated"),
+                            f"{name}: {err}")
+
+    def test_old_snapshot_mutation(self):
+        src = ("fn push1(xs: [i64]) -> [i64]:\n"
+               "  ens xs.len() == old(xs).len() + 1\n"
+               "  mut ys = xs\n"
+               "  ys.append(9)\n"
+               "  ret ys\n\n"
+               "fn main() !IO:\n"
+               "  let a = [1, 2]\n"
+               "  print(push1(a).len())\n"
+               "  print(a.len())\n")
+        self.assert_all_agree(src, ["3", "3"])
+
+    @unittest.skipUnless(HAS_GCC, "gcc required")
+    def test_threaded_worker_contract_trap(self):
+        src = ("fn w(x: i64) -> i64:\n"
+               "  req x > 10\n"
+               "  ret x\n\n"
+               "fn main() !IO:\n"
+               '  print("go")\n'
+               "  let rs = par [w(3)]\n"
+               "  print(rs)\n")
+        from rift.cgen import compile_c, generate_c
+        f = parse_source(src, "prog", "prog.rf")
+        prog, chk = prepare_program({"prog": f})
+        self.assertEqual([d.id for d in chk.check_program()], [])
+        fns = lower_program(prog, chk)
+        csrc = generate_c(prog, fns, "prog::main", threaded=True)
+        with tempfile.TemporaryDirectory() as td:
+            out = os.path.join(td, "prog")
+            compile_c(csrc, out, "native", threaded=True)
+            os.chmod(out, 0o755)
+            lines, err, rc = run_native(out)
+        self.assertEqual(lines, ["go"])
+        self.assertEqual(rc, 1)
+        self.assertIn("ERROR E171 req violated (at prog::w)", err)
+
+
 if __name__ == "__main__":
     unittest.main()

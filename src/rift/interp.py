@@ -10,7 +10,7 @@ import json
 import struct as _struct
 import sys
 
-from .contracts import eval_contract
+from .contracts import _shallow, eval_contract
 from .runtime import Ctx, MockHandler, RiftTrap, fmt_value
 
 sys.setrecursionlimit(100_000)
@@ -314,6 +314,12 @@ class Machine:
                         regs[inst["dst"]] = None
                     elif op == "dup":
                         pass
+                    elif op == "contractcheck":
+                        # native-only guard; interpreter enforces via
+                        # call_checked/_call (keeps one authority)
+                        pass
+                    elif op == "snapcopy":
+                        regs[inst["dst"]] = _shallow(regs.get(inst.get("src")))
                     elif op == "drop":
                         v = inst.get("val")
                         if v in sizes and v not in freed:

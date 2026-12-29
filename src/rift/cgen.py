@@ -162,6 +162,16 @@ static void list_push(Val *l, Val *x) {
     }
     l->elems[l->len++] = x;
 }
+static Val *snap_copy(Val *v) {
+    if (!v) return v;
+    if (v->tag == T_LIST) {
+        Val *r = mk_list(NULL, 0);
+        for (long k = 0; k < v->len; k++) list_push(r, v->elems[k]);
+        return r;
+    }
+    if (v->tag == T_STRUCT) return mk_struct(v->s, v->fnames, v->elems, v->len);
+    return v;
+}
 
 static int truthy(Val *v) {
     if (!v || v->tag == T_NONE || v->tag == T_ERR) return 0;
@@ -875,16 +885,23 @@ class CGen:
         else:
             runtime = RUNTIME_C.replace(_THREAD_GLOBALS, _PLAIN_GLOBALS)
         out = [runtime, self.structs_c]
+        self.scalar = self._compute_scalar()
         # forward declarations
         for qname, fn in sorted(self.fns.items()):
             params = ", ".join("Val *a%d" % i for i in range(len(fn.get("params", []))))
             out.append(f"static Val *{_sy(qname)}_impl({params});")
             out.append(f"static Val *{_sy(qname)}({params});")
+            if qname in self.scalar:
+                meta = self.scalar[qname]
+                cps = ", ".join(_SCALAR_CTYPE[k] for k in meta["params"]) or "void"
+                out.append(f"static {_SCALAR_CTYPE[meta['ret']]} {_sy(qname)}_s({cps});")
         _pollers = sorted(q for q in self.fns if q.endswith("__poll"))
         if _pollers:
             out.append("\n".join(self._task_helpers(_pollers)))
         for qname, fn in sorted(self.fns.items()):
             out.append(self._wrapper(qname, fn))
+            if qname in self.scalar:
+                out.append(self._scalar_impl(qname, fn, self.scalar[qname]))
             out.append(self._impl(qname, fn))
         out.append("int main(void) {")
         out.append("    init_limits();")
@@ -998,9 +1015,352 @@ class CGen:
         lines.append("}")
         return "\n".join(lines)
 
+# ------------------------------------------------------------ scalar fast-path
+    def _compute_scalar(self):
+        eligible = set()
+        for qname, sig in self.prog.fns.items():
+            if qname not in self.fns or self.fns[qname].get("extern"):
+                continue
+            if _scalar_sig_type(sig.ret) is None:
+                continue
+            if any(_scalar_sig_type(p[1]) is None for p in sig.params):
+                continue
+            eligible.add(qname)
+        metas = {}
+        changed = True
+        while changed:
+            changed = False
+            for qname in list(eligible):
+                meta = self._scalar_check(qname, eligible)
+                if meta is None:
+                    eligible.discard(qname)
+                    metas.pop(qname, None)
+                    changed = True
+                else:
+                    metas[qname] = meta
+        return metas
+
+    def _scalar_check(self, qname, eligible):
+        sig = self.prog.fns.get(qname)
+        fn = self.fns.get(qname)
+        if sig is None or fn is None or fn.get("extern"):
+            return None
+        decl = sig.decl
+        if decl is not None and (decl.reqs or decl.enss
+                                 or getattr(decl, "is_async", False)):
+            return None
+        pk = [_scalar_sig_type(p[1]) for p in sig.params]
+        rk = _scalar_sig_type(sig.ret)
+        if rk is None or any(k is None for k in pk):
+            return None
+        param_slots = fn.get("param_slots", [])
+        if len(param_slots) != len(pk):
+            return None
+        slottypes = dict(zip(param_slots, pk))
+        regtypes = {}
+
+        def set_reg(r, t):
+            if not isinstance(r, int):
+                return False
+            old = regtypes.get(r)
+            if old is None:
+                regtypes[r] = t
+                return True
+            return False
+
+        reach = _reachable_blocks(fn)
+        insts = [inst for b in reach for inst in fn["blocks"][str(b)]["insts"]]
+        for _ in range(len(insts) + len(fn["blocks"]) + 4):
+            changed = False
+            for inst in insts:
+                op = inst.get("op")
+                if op == "const":
+                    v = inst.get("val")
+                    if isinstance(v, bool):
+                        t = "bool"
+                    elif isinstance(v, (int, float)):
+                        t = ("const", v)
+                    else:
+                        return None
+                    r = inst.get("dst")
+                    if r in regtypes and regtypes[r] != t:
+                        return None
+                    if set_reg(r, t):
+                        changed = True
+                elif op == "load":
+                    st = slottypes.get(inst.get("slot"))
+                    if st is None:
+                        continue
+                    r = inst.get("dst")
+                    if r in regtypes and regtypes[r] != st:
+                        return None
+                    if set_reg(r, st):
+                        changed = True
+                elif op == "store":
+                    st = regtypes.get(inst.get("src"))
+                    if st is None:
+                        continue
+                    slot = inst.get("slot")
+                    cur = slottypes.get(slot)
+                    if isinstance(st, tuple):
+                        ck = _sc_const_kind(st[1])
+                        if ck is None:
+                            return None
+                        if cur is None:
+                            slottypes[slot] = ck
+                            changed = True
+                        elif _sc_unify_kind(cur, st[1]) is None:
+                            return None
+                    else:
+                        if cur is None:
+                            slottypes[slot] = st
+                            changed = True
+                        elif cur != st:
+                            return None
+                elif op == "binop":
+                    ta = regtypes.get(inst.get("a"))
+                    tb = regtypes.get(inst.get("b"))
+                    if ta is None or tb is None:
+                        continue
+                    bop = inst.get("bin")
+                    if bop in _CMP_OPS:
+                        if _sc_unify(ta, tb) is None:
+                            return None
+                        t = "bool"
+                    elif bop in ("and", "or"):
+                        ka = ta if not isinstance(ta, tuple) else "bool"
+                        kb = tb if not isinstance(tb, tuple) else "bool"
+                        if ka != "bool" or kb != "bool":
+                            return None
+                        t = "bool"
+                    elif bop in ("+", "-", "*", "/", "%"):
+                        t = _sc_unify(ta, tb)
+                        if t not in ("i64", "u64", "f64"):
+                            return None
+                    else:
+                        return None
+                    r = inst.get("dst")
+                    if r in regtypes and regtypes[r] != t:
+                        return None
+                    if set_reg(r, t):
+                        changed = True
+                elif op == "unop":
+                    ta = regtypes.get(inst.get("a"))
+                    if ta is None:
+                        continue
+                    k = ta if not isinstance(ta, tuple) \
+                        else _sc_const_kind(ta[1])
+                    if inst.get("un") == "!":
+                        if k != "bool":
+                            return None
+                        t = "bool"
+                    elif inst.get("un") == "-":
+                        if k not in ("i64", "f64"):
+                            return None
+                        t = k
+                    else:
+                        return None
+                    r = inst.get("dst")
+                    if r in regtypes and regtypes[r] != t:
+                        return None
+                    if set_reg(r, t):
+                        changed = True
+                elif op == "call":
+                    callee = inst.get("callee") or ""
+                    if callee not in eligible or inst.get("propagate"):
+                        return None
+                    csig = self.prog.fns.get(callee)
+                    if csig is None:
+                        return None
+                    cpk = [_scalar_sig_type(p[1]) for p in csig.params]
+                    crk = _scalar_sig_type(csig.ret)
+                    args = inst.get("args", [])
+                    if crk is None or len(args) != len(cpk):
+                        return None
+                    ready = True
+                    for a, want in zip(args, cpk):
+                        ta = regtypes.get(a)
+                        if ta is None:
+                            ready = False
+                            break
+                        if isinstance(ta, tuple):
+                            if _sc_unify_kind(want, ta[1]) is None:
+                                return None
+                        elif ta != want:
+                            return None
+                    if not ready:
+                        continue
+                    r = inst.get("dst")
+                    if r in regtypes and regtypes[r] != crk:
+                        return None
+                    if set_reg(r, crk):
+                        changed = True
+                elif op in ("fueltick", "drop", "dup"):
+                    pass
+                else:
+                    return None
+            if not changed:
+                break
+        # final validation: every referenced slot typed, every inst
+        # operand typed, every term's value typed compatibly
+        referenced_slots = set(param_slots)
+        for blk in fn["blocks"].values():
+            for inst in blk["insts"]:
+                if inst.get("slot"):
+                    referenced_slots.add(inst["slot"])
+        for slot in referenced_slots:
+            if slot not in slottypes:
+                return None
+
+        def t_of(reg):
+            return regtypes.get(reg)
+
+        def kind_matches(reg, want):
+            t = t_of(reg)
+            if t is None:
+                return False
+            if isinstance(t, tuple):
+                return _sc_unify_kind(want, t[1]) is not None
+            return t == want
+
+        for b in reach:
+            blk = fn["blocks"][str(b)]
+            for inst in blk["insts"]:
+                op = inst.get("op")
+                if op == "binop":
+                    if t_of(inst.get("a")) is None or t_of(inst.get("b")) is None:
+                        return None
+                elif op == "call":
+                    for a in inst.get("args", []):
+                        if t_of(a) is None:
+                            return None
+                    if t_of(inst.get("dst")) is None:
+                        return None
+                elif op == "load":
+                    if t_of(inst.get("dst")) is None:
+                        return None
+                elif op == "store":
+                    if t_of(inst.get("src")) is None:
+                        return None
+            term = blk.get("term") or {}
+            if term.get("kind") == "ret":
+                if not kind_matches(term.get("val"), rk):
+                    return None
+            elif term.get("kind") == "branch":
+                if not kind_matches(term.get("cond"), "bool"):
+                    return None
+        return {"params": pk, "ret": rk, "regtypes": regtypes,
+                "slottypes": slottypes}
+
+    def _scalar_impl(self, qname, fn, meta):
+        sym = _c_str(qname)
+        regtypes = meta["regtypes"]
+        slottypes = meta["slottypes"]
+        pk, rk = meta["params"], meta["ret"]
+        cparams = ", ".join(f"{_SCALAR_CTYPE[k]} a{i}"
+                            for i, k in enumerate(pk)) or "void"
+        lines = [f"static {_SCALAR_CTYPE[rk]} {_sy(qname)}_s({cparams}) {{"]
+        lines.append(f"    if (++call_depth > 1000) trap_now(\"E163\", \"call depth exceeded (possible unbounded recursion)\", {sym});")
+        for slot in sorted(slottypes):
+            lines.append(f"    {_SCALAR_CTYPE[slottypes[slot]]} slot_{sanitize(slot)} = {_sc_zero(slottypes[slot])};")
+        for i, slot in enumerate(fn.get("param_slots", [])):
+            lines.append(f"    slot_{sanitize(slot)} = a{i};")
+        for r in sorted(regtypes):
+            t = regtypes[r]
+            kind = _sc_const_kind(t[1]) if isinstance(t, tuple) else t
+            lines.append(f"    {_SCALAR_CTYPE[kind]} v{r} = {_sc_zero(kind)};")
+        for bid in sorted(_reachable_blocks(fn)):
+            blk = fn["blocks"][str(bid)]
+            lines.append(f"  L{bid}:;")
+            for inst in blk["insts"]:
+                lines.extend(self._scalar_inst(qname, inst, meta))
+            term = blk.get("term") or {"kind": "ret", "val": None}
+            if term.get("kind") == "ret":
+                v = term.get("val")
+                ret = f"({_SCALAR_CTYPE[rk]})v{v}" if v is not None else _sc_zero(rk)
+                lines.append(f"    call_depth--; return {ret};")
+            elif term.get("kind") == "jump":
+                lines.append(f"    goto L{term['to']};")
+            elif term.get("kind") == "branch":
+                lines.append(f"    if (v{term['cond']}) goto L{term['then']}; else goto L{term['else']};")
+        lines.append(f"    call_depth--; return {_sc_zero(rk)};")
+        lines.append("}")
+        return "\n".join(lines)
+
+    def _scalar_inst(self, qname, inst, meta):
+        sym = _c_str(qname)
+        regtypes = meta["regtypes"]
+        slottypes = meta["slottypes"]
+        op = inst.get("op")
+        dst = inst.get("dst")
+        L = []
+        if op == "fueltick":
+            L.append(f"    charge_fuel({inst.get('cost', 1)}, {sym});")
+        elif op == "const":
+            L.append(f"    v{dst} = {_sc_literal(inst.get('val'))};")
+        elif op == "load":
+            L.append(f"    v{dst} = slot_{sanitize(inst['slot'])};")
+        elif op == "store":
+            sk = slottypes[inst["slot"]]
+            L.append(f"    slot_{sanitize(inst['slot'])} = ({_SCALAR_CTYPE[sk]})v{inst['src']};")
+        elif op == "binop":
+            bop = inst["bin"]
+            a, b = inst["a"], inst["b"]
+            if bop in ("and", "or"):
+                cop = "&&" if bop == "and" else "||"
+                L.append(f"    v{dst} = (v{a} {cop} v{b});")
+                return L
+            common = _sc_unify(regtypes[a], regtypes[b])
+            ct = _SCALAR_CTYPE[common]
+            va, vb = f"({ct})v{a}", f"({ct})v{b}"
+            if bop in _CMP_OPS or common == "f64":
+                L.append(f"    v{dst} = ({va} {bop} {vb});")
+            elif bop in ("+", "-", "*"):
+                fnname = {"+": "add", "-": "sub", "*": "mul"}[bop]
+                L.append(f"    {{ {ct} __r; if (__builtin_{fnname}_overflow({va}, {vb}, &__r)) trap_now(\"E152\", \"integer overflow\", {sym}); v{dst} = __r; }}")
+            elif bop in ("/", "%"):
+                L.append(f"    if ({vb} == 0) trap_now(\"E152\", \"division by zero\", {sym});")
+                if common == "i64":
+                    L.append(f"    if ({va} == INT64_MIN && {vb} == -1) trap_now(\"E152\", \"integer overflow\", {sym});")
+                L.append(f"    v{dst} = ({va} {bop} {vb});")
+        elif op == "unop":
+            a = inst["a"]
+            ta = regtypes[a]
+            k = ta if not isinstance(ta, tuple) else _sc_const_kind(ta[1])
+            if inst.get("un") == "!":
+                L.append(f"    v{dst} = !v{a};")
+            elif k == "i64":
+                L.append(f"    if (v{a} == INT64_MIN) trap_now(\"E152\", \"integer overflow\", {sym});")
+                L.append(f"    v{dst} = -v{a};")
+            else:
+                L.append(f"    v{dst} = -v{a};")
+        elif op == "call":
+            callee = inst["callee"]
+            csig = self.prog.fns[callee]
+            cpk = [_scalar_sig_type(p[1]) for p in csig.params]
+            args = ", ".join(f"({_SCALAR_CTYPE[k]})v{a}"
+                             for a, k in zip(inst.get("args", []), cpk))
+            L.append(f"    v{dst} = {_sy(callee)}_s({args});")
+        elif op in ("drop", "dup"):
+            pass
+        return L
+
+    def _scalar_adapter(self, qname, fn, meta):
+        pk, rk = meta["params"], meta["ret"]
+        params = ", ".join("Val *a%d" % i for i in range(len(pk)))
+        args = ", ".join(_sc_unbox(f"a{i}", k) for i, k in enumerate(pk))
+        return "\n".join([
+            f"static Val *{_sy(qname)}_impl({params}) {{",
+            f"    {_SCALAR_CTYPE[rk]} __r = {_sy(qname)}_s({args});",
+            f"    return {_sc_box('__r', rk)};",
+            "}",
+        ])
+
     def _impl(self, qname, fn):
         if fn.get("extern"):
             return self._ffi_impl(qname, fn)
+        if qname in getattr(self, "scalar", {}):
+            return self._scalar_adapter(qname, fn, self.scalar[qname])
         sizes = {int(k): v for k, v in fn.get("val_sizes", {}).items()}
         # collect registers + slots (declare all)
         regs = set()
@@ -1440,6 +1800,12 @@ class CGen:
                      f" Val *__l = field_get(__m, \"locked\", {sym});"
                      f" if (!__l || !__l->i) trap_now(\"E166\", \"unlock of unlocked mutex\", {sym});"
                      f" field_set(__m, \"locked\", mk_bool(0), {sym}); v{dst} = mk_none(); }}")
+        elif op == "contractcheck":
+            kind = inst.get("kind", "req")
+            code = "E171" if kind == "req" else "E172"
+            L.append(f"    if (!truthy(v{inst.get('val')})) trap_now(\"{code}\", \"{kind} violated\", {sym});")
+        elif op == "snapcopy":
+            L.append(f"    v{dst} = snap_copy(v{inst.get('src')});")
         elif op == "parbegin":
             L.append("    /* parbegin: branches execute sequentially in branch order on native/WASI */")
         elif op == "parjoin":
@@ -1610,6 +1976,135 @@ class CGen:
                 return lines
         self.errors.append(f"method '.{method}' in {qname}")
         return [f"    v{dst} = mk_none();"]
+
+
+# ------------------------------------------------------------ scalar fast-path
+# Functions whose signature is all unboxed scalars (i64/u64/f64/bool)
+# and whose RIR body stays within a scalar-safe op set get an unboxed
+# C helper `{sy}_s` plus a thin Val adapter as their _impl. Call
+# sites inside scalar helpers call `_s` directly (0 allocations);
+# Val callers go through the wrapper -> adapter. Eligibility is
+# conservative: any doubt (unknown types, mixed slots, unsafe ops,
+# contracts, propagate calls) falls back to the Val path.
+_SCALAR_CTYPE = {"i64": "int64_t", "u64": "uint64_t", "f64": "double",
+                 "bool": "int"}
+_CMP_OPS = {"==", "!=", "<", "<=", ">", ">="}
+
+
+def _reachable_blocks(fn):
+    """Block ids reachable from fn['entry'] via jump/branch terms.
+    Dead blocks (e.g. fallthrough leftovers) must not poison scalar
+    eligibility or emission."""
+    blocks = fn["blocks"]
+    reach = set()
+    stack = [fn.get("entry", 0)]
+    while stack:
+        b = stack.pop()
+        if b in reach or str(b) not in blocks:
+            continue
+        reach.add(b)
+        term = blocks[str(b)].get("term") or {}
+        if term.get("kind") == "jump":
+            stack.append(term["to"])
+        elif term.get("kind") == "branch":
+            stack.extend([term["then"], term["else"]])
+    return reach
+
+
+def _scalar_sig_type(ty):
+    if ty[0] == "int" and len(ty) > 2 and ty[2] == 64:
+        return "i64" if ty[1] else "u64"
+    if ty[0] == "float" and (len(ty) < 2 or ty[1] == 64):
+        return "f64"
+    if ty[0] == "bool":
+        return "bool"
+    return None
+
+
+def _sc_fits(v, kind):
+    if kind == "i64":
+        return -(2 ** 63) <= v <= 2 ** 63 - 1
+    if kind == "u64":
+        return 0 <= v < 2 ** 64
+    return False
+
+
+def _sc_const_kind(v):
+    if isinstance(v, bool):
+        return "bool"
+    if isinstance(v, int):
+        if _sc_fits(v, "i64"):
+            return "i64"
+        if _sc_fits(v, "u64"):
+            return "u64"
+        return None
+    if isinstance(v, float):
+        return "f64"
+    return None
+
+
+def _sc_unify_kind(kind, v):
+    if kind in ("i64", "u64"):
+        return kind if isinstance(v, int) and not isinstance(v, bool) \
+            and _sc_fits(v, kind) else None
+    if kind == "f64":
+        return "f64" if isinstance(v, (int, float)) \
+            and not isinstance(v, bool) else None
+    if kind == "bool":
+        return "bool" if isinstance(v, bool) else None
+    return None
+
+
+def _sc_unify(ta, tb):
+    ca = isinstance(ta, tuple)
+    cb = isinstance(tb, tuple)
+    if ca and cb:
+        va, vb = ta[1], tb[1]
+        if isinstance(va, float) or isinstance(vb, float):
+            return "f64"
+        if _sc_fits(va, "i64") and _sc_fits(vb, "i64"):
+            return "i64"
+        if _sc_fits(va, "u64") and _sc_fits(vb, "u64"):
+            return "u64"
+        return None
+    if ca:
+        return _sc_unify_kind(tb, ta[1])
+    if cb:
+        return _sc_unify_kind(ta, tb[1])
+    return ta if ta == tb else None
+
+
+def _sc_literal(v):
+    if isinstance(v, bool):
+        return "1" if v else "0"
+    if isinstance(v, int):
+        return f"{v}LL" if -(2 ** 63) <= v <= 2 ** 63 - 1 else f"{v}ULL"
+    r = repr(float(v))
+    return r if ("." in r or "e" in r or "E" in r) else r + ".0"
+
+
+def _sc_unbox(v, kind):
+    if kind == "i64":
+        return f"(int64_t){v}->i"
+    if kind == "u64":
+        return f"(uint64_t){v}->i"
+    if kind == "f64":
+        return f"({v}->tag == T_FLOAT ? {v}->f : (double){v}->i)"
+    return f"({v}->i != 0)"
+
+
+def _sc_box(v, kind):
+    if kind == "i64":
+        return f"mk_int((int64_t)({v}))"
+    if kind == "u64":
+        return f"mk_int((int64_t)(uint64_t)({v}))"
+    if kind == "f64":
+        return f"mk_float((double)({v}))"
+    return f"mk_bool({v})"
+
+
+def _sc_zero(kind):
+    return "0.0" if kind == "f64" else "0"
 
 
 def _ffi_ctype(ty):

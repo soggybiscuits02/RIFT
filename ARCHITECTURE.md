@@ -131,11 +131,17 @@ and edit-to-diagnosis latency via `rift patch --verify --agent`
    sandbox (best-of-5, bench/fib.rf): native 369.5→240.8ms across
    machines/runs is NOT the claim — same-machine arena-vs-calloc was
    ~1.4x, and WASI improved 2411.9→344.5ms in the regenerated table
-   (wasi-libc calloc dominated). The remaining gap to raw C scalar
-   code (~2ms for fib22x30 -O2 on this sandbox) is `Val` boxing +
-   dispatch; closing it needs scalar-signature specialization in
-   cgen (unboxed i64/f64 regs across call boundaries), tracked here
-   rather than half-shipped.
+   (wasi-libc calloc dominated). **Scalar-signature specialization
+   landed**: fns with all-scalar signatures (`i64/u64/f64/bool`) and
+   scalar-only RIR bodies (conservative eligibility fixpoint; dead
+   blocks excluded via reachability) get unboxed `_s` C helpers with
+   checked arithmetic, behind thin `Val` adapters — measured
+   2026-12-29 (best-of-5 incl. startup): native 240.8→5.6ms, WASI
+   344.5→38.0ms on bench/fib.rf; raw C `-O2` reference ≈2ms.
+   `req`/`ens`/`old()` also lowered to native guards
+   (`contractcheck`/`snapcopy`, spliced at entry/exit; straight-line
+   contract exprs on regular fns), closing the last backend parity
+   hole except `async` + branching contract expressions.
 2. Rust port crate-by-crate per the table above (the Python
    implementation is the reference semantics + test oracle).
 3. SMT: Tier-2 landed for the modelled subset (`@verify` QF_LIA

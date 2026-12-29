@@ -1756,5 +1756,20 @@ unsigned char *raw_bytes(const unsigned char *in, size_t len);
             self.assertIn("extern fn cos(x: f64) -> f64 !Unsafe", p.stdout)
 
 
+class TestGoldenOracle(unittest.TestCase):
+    """tests/golden/corpus.json is the Track-2 differential oracle:
+    fmt text, byte-span tokens, BLAKE2b-16 hashes, ast_projection,
+    NDJSON diagnostics. Fails when the committed golden goes stale."""
+
+    def test_golden_corpus_fresh(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "export_golden", os.path.join(ROOT, "tests", "export_golden.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        with open(mod.GOLDEN_PATH, encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), mod.render())
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

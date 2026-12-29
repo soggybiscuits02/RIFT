@@ -323,7 +323,7 @@ patch|record|replay|mcp|spec|eval|migrate|import-py|import-ts`.
   arithmetic, …) are recorded in the branch header and re-trapped
   deterministically at join in branch order: same ERROR line, same
   exit code, prior stdout flushed — workers never abort the process.
-  (Contract `req`/`ens` enforcement is interpreter-side, as before.)
+  Contract traps from workers propagate the same way.
 - Modules are flat and order-independent: a directory is a namespace,
   files in a directory share a module, visibility is `pub` or private,
   and calls resolve by short name across modules.
@@ -343,6 +343,17 @@ All three backends (interpreter, native, WASI) agree exactly:
   denied, `E152` arithmetic, `E163` depth, ...).
 - Fuel/memory limits are enforced identically (`--fuel`/`--mem`;
   `RIFT_FUEL`/`RIFT_MEM` env vars in native/WASI binaries).
+- `req`/`ens` contracts are enforced at every call on all backends
+  (violation: `E171` "req violated" / `E172` "ens violated");
+  `old(e)` snapshots are taken (shallow-copied) at entry before the
+  body runs. Native lowering covers straight-line contract
+  expressions on regular fns; `async` fns and contracts containing
+  `if`/`match` expressions remain interpreter-enforced (explicit
+  subset, never silent). Performance: scalar-signature functions
+  (`i64/u64/f64/bool` params+return, scalar-only bodies) compile to
+  unboxed C helpers behind the usual `Val*` wrapper — semantics
+  identical, measured native fib22×30 ≈ 5.6ms vs raw C ≈ 2ms
+  (sandbox, best-of-5 incl. startup; see bench/RESULTS.md).
 
 `tests/test_backends.py` runs the same programs on every available
 backend and asserts byte-identical stdout and trap lines.
