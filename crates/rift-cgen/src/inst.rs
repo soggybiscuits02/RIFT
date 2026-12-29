@@ -390,6 +390,7 @@ impl<'a> CGen<'a> {
                 let idx = match cap {
                     "FS" => Some(0),
                     "Net" => Some(1),
+                    "IO" => Some(2),
                     _ => None,
                 };
                 match idx {
@@ -399,7 +400,7 @@ impl<'a> CGen<'a> {
                         ii_opt(inst, "src").unwrap_or(0)
                     )),
                     None => self.errors.push(format!(
-                        "{}.mock in {} (native subset: FS/Net only)",
+                        "{}.mock in {} (native subset: FS/Net/IO only)",
                         cap, qname
                     )),
                 }
@@ -412,6 +413,7 @@ impl<'a> CGen<'a> {
                 let idx = match cap {
                     "FS" => Some(0),
                     "Net" => Some(1),
+                    "IO" => Some(2),
                     _ => None,
                 };
                 if let Some(i) = idx {
@@ -728,10 +730,13 @@ impl<'a> CGen<'a> {
                 )];
             }
             "env" => {
-                return vec![format!(
-                    "    {{ const char *__e = getenv({}->s); v{} = mk_str(__e ? __e : \"\"); }}",
-                    args[0], dst
-                )];
+                return vec![
+                    format!(
+                        "    {{ Val *__hit = (mock_depth2[2] > 0) ? mock_lookup(2, {}->s) : NULL; if (mock_depth2[2] > 0) {{ if (!__hit) {{ snprintf(trap_buf, sizeof(trap_buf), \"mock !IO miss: no entry for '%s'\", {}->s); v{} = trap_fallible_ret(\"E905\", trap_buf, {}); }} else v{} = __hit; }} else {{ const char *__e = getenv({}->s); v{} = mk_str(__e ? __e : \"\"); }} }}",
+                        args[0], args[0], dst, sym, dst, args[0], dst
+                    ),
+                    format!("    {}", self.err_check(&format!("v{}", dst), prop, pres)),
+                ];
             }
             "log.info" => {
                 return vec![format!(

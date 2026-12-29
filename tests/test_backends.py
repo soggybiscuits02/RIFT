@@ -364,6 +364,28 @@ fn main() !IO:
         for name, (_l, err, _rc) in res.items():
             self.assertTrue(err.startswith("ERROR E152"), f"{name}: {err}")
 
+    def test_env_mock_agrees_everywhere(self):
+        # IO.mock swaps the env() handler; print still reaches the
+        # real output channel inside the scope on every backend.
+        src = """\
+fn main() !IO:
+  with IO.mock({"K": "hello", "N": "3"}):
+    print(redact(env("K") == "hello"))
+    print(env("K").len())
+    print(env("N").len())
+"""
+        self.assert_all_agree(src, ["true", "5", "1"])
+
+    def test_env_mock_miss_traps_everywhere(self):
+        src = """\
+fn main() !IO:
+  with IO.mock({"K": "v"}):
+    print(env("ZZ").len())
+"""
+        res = self.assert_all_agree(src)
+        for name, (_l, err, _rc) in res.items():
+            self.assertTrue(err.startswith("ERROR E905 mock !IO miss: no entry for 'ZZ'"), f"{name}: {err}")
+
     def test_derive_agrees_everywhere(self):
         # @derive(Eq, Hash, Json, Cli): generated functions must produce
         # byte-identical results (incl. the exact hash) on all backends.
