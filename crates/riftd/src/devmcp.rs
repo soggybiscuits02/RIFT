@@ -1,11 +1,11 @@
 //! Dev-mcp tool handlers (transcription of `devmcp.py`'s DevMcp):
 //! rift_map / rift_impact / rift_slice / rift_patch / rift_check /
-//! rift_mutate / rift_test. Native for map/slice/impact/check/test
-//! (M4b: rift-interp) and patch's Tier-0 step; prove/mutate execution
-//! proxies to the Python daemon per RUST_PORT.md §5.3 (SMT stays in
-//! Python via z3 until M4c/native prover). Any handler error falls
-//! back to a whole-call proxy when a Python socket is configured
-//! (§5.3 fallback rule).
+//! rift_mutate / rift_test. Native for map/slice/impact/check/test/
+//! mutate (M4b/M4c: rift-interp) and patch's Tier-0 step; prove
+//! execution proxies to the Python daemon per RUST_PORT.md §5.3
+//! (SMT stays in Python via z3 until a native prover). Any handler
+//! error falls back to a whole-call proxy when a Python socket is
+//! configured (§5.3 fallback rule).
 
 use rift_core::ast::*;
 use rift_core::diag::Diagnostic;
@@ -904,15 +904,73 @@ impl DevMcp {
 
     // ------------------------------------------------------------ mutate/test
     fn tool_mutate(&self, args: &Json) -> CResult<Json> {
-        match self.proxy_call("rift_mutate", args) {
-            Ok(v) => Ok(v),
-            Err(_) => Ok(obj(vec![
+        // Mirror of devmcp._mutate: run_mutation(target, symbol,
+        // max_mutants or 20); KeyError -> E091 dict (msg is
+        // str(KeyError).strip("'") — repr quotes preserved),
+        // ValueError -> E000 dict.
+        let target = self.target_of(args);
+        let symbol: Option<String> = match args.get("symbol") {
+            Some(Json::Str(s)) if !s.is_empty() => Some(s.clone()),
+            Some(v) if json_truthy(Some(v)) => Some(py_str_of(v)),
+            _ => None,
+        };
+        let max_mutants: i64 = match args.get("max_mutants") {
+            Some(v) if json_truthy(Some(v)) => match v {
+                Json::Bool(_) => 1,
+                Json::Int(i) => (*i).clamp(i64::MIN as i128, i64::MAX as i128) as i64,
+                Json::Float(f) => {
+                    if f.is_nan() {
+                        return Ok(obj(vec![
+                            ("ok", Json::Bool(false)),
+                            ("id", js("E000")),
+                            ("msg", js("cannot convert float NaN to integer")),
+                        ]));
+                    }
+                    if f.is_infinite() {
+                        return Ok(obj(vec![
+                            ("ok", Json::Bool(false)),
+                            ("id", js("E000")),
+                            ("msg", js("cannot convert float infinity to integer")),
+                        ]));
+                    }
+                    *f as i64
+                }
+                Json::Str(s) => match rift_interp::mutate::py_int_parse(s) {
+                    Some(v) => v.clamp(i64::MIN as i128, i64::MAX as i128) as i64,
+                    None => {
+                        return Ok(obj(vec![
+                            ("ok", Json::Bool(false)),
+                            ("id", js("E000")),
+                            (
+                                "msg",
+                                js(&format!(
+                                    "invalid literal for int() with base 10: {}",
+                                    rift_core::json::py_str_repr(s)
+                                )),
+                            ),
+                        ]))
+                    }
+                },
+                _ => 20,
+            },
+            _ => 20,
+        };
+        match rift_interp::mutate::run_mutation(&target, symbol.as_deref(), max_mutants) {
+            Ok(report) => Ok(report),
+            Err(rift_interp::mutate::MutError::Key(m)) => {
+                let msg = rift_core::json::py_str_repr(&m)
+                    .trim_matches('\'')
+                    .to_string();
+                Ok(obj(vec![
+                    ("ok", Json::Bool(false)),
+                    ("id", js("E091")),
+                    ("msg", js(&msg)),
+                ]))
+            }
+            Err(rift_interp::mutate::MutError::Value(m)) => Ok(obj(vec![
                 ("ok", Json::Bool(false)),
                 ("id", js("E000")),
-                (
-                    "msg",
-                    js("rift_mutate requires the Python daemon (set RIFT_PYTHON_DAEMON_SOCK)"),
-                ),
+                ("msg", js(&m)),
             ])),
         }
     }

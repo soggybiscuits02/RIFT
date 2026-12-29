@@ -69,6 +69,7 @@ fn main() {
     let mut threaded = false;
     let mut release = false;
     let mut wasm = false;
+    let mut zipapp = false;
     let mut link_obj: Vec<String> = Vec::new();
     let mut link: Vec<String> = Vec::new();
     let mut out: Option<String> = None;
@@ -80,6 +81,7 @@ fn main() {
             "--threaded" => threaded = true,
             "--release" => release = true,
             "--wasm" => wasm = true,
+            "--zipapp" | "--lib" => zipapp = true,
             "--link-obj" => {
                 i += 1;
                 if i < args.len() {
@@ -155,6 +157,13 @@ fn main() {
             }
         }
         std::process::exit(1);
+    }
+    if zipapp {
+        // cli.cmd_build's zipapp path packages the Python sources
+        // (zlib-deflated zip archive) — Python-implementation
+        // packaging, outside the Rust emitter surface.
+        eprintln!("error: --zipapp/--lib packaging is not supported by the Rust build driver");
+        std::process::exit(2);
     }
     let stem = loaded
         .files

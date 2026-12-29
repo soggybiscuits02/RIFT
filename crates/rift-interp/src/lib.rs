@@ -10,6 +10,7 @@
 pub mod contracts;
 pub mod fuzz;
 pub mod machine;
+pub mod mutate;
 pub mod pyjson;
 pub mod rng;
 pub mod runtime;
