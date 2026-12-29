@@ -1,0 +1,1169 @@
+"""Tier-0 static checker: HM-lite inference + interval/length lattice +
+effect & @secret-taint flow + second-class ~T escape + own-move checks.
+
+Linear-time abstract interpretation — no solver. Anything this tier
+cannot prove cheaply becomes a runtime check (Tier 1) or an opt-in
+Tier-2 SMT obligation (@verify). Diagnostics are NDJSON-ready.
+"""
+from __future__ import annotations
+
+import json
+from collections import namedtuple
+from dataclasses import dataclass, field
+
+from .ast_nodes import Expr, FnDef, Pattern
+from .lexer import Span
+
+INF = float("inf")
+ANY_I = (-10**30, 10**30)
+
+ALL_EFFECTS = {"FS", "Net", "IO", "Log", "Clock", "Rand", "Unsafe", "Err", "Crypto", "Env"}
+SINK_EFFECTS = {"IO", "Net", "FS", "Log"}
+
+
+@dataclass
+class Diagnostic:
+    id: str
+    sym: str
+    span: Span
+    msg: str
+    have: str = ""
+    need: str = ""
+    fix_ins: str = None
+    fix_at: int = None
+
+    def to_agent(self, file: str) -> str:
+        d = {"id": self.id, "loc": f"{file}:{self.span.line}:{self.span.col}",
+             "sym": self.sym, "msg": self.msg, "have": self.have, "need": self.need}
+        if self.fix_ins is not None:
+            d["fix"] = {"line": self.span.line, "col": self.span.col,
+                        "offset": self.fix_at if self.fix_at is not None else self.span.start,
+                        "ins": self.fix_ins}
+        return json.dumps(d, separators=(",", ":"), ensure_ascii=False)
+
+    def human(self, file: str) -> str:
+        return (f"{file}:{self.span.line}:{self.span.col}: {self.id} {self.msg}"
+                + (f"  have={self.have} need={self.need}" if self.have or self.need else ""))
+
+
+# Ty tuples: ('int',signed,bits) ('float',bits) ('bool',) ('str',) ('bytes',)
+# ('void',) ('var',id) ('list',e) ('opt',e) ('struct',name)
+# ('enum',name,(variants...)) ('refined',base,(lo,hi),min_len,name)
+# ('vec',elem,n) ('any',) ('fn',params,ret)
+def ty_str(t) -> str:
+    if t is None:
+        return "?"
+    k = t[0]
+    if k == "int":
+        return ("i" if t[1] else "u") + str(t[2])
+    if k == "float":
+        return f"f{t[1]}"
+    if k in ("bool", "str", "bytes", "void", "any"):
+        return "any" if k == "any" else k
+    if k == "var":
+        return f"'t{t[1]}"
+    if k == "list":
+        return f"[{ty_str(t[1])}]"
+    if k == "opt":
+        return f"{ty_str(t[1])}?"
+    if k == "struct":
+        return t[1]
+    if k == "enum":
+        return t[1]
+    if k == "refined":
+        return t[4] or ty_str(t[1])
+    if k == "vec":
+        return f"vec[{ty_str(t[1])}, {t[2]}]"
+    if k == "fn":
+        return "fn"
+    return str(t)
+
+
+T_ANY = ("any",)
+T_VOID = ("void",)
+T_BOOL = ("bool",)
+T_STR = ("str",)
+T_BYTES = ("bytes",)
+T_U64 = ("int", False, 64)
+T_I64 = ("int", True, 64)
+T_F64 = ("float", 64)
+
+
+def is_int(t) -> bool:
+    return t and t[0] == "int"
+
+
+def int_bounds(t):
+    if t[0] == "refined" and is_int(t[1]):
+        return t[2]
+    if t[0] == "int":
+        bits = t[2]
+        return (-(1 << (bits - 1)), (1 << (bits - 1)) - 1) if t[1] else (0, (1 << bits) - 1)
+    return ANY_I
+
+
+def base_of(t):
+    return t[1] if t and t[0] == "refined" else t
+
+
+@dataclass
+class ValInfo:
+    ty: tuple = T_ANY
+    own: str = "arc"            # arc | own | ~
+    taint: str = "public"       # public | secret
+    interval: tuple = None      # (lo, hi) inclusive, may use +-10**30
+    lt_len_of: set = field(default_factory=set)
+    min_len: int = 0
+    moved: bool = False
+    mutable: bool = True
+
+    @classmethod
+    def of(cls, ty, own="arc", taint="public"):
+        v = cls(ty=ty, own=own, taint=taint)
+        b = base_of(ty)
+        if is_int(b):
+            v.interval = int_bounds(ty)
+        if ty and ty[0] == "refined":
+            v.min_len = ty[3]
+        return v
+
+    def clone(self):
+        return ValInfo(self.ty, self.own, self.taint, self.interval,
+                       set(self.lt_len_of), self.min_len, self.moved, self.mutable)
+
+
+def iv_join(a, b):
+    if a is None:
+        return b
+    if b is None:
+        return a
+    return (min(a[0], b[0]), max(a[1], b[1]))
+
+
+def iv_meet(a, b):
+    if a is None:
+        return b
+    if b is None:
+        return a
+    lo, hi = max(a[0], b[0]), min(a[1], b[1])
+    return (lo, hi) if lo <= hi else None
+
+
+FnSig = namedtuple("FnSig", ["params", "ret", "effects", "ret_own", "decl"])
+# params: [(name, Ty, own, secret)]
+
+
+class Program:
+    """Whole-program symbol tables shared by checker, RIR and runtime."""
+
+    def __init__(self):
+        self.structs: dict = {}     # name -> {field: Ty}
+        self.struct_fields: dict = {}  # name -> [(field, Ty)]
+        self.enums: dict = {}       # name -> [variants]
+        self.refined: dict = {}     # name -> Ty (refined tuple)
+        self.fns: dict = {}         # qualified "mod::name" -> FnSig
+        self.fn_by_short: dict = {}  # name -> qualified
+        self.modules: dict = {}     # module -> FileAST
+
+
+class Checker:
+    def __init__(self, prog: Program):
+        self.prog = prog
+        self.diags: list[Diagnostic] = []
+        self.next_var = 0
+        self.subst: dict = {}
+        self.proven_safe: set = set()   # span.start of proven Index exprs
+        self.slot_modes: dict = {}      # "mod::fn" -> {slot: own}
+        self.cur_sym = ""
+        self.cur_ret = T_VOID
+        self.cur_effect_end = 0
+        self.generic_map: dict = {}
+        self._register_builtins()
+
+    # ------------------------------------------------------------ setup
+    def _register_builtins(self):
+        def sig(params, ret, effs):
+            return FnSig([(f"p{i}", t, "arc", False) for i, t in enumerate(params)],
+                         ret, set(effs), "arc", None)
+        B = {
+            "print": sig([T_ANY], T_VOID, ["IO"]),
+            "log.info": sig([T_ANY], T_VOID, ["Log"]),
+            "fs.read": sig([T_STR], T_STR, ["FS"]),
+            "fs.write": sig([T_STR, T_ANY], T_VOID, ["FS"]),
+            "fs.exists": sig([T_STR], T_BOOL, ["FS"]),
+            "net.get": sig([T_STR], T_STR, ["Net"]),
+            "net.post": sig([T_STR, T_ANY], T_STR, ["Net"]),
+            "http.get": sig([T_STR], T_STR, ["Net"]),
+            "http.post": sig([T_STR, T_ANY], T_STR, ["Net"]),
+            "clock.now": sig([], T_U64, ["Clock"]),
+            "rand.int": sig([T_U64, T_U64], T_U64, ["Rand"]),
+            "rand.float": sig([], T_F64, ["Rand"]),
+            "env": sig([T_STR], T_STR, ["IO"]),
+            "json.encode": sig([T_ANY], T_STR, []),
+            "json.decode": sig([T_STR], T_ANY, []),
+            "len": sig([T_ANY], T_U64, []),
+            "redact": sig([T_ANY], T_ANY, []),
+            "str": sig([T_ANY], T_STR, []),
+            "abort": sig([T_STR], T_VOID, ["Unsafe"]),
+        }
+        for name, s in B.items():
+            self.prog.fns[f"std::{name}"] = s
+
+    def fresh(self):
+        v = ("var", self.next_var)
+        self.next_var += 1
+        return v
+
+    def resolve(self, t):
+        if t is None:
+            return T_ANY
+        if t[0] == "var" and t[1] in self.subst:
+            return self.resolve(self.subst[t[1]])
+        if t[0] == "list":
+            return ("list", self.resolve(t[1]))
+        if t[0] == "opt":
+            return ("opt", self.resolve(t[1]))
+        if t[0] == "refined":
+            return ("refined", self.resolve(t[1]), t[2], t[3], t[4])
+        return t
+
+    def diag(self, id_, sym, span, msg, have="", need="", fix_ins=None, fix_at=None):
+        self.diags.append(Diagnostic(id_, sym, span, msg, have, need, fix_ins, fix_at))
+
+    # ------------------------------------------------------------ types
+    def tyref_to_ty(self, tr, mod_generic=None):
+        if tr is None:
+            return self.fresh()
+        name = tr.name
+        if tr.own == "~" and name == "list":
+            inner = self.tyref_to_ty(tr.args[0], mod_generic) if tr.args else T_ANY
+            base = ("list", inner)
+            return base
+        if name == "list":
+            inner = self.tyref_to_ty(tr.args[0], mod_generic) if tr.args else T_ANY
+            base = ("list", inner)
+        elif name == "enum":
+            base = ("enum", "inline", tuple(a for a in tr.args if isinstance(a, str)))
+        elif name == "vec":
+            elem = self.tyref_to_ty(tr.args[0], mod_generic) if tr.args else T_F64
+            n = tr.args[1] if len(tr.args) > 1 and isinstance(tr.args[1], int) else 8
+            base = ("vec", elem, n)
+        elif name in ("u8", "u16", "u32", "u64"):
+            base = ("int", False, int(name[1:]))
+        elif name in ("i8", "i16", "i32", "i64"):
+            base = ("int", True, int(name[1:]))
+        elif name in ("f32", "f64"):
+            base = ("float", int(name[1:]))
+        elif name == "bool":
+            base = T_BOOL
+        elif name == "str":
+            base = T_STR
+        elif name == "bytes":
+            base = T_BYTES
+        elif name == "void":
+            base = T_VOID
+        elif name in self.prog.refined:
+            base = self.prog.refined[name]
+        elif name in self.prog.enums:
+            base = ("enum", name, tuple(self.prog.enums[name]))
+        elif mod_generic and name in mod_generic:
+            base = mod_generic[name]
+        elif name in self.prog.structs:
+            base = ("struct", name)
+        else:
+            # unknown named type: generic param or forward struct ref
+            if name[:1].isupper() and len(name) <= 2:
+                base = self.generic_map.setdefault(name, self.fresh())
+            else:
+                base = ("struct", name)
+        if tr.opt:
+            return ("opt", base)
+        return base
+
+    def unify(self, sym, a, b, span) -> tuple:
+        a, b = self.resolve(a), self.resolve(b)
+        if a == b:
+            return a
+        if a[0] == "any" or b[0] == "any":
+            return a if b[0] == "any" else b
+        if a[0] == "var":
+            self.subst[a[1]] = b
+            return b
+        if b[0] == "var":
+            self.subst[b[1]] = a
+            return a
+        ab, bb = base_of(a), base_of(b)
+        if is_int(ab) and is_int(bb):
+            return a if a[0] == "refined" else b if b[0] == "refined" else a
+        if ab[0] == "float" and bb[0] == "float":
+            return a
+        if ab[0] == "float" and is_int(bb):
+            return a
+        if is_int(ab) and bb[0] == "float":
+            return b
+        if ab[0] == "list" and bb[0] == "list":
+            return ("list", self.unify(sym, ab[1], bb[1], span))
+        if ab[0] == "opt" and bb[0] == "opt":
+            return ("opt", self.unify(sym, ab[1], bb[1], span))
+        if ab[0] == "opt":
+            return a
+        if bb[0] == "opt":
+            return b
+        if ab[0] == "vec" and bb[0] == "vec":
+            return a
+        if ab[0] == "enum" and bb[0] == "enum":
+            return a
+        if ab[0] == "struct" and bb[0] == "struct" and ab[1] == bb[1]:
+            return a
+        self.diag("E101", sym, span, "type mismatch",
+                  have=ty_str(a), need=ty_str(b))
+        return a
+
+    def check_refined_assign(self, sym, ann, val: ValInfo, span):
+        """Plain value flowing into a refined type must be interval-provable."""
+        if ann is None or ann[0] != "refined":
+            return
+        lo, hi = ann[2]
+        if is_int(base_of(ann)) and val.interval is not None:
+            if val.interval[0] < lo or val.interval[1] > hi:
+                self.diag("E112", sym, span,
+                          f"value range {val.interval} not provably within {ann[4] or 'refined'} [{lo}, {hi}]",
+                          have=str(val.interval), need=f"{lo}..={hi}")
+        if base_of(ann) == T_STR and ann[3] > 0 and val.min_len < ann[3]:
+            self.diag("E112", sym, span,
+                      "string length not provably > 0 for refined type",
+                      have=f"len>={val.min_len}", need="len>0")
+
+    # ------------------------------------------------------------ entry
+    def _register_refined(self):
+        if getattr(self, "_refined_done", False):
+            return
+        self._refined_done = True
+        # build refined registry from alias where-clauses (ranges / len)
+        for mod, f in self.prog.modules.items():
+            for it in f.items:
+                if type(it).__name__ == "TypeDef" and it.kind == "alias":
+                    base = self.tyref_to_ty(it.base)
+                    lo, hi, min_len = (int_bounds(base)[0], int_bounds(base)[1], 0) \
+                        if is_int(base_of(base)) else (ANY_I[0], ANY_I[1], 0)
+                    w = it.where
+                    if w is not None and w.kind == "range":
+                        if w.a.kind == "int":
+                            lo = w.a.value
+                        if w.b.kind == "int":
+                            hi = w.b.value
+                    elif w is not None and w.kind == "binop":
+                        # _.len() > 0 style
+                        if self._len_target(w) is not None:
+                            op = w.value
+                            k = w.b.value if w.b.kind == "int" else 0
+                            if op in (">", ">="):
+                                min_len = k + 1 if op == ">" else k
+                        elif w.b.kind == "int" and w.a.kind == "var":
+                            k = w.b.value
+                            if w.value == ">":
+                                lo = max(lo, k + 1)
+                            elif w.value == ">=":
+                                lo = max(lo, k)
+                            elif w.value == "<":
+                                hi = min(hi, k - 1)
+                            elif w.value == "<=":
+                                hi = min(hi, k)
+                    self.prog.refined[it.name] = ("refined", base, (lo, hi), min_len, it.name)
+
+    def check_program(self):
+        self._register_refined()
+        for mod, f in self.prog.modules.items():
+            for it in f.items:
+                if type(it).__name__ == "FnDef" and it.kind == "fn":
+                    self.check_fn(mod, it)
+        for mod, f in self.prog.modules.items():
+            for it in f.items:
+                if type(it).__name__ == "FnDef" and it.kind in ("test", "prop", "verify"):
+                    self.check_fn(mod, it)
+        return self.diags
+
+    def check_fn(self, mod: str, decl: FnDef):
+        sym = f"{mod}::{decl.name}"
+        self.cur_sym = sym
+        self.generic_map = {g: self.fresh() for g, _ in decl.generics}
+        self.cur_effect_end = decl.effect_span_end
+        # return type
+        if decl.ret is None:
+            ret_ty, ret_own = T_VOID, "arc"
+        else:
+            ret_own = "~" if decl.ret.own == "~" else "own" if decl.ret.own == "own" else "arc"
+            ret_ty = self.tyref_to_ty(decl.ret, self.generic_map)
+            if ret_own == "~":
+                self.diag("E140", sym, decl.span,
+                          "second-class borrow ~T cannot be a return type",
+                          have="~T", need="T or own T", fix_ins="own T")
+        self.cur_ret = ret_ty
+        env: dict[str, ValInfo] = {}
+        modes: dict = {}
+        for p in decl.params:
+            if p.ty is None:
+                self.diag("E120", sym, p.span,
+                          f"parameter '{p.name}' needs an explicit type (boundary signatures are explicit in RIFT)",
+                          have="inferred", need="explicit type")
+                ty = self.fresh()
+            else:
+                ty = self.tyref_to_ty(p.ty, self.generic_map)
+            own = "~" if p.own == "~" else "own" if p.own == "own" else "arc"
+            v = ValInfo.of(ty, own=own, taint="secret" if p.secret else "public")
+            v.mutable = False
+            env[p.name] = v
+            modes[p.name] = own
+        for r in decl.reqs:
+            self.check_expr(r, env, set(decl.effects) if decl.kind == "fn" else set(ALL_EFFECTS))
+            self.apply_predicate(r, env, True)
+        for e in decl.enss:
+            eenv = dict(env)
+            eenv["res"] = ValInfo.of(ret_ty)
+            self.check_expr(e, eenv, set(decl.effects) if decl.kind == "fn" else set(ALL_EFFECTS))
+        allowed = set(ALL_EFFECTS) if decl.kind != "fn" else set(decl.effects)
+        self.check_block(decl.body, env, allowed, sym)
+        # implicit void return
+        if ret_ty != T_VOID and ret_ty[0] != "opt":
+            pass  # missing ret reported only when body has no ret at all is
+            # intentionally Tier-0 lenient: interp returns None -> trap check.
+        self.slot_modes[sym] = modes
+        self.generic_map = {}
+
+    # ------------------------------------------------------------ helpers
+    def _len_target(self, expr):
+        """Return var name if expr is `name.len()` / len(name), else None."""
+        if expr.kind == "call" and expr.a is not None and expr.a.kind == "field" \
+                and expr.a.value == "len" and expr.a.a.kind == "var":
+            return expr.a.a.value
+        if expr.kind == "var":
+            return expr.value
+        return None
+
+    def _is_len_call(self, expr):
+        return self._len_target(expr) is not None and expr.kind == "call"
+
+    def apply_predicate(self, expr: Expr, env: dict, truth: bool):
+        if not truth or expr is None:
+            return
+        if expr.kind == "binop" and expr.value == "and":
+            self.apply_predicate(expr.a, env, True)
+            self.apply_predicate(expr.b, env, True)
+            return
+        if expr.kind != "binop":
+            return
+        op, lhs, rhs = expr.value, expr.a, expr.b
+        # i < xs.len()
+        if op in ("<", "<=") and lhs.kind == "var" and self._is_len_call(rhs):
+            arr = self._len_target(rhs)
+            if lhs.value in env:
+                env[lhs.value].lt_len_of.add(arr)
+            if arr in env:
+                env[arr].min_len = max(env[arr].min_len, 1)
+            return
+        if op in (">", ">=") and self._is_len_call(lhs) and rhs.kind == "var":
+            arr = self._len_target(lhs)
+            if rhs.value in env:
+                env[rhs.value].lt_len_of.add(arr)
+            if arr in env:
+                env[arr].min_len = max(env[arr].min_len, 1)
+            return
+        # x.len() > k  /  len(x) > k
+        if op in (">", ">=") and self._is_len_call(lhs) and rhs.kind == "int":
+            arr = self._len_target(lhs)
+            if arr in env:
+                need = rhs.value + 1 if op == ">" else rhs.value
+                env[arr].min_len = max(env[arr].min_len, need)
+            return
+        # integer interval narrowing: var <cmp> const (either order)
+        var = k = eff_op = None
+        if lhs.kind == "var" and rhs.kind == "int":
+            var, k, eff_op = lhs.value, rhs.value, op
+        elif rhs.kind == "var" and lhs.kind == "int":
+            swap = {"<": ">", "<=": ">=", ">": "<", ">=": "<=", "==": "=="}
+            var, k, eff_op = rhs.value, lhs.value, swap.get(op, op)
+        if var and var in env and eff_op:
+            cur = env[var].interval or ANY_I
+            lo, hi = cur
+            if eff_op == ">":
+                lo = max(lo, k + 1)
+            elif eff_op == ">=":
+                lo = max(lo, k)
+            elif eff_op == "<":
+                hi = min(hi, k - 1)
+            elif eff_op == "<=":
+                hi = min(hi, k)
+            elif eff_op == "==":
+                lo, hi = k, k
+            env[var].interval = (lo, hi)
+
+    def lookup_var(self, env, name, span, consume=True) -> ValInfo:
+        info = env.get(name)
+        if info is None:
+            self.diag("E102", self.cur_sym, span, f"unknown identifier '{name}'",
+                      have="unbound", need="declared binding")
+            return ValInfo.of(self.fresh())
+        if info.moved:
+            self.diag("E141", self.cur_sym, span,
+                      f"use of moved `own` binding '{name}'",
+                      have="moved", need="live value")
+        out = info.clone()
+        if consume and info.own == "own":
+            info.moved = True
+        return out
+
+    # ------------------------------------------------------------ blocks
+    def check_block(self, stmts, env, allowed, sym):
+        for _bi, st in enumerate(stmts):
+            k = st.kind
+            if k == "let":
+                v = self.check_expr(st.expr, env, allowed)
+                ann = None
+                if st.ty is not None:
+                    ann = self.tyref_to_ty(st.ty, self.generic_map)
+                    self.unify(sym, v.ty, ann, st.span)
+                    self.check_refined_assign(sym, ann, v, st.span)
+                    v.ty = ann
+                    if is_int(base_of(ann)) and v.interval is None:
+                        v.interval = int_bounds(ann)
+                if st.own:
+                    v.own = "~" if st.own == "~" else "own"
+                v.mutable = bool(st.mut)
+                env[st.name] = v
+            elif k == "ret":
+                if st.expr is None:
+                    self.unify(sym, T_VOID, self.cur_ret, st.span)
+                else:
+                    v = self.check_expr(st.expr, env, allowed)
+                    if v.own == "~":
+                        self.diag("E140", sym, st.span,
+                                  "cannot return second-class ~T borrow",
+                                  have="~T", need="owned value")
+                    rt = self.cur_ret
+                    if rt[0] == "opt" and self.resolve(v.ty)[0] != "opt":
+                        pass  # implicit Some wrap
+                    else:
+                        self.unify(sym, v.ty, rt, st.span)
+                        self.check_refined_assign(sym, rt, v, st.span)
+            elif k == "expr":
+                self.check_expr(st.expr, env, allowed)
+            elif k == "assert":
+                v = self.check_expr(st.expr, env, allowed)
+                self.unify(sym, v.ty, T_BOOL, st.span)
+            elif k == "assign":
+                v = self.check_expr(st.expr, env, allowed)
+                self.check_assign_target(st.target, v, env, allowed)
+            elif k == "if":
+                cv = self.check_expr(st.cond, env, allowed)
+                self.unify(sym, cv.ty, T_BOOL, st.span)
+                tenv = {n: i.clone() for n, i in env.items()}
+                self.apply_predicate(st.cond, tenv, True)
+                self.check_block(st.then, tenv, allowed, sym)
+                eenv = {n: i.clone() for n, i in env.items()}
+                self.check_block(st.els, eenv, allowed, sym)
+                self._merge_into(env, tenv, eenv)
+            elif k == "while":
+                cv = self.check_expr(st.cond, env, allowed)
+                self.unify(sym, cv.ty, T_BOOL, st.span)
+                wenv = {n: i.clone() for n, i in env.items()}
+                self.apply_predicate(st.cond, wenv, True)
+                self.check_block(st.then, wenv, allowed, sym)
+            elif k == "for":
+                self.check_for(st, env, allowed, sym)
+            elif k == "with":
+                effs = set(allowed)
+                if st.mock_eff:
+                    effs.add(st.mock_eff)
+                    # check mock arg dict values are plain exprs
+                    if st.expr is not None and st.expr.kind == "call":
+                        for a in st.expr.items:
+                            self.check_expr(a, env, allowed)
+                elif st.expr is not None:
+                    self.check_expr(st.expr, env, allowed)
+                wenv = {n: i.clone() for n, i in env.items()}
+                self.check_block(st.then, wenv, effs, sym)
+                self._merge_into(env, wenv, env)
+            elif k == "match":
+                if _bi == len(stmts) - 1 and self.cur_ret != T_VOID:
+                    mv = self.check_match(st, env, allowed, sym, want_value=True)
+                    self.unify(sym, mv.ty, self.cur_ret, st.span)
+                else:
+                    self.check_match(st, env, allowed, sym, want_value=False)
+
+    def _merge_into(self, dst, a, b):
+        for name in list(dst.keys()):
+            ia, ib = a.get(name), b.get(name)
+            if ia is None or ib is None:
+                continue
+            dst[name].interval = iv_join(ia.interval, ib.interval)
+            dst[name].lt_len_of = ia.lt_len_of & ib.lt_len_of
+            dst[name].min_len = min(ia.min_len, ib.min_len)
+            dst[name].taint = "secret" if "secret" in (ia.taint, ib.taint) else "public"
+            dst[name].moved = ia.moved or ib.moved
+
+    def check_assign_target(self, target, val: ValInfo, env, allowed):
+        if target.kind == "var":
+            info = env.get(target.value)
+            if info is not None and not info.mutable and not info.moved:
+                self.diag("E121", self.cur_sym, target.span,
+                          f"cannot assign to immutable binding '{target.value}'; declare it with `mut`",
+                          have="let", need="mut")
+            if info is None:
+                self.diag("E102", self.cur_sym, target.span,
+                          f"assignment to unknown '{target.value}'")
+                return
+            self.unify(self.cur_sym, val.ty, info.ty, target.span)
+            self.check_refined_assign(self.cur_sym, info.ty, val, target.span)
+        elif target.kind == "field":
+            base = self.check_expr(target.a, env, allowed, consume=False)
+            bt = self.resolve(base.ty)
+            if bt[0] == "struct" and bt[1] in self.prog.struct_fields:
+                fmap = dict(self.prog.struct_fields[bt[1]])
+                if target.value in fmap:
+                    self.unify(self.cur_sym, val.ty, fmap[target.value], target.span)
+                    if val.own == "~":
+                        self.diag("E140", self.cur_sym, target.span,
+                                  "cannot store ~T borrow into a heap field",
+                                  have="~T", need="owned value")
+                else:
+                    self.diag("E103", self.cur_sym, target.span,
+                              f"'{bt[1]}' has no field '{target.value}'")
+        elif target.kind == "index":
+            self.check_expr(target, env, allowed)  # bounds etc. (value discarded)
+
+    def check_for(self, st, env, allowed, sym):
+        it = st.expr
+        len_arr = None
+        elem_ty = T_ANY
+        if it.kind == "range":
+            self.check_expr(it.a, env, allowed)
+            hi = self.check_expr(it.b, env, allowed)
+            elem_ty = T_U64
+            if self._is_len_call(it.b):
+                len_arr = self._len_target(it.b)
+            ev = ValInfo.of(T_U64)
+            if len_arr:
+                ev.lt_len_of.add(len_arr)
+        else:
+            v = self.check_expr(it, env, allowed)
+            bt = self.resolve(v.ty)
+            if bt[0] == "list":
+                elem_ty = bt[1]
+            elif bt[0] == "vec":
+                elem_ty = bt[1]
+            elif bt[0] in ("str", "bytes"):
+                elem_ty = bt
+            elif bt[0] == "any":
+                elem_ty = self.fresh()
+            else:
+                self.diag("E104", sym, st.span, "for-loop iterable is not a list/range/str",
+                          have=ty_str(bt), need="[T]")
+        fenv = {n: i.clone() for n, i in env.items()}
+        _lv = ValInfo.of(elem_ty)
+        _lv.mutable = False
+        fenv[st.var] = _lv
+        if len_arr and len_arr in fenv:
+            pass
+        self.check_block(st.then, fenv, allowed, sym)
+        # loop var does not escape; assignments to outer vars survive (may-assign)
+        self._merge_into(env, fenv, env)
+
+    def check_match(self, st, env, allowed, sym, want_value) -> ValInfo:
+        subj = self.check_expr(st.expr, env, allowed) if st.expr is not None else ValInfo.of(T_ANY)
+        st_ty = self.resolve(subj.ty)
+        inner = st_ty[1] if st_ty[0] == "opt" else st_ty
+        variants = inner[2] if inner[0] == "enum" else None
+        seen_variants = set()
+        has_wild = False
+        result = self.fresh() if want_value else T_VOID
+        for pat, payload, is_block in st.cases:
+            cenv = {n: i.clone() for n, i in env.items()}
+            if pat.kind == "variant":
+                seen_variants.add(pat.value)
+                cenv[pat.value] = ValInfo.of(inner)
+            elif pat.kind == "bind":
+                cenv[pat.value] = ValInfo.of(inner)
+                has_wild = True
+            elif pat.kind == "wild":
+                has_wild = True
+            if is_block:
+                self.check_block(payload, cenv, allowed, sym)
+                cval = ValInfo.of(T_VOID)
+                # block-case value = last expr stmt if present (match-expr)
+                if payload and payload[-1].kind == "expr":
+                    cval = self.check_expr(payload[-1].expr, cenv, allowed)
+            else:
+                cval = self.check_expr(payload, cenv, allowed)
+            if want_value:
+                self.unify(sym, cval.ty, result, pat.span)
+        if variants and not has_wild:
+            missing = [v for v in variants if v not in seen_variants]
+            if missing:
+                self.diag("E110", sym, st.span,
+                          f"non-exhaustive match: missing {', '.join(missing)}",
+                          have=", ".join(sorted(seen_variants)) or "none",
+                          need=", ".join(variants))
+        return ValInfo.of(self.resolve(result))
+
+    # ------------------------------------------------------------ exprs
+    def is_fallible(self, expr) -> bool:
+        if expr.kind == "call":
+            dotted = self._dotted(expr.a)
+            if dotted in ("fs.read", "fs.write", "net.get", "net.post",
+                          "http.get", "http.post", "json.decode"):
+                return True
+            sig = self._lookup_fn(dotted) if dotted else None
+            if sig and sig.effects:
+                return True
+        return False
+
+    def _dotted(self, expr):
+        parts = []
+        while expr is not None and expr.kind == "field":
+            parts.append(expr.value)
+            expr = expr.a
+        if expr is not None and expr.kind == "var":
+            parts.append(expr.value)
+            return ".".join(reversed(parts))
+        return None
+
+    def _lookup_fn(self, dotted: str):
+        if dotted is None:
+            return None
+        if dotted in self.prog.fns:
+            return self.prog.fns[dotted]
+        for prefix in ("std::",):
+            s = self.prog.fns.get(prefix + dotted)
+            if s:
+                return s
+        short = dotted.rsplit(".", 1)[-1]
+        q = self.prog.fn_by_short.get(short)
+        if q and ("." not in dotted or dotted.startswith(q.rsplit("::", 1)[0].replace("::", "."))):
+            return self.prog.fns.get(q)
+        if short in self.prog.fn_by_short:
+            return self.prog.fns[self.prog.fn_by_short[short]]
+        return None
+
+    def check_expr(self, expr, env, allowed, consume=True) -> ValInfo:
+        k = expr.kind
+        sp = expr.span
+        if k == "int":
+            v = ValInfo.of(T_U64)
+            v.interval = (expr.value, expr.value)
+            return v
+        if k == "float":
+            return ValInfo.of(T_F64)
+        if k == "str":
+            v = ValInfo.of(T_STR)
+            v.min_len = len(expr.value)
+            return v
+        if k == "bool":
+            return ValInfo.of(T_BOOL)
+        if k == "none":
+            return ValInfo.of(("opt", self.fresh()))
+        if k == "var":
+            if expr.value in env:
+                # consume only when this read is a value use; predicate
+                # peeking goes through apply_predicate without checks.
+                return self.lookup_var(env, expr.value, sp, consume=consume)
+            if expr.value[:1].isupper():
+                # bare variant (Admin) as a value
+                return ValInfo.of(("enum", "inline", (expr.value,)))
+            if expr.value == "res":
+                return ValInfo.of(self.fresh())
+            self.diag("E102", self.cur_sym, sp, f"unknown identifier '{expr.value}'",
+                      have="unbound", need="declared binding")
+            return ValInfo.of(self.fresh())
+        if k == "paren":
+            return self.check_expr(expr.a, env, allowed, consume)
+        if k == "old":
+            inner = expr.items[0] if expr.items else None
+            if inner is not None and inner.kind == "var":
+                return self.lookup_var(env, inner.value, inner.span, consume=False)
+            return ValInfo.of(self.fresh())
+        if k == "list":
+            elem = self.fresh()
+            taint = "public"
+            min_len = len(expr.items)
+            for it in expr.items:
+                iv = self.check_expr(it, env, allowed)
+                if iv.own == "~":
+                    self.diag("E140", self.cur_sym, it.span,
+                              "cannot store ~T borrow in a list",
+                              have="~T", need="owned value")
+                taint = "secret" if "secret" in (taint, iv.taint) else "public"
+                self.unify(self.cur_sym, elem, iv.ty, sp)
+            v = ValInfo.of(("list", self.resolve(elem)), taint=taint)
+            v.min_len = min_len
+            return v
+        if k == "dict":
+            taint = "public"
+            for kk, vv in expr.items:
+                kv = self.check_expr(kk, env, allowed)
+                vvv = self.check_expr(vv, env, allowed)
+                if "secret" in (kv.taint, vvv.taint):
+                    taint = "secret"
+            v = ValInfo.of(("struct", "dict"), taint=taint)
+            return v
+        if k == "field":
+            # plain field access on a value (method calls handled in call)
+            base = self.check_expr(expr.a, env, allowed, consume=False)
+            bt = self.resolve(base.ty)
+            if bt[0] == "struct" and bt[1] in self.prog.struct_fields:
+                fmap = dict(self.prog.struct_fields[bt[1]])
+                if expr.value in fmap:
+                    out = ValInfo.of(fmap[expr.value], taint=base.taint)
+                    return out
+                self.diag("E103", self.cur_sym, sp,
+                          f"'{bt[1]}' has no field '{expr.value}'",
+                          have=bt[1], need="known field")
+                return ValInfo.of(T_ANY, taint=base.taint)
+            if bt[0] == "enum":
+                return ValInfo.of(bt, taint=base.taint)
+            return ValInfo.of(T_ANY, taint=base.taint)
+        if k == "index":
+            av = self.check_expr(expr.a, env, allowed, consume=False)
+            iv = self.check_expr(expr.b, env, allowed)
+            self.unify(self.cur_sym, iv.ty, T_U64, sp)
+            bt = self.resolve(av.ty)
+            safe = False
+            if expr.a.kind == "var" and expr.b.kind == "var":
+                idx_info = env.get(expr.b.value)
+                if idx_info and expr.a.value in idx_info.lt_len_of:
+                    safe = True
+            if iv.interval is not None and iv.interval[0] >= 0 and iv.interval[1] < av.min_len:
+                safe = True
+            if bt[0] == "list" and av.min_len > 0 and iv.interval is not None \
+                    and abs(iv.interval[1]) < av.min_len and iv.interval[0] >= 0:
+                safe = True
+            if safe:
+                self.proven_safe.add(sp.start)
+            else:
+                self.diag("E112", self.cur_sym, sp,
+                          "index bounds unproven at Tier-0; add `req i < xs.len()` or guard with if",
+                          have=str(iv.interval), need="< arr.len()",
+                          fix_ins="req i < xs.len()")
+            elem = bt[1] if bt[0] == "list" else T_ANY
+            if bt[0] == "vec":
+                elem = bt[1]
+            elif bt[0] in ("str", "bytes"):
+                elem = bt
+            out = ValInfo.of(elem, taint=av.taint)
+            return out
+        if k == "binop":
+            lv = self.check_expr(expr.a, env, allowed)
+            rv = self.check_expr(expr.b, env, allowed)
+            op = expr.value
+            if op in ("+", "-", "*", "/", "%"):
+                if is_int(base_of(lv.ty)) or self.resolve(lv.ty)[0] == "float":
+                    self.unify(self.cur_sym, lv.ty, rv.ty, sp)
+                ty = self.resolve(lv.ty)
+                out = ValInfo.of(ty if ty[0] != "any" else T_U64,
+                                 taint="secret" if "secret" in (lv.taint, rv.taint) else "public")
+                if lv.interval and rv.interval and is_int(base_of(ty)):
+                    if op == "+":
+                        out.interval = (lv.interval[0] + rv.interval[0], lv.interval[1] + rv.interval[1])
+                    elif op == "-":
+                        out.interval = (lv.interval[0] - rv.interval[1], lv.interval[1] - rv.interval[0])
+                return out
+            if op in ("==", "!=", "<", "<=", ">", ">=", "and", "or"):
+                if op not in ("and", "or"):
+                    self.unify(self.cur_sym, lv.ty, rv.ty, sp)
+                return ValInfo.of(T_BOOL,
+                                  taint="secret" if "secret" in (lv.taint, rv.taint) else "public")
+            return ValInfo.of(T_ANY)
+        if k == "unop":
+            iv = self.check_expr(expr.a, env, allowed)
+            if expr.value == "!":
+                self.unify(self.cur_sym, iv.ty, T_BOOL, sp)
+                return ValInfo.of(T_BOOL)
+            return iv
+        if k == "range":
+            av = self.check_expr(expr.a, env, allowed)
+            bv = self.check_expr(expr.b, env, allowed)
+            self.unify(self.cur_sym, av.ty, T_U64, sp)
+            self.unify(self.cur_sym, bv.ty, T_U64, sp)
+            return ValInfo.of(("list", T_U64))
+        if k == "opt":
+            inner = expr.a
+            iv = self.check_expr(inner, env, allowed)
+            rt = self.resolve(self.cur_ret)
+            if rt[0] != "opt":
+                if not self.is_fallible(inner):
+                    self.diag("E131", self.cur_sym, sp,
+                              "`?` propagation requires a `T?` return type",
+                              have=ty_str(rt), need="T?")
+                return iv
+            it = self.resolve(iv.ty)
+            if it[0] == "opt":
+                return ValInfo.of(it[1], taint=iv.taint)
+            return iv
+        if k == "force":
+            iv = self.check_expr(expr.a, env, allowed)
+            it = self.resolve(iv.ty)
+            if it[0] == "opt":
+                return ValInfo.of(it[1], taint=iv.taint)
+            return iv
+        if k == "lambda":
+            lenv = {n: i.clone() for n, i in env.items()}
+            ptypes = []
+            for p in expr.params:
+                ty = self.tyref_to_ty(p.ty, self.generic_map) if p.ty else self.fresh()
+                ptypes.append(ty)
+                lenv[p.name] = ValInfo.of(ty, own="~" if p.own == "~" else "arc")
+            bv = self.check_expr(expr.body, lenv, allowed)
+            return ValInfo.of(("fn", tuple(ptypes), bv.ty))
+        if k == "match":
+            fake = type("S", (), {"kind": "match", "span": expr.span,
+                                  "expr": expr.a, "cases": expr.items})()
+            return self.check_match(fake, env, allowed, self.cur_sym, want_value=True)
+        if k == "call":
+            return self.check_call(expr, env, allowed)
+        self.diag("E199", self.cur_sym, sp, f"unsupported expression kind '{k}'")
+        return ValInfo.of(T_ANY)
+
+    def check_call(self, expr, env, allowed) -> ValInfo:
+        sp = expr.span
+        callee = expr.a
+        dotted = self._dotted(callee)
+        # method call: value.method(args)
+        if callee.kind == "field" and dotted is None or \
+                (callee.kind == "field" and callee.a.kind not in ("var", "field")):
+            return self.check_method_call(expr, env, allowed)
+        if callee.kind == "field":
+            base_expr = callee.a
+            if base_expr.kind == "var" and base_expr.value not in env and \
+                    self._lookup_fn(dotted) is None and dotted.endswith(".mock"):
+                # with-handler form outside `with` — treat as pure value
+                for a in expr.items:
+                    self.check_expr(a, env, allowed)
+                return ValInfo.of(T_ANY)
+            if base_expr.kind == "var" and base_expr.value in env:
+                # method on a variable value
+                return self.check_method_call(expr, env, allowed)
+            if dotted and self._lookup_fn(dotted) is not None:
+                return self.check_plain_call(expr, dotted, env, allowed)
+            # could be a method on a non-var base (e.g. call result)
+            return self.check_method_call(expr, env, allowed)
+        if callee.kind == "var":
+            name = callee.value
+            if name == "Some":
+                arg = self.check_expr(expr.items[0], env, allowed) if expr.items else ValInfo.of(T_ANY)
+                return ValInfo.of(("opt", arg.ty), taint=arg.taint)
+            if name in env and self.resolve(env[name].ty)[0] == "fn":
+                fv = self.lookup_var(env, name, sp)
+                for a in expr.items:
+                    self.check_expr(a, env, allowed)
+                ft = self.resolve(fv.ty)
+                return ValInfo.of(ft[2] if ft[0] == "fn" else T_ANY)
+            if self._lookup_fn(name) is not None:
+                return self.check_plain_call(expr, name, env, allowed)
+            if name in env:
+                fv = self.lookup_var(env, name, sp)
+                for a in expr.items:
+                    self.check_expr(a, env, allowed)
+                return ValInfo.of(self.resolve(fv.ty))
+            if name in self.prog.struct_fields:
+                # positional struct construction: Item("a", 1.0)
+                fields = self.prog.struct_fields[name]
+                for i, a in enumerate(expr.items):
+                    av = self.check_expr(a, env, allowed)
+                    if av.own == "~":
+                        self.diag("E140", self.cur_sym, sp,
+                                  "cannot store ~T borrow in a struct field",
+                                  have="~T", need="owned value")
+                    if i < len(fields):
+                        self.unify(self.cur_sym, av.ty, fields[i][1], span_of(a, sp))
+                return ValInfo.of(("struct", name))
+            self.diag("E104", self.cur_sym, sp, f"unknown function '{name}'",
+                      have="none", need="defined fn")
+            for a in expr.items:
+                self.check_expr(a, env, allowed)
+            return ValInfo.of(self.fresh())
+        # call on arbitrary expression (closure value, paren, ...)
+        self.check_expr(callee, env, allowed)
+        for a in expr.items:
+            self.check_expr(a, env, allowed)
+        return ValInfo.of(T_ANY)
+
+    def check_plain_call(self, expr, dotted, env, allowed) -> ValInfo:
+        sp = expr.span
+        sig = self._lookup_fn(dotted)
+        # json.decode[T] — type argument determines the return
+        if dotted == "json.decode":
+            arg = self.check_expr(expr.items[0], env, allowed) if expr.items else ValInfo.of(T_STR)
+            rt = T_ANY
+            if expr.args:
+                tname = expr.args[0]
+                if tname in self.prog.structs:
+                    rt = ("struct", tname)
+                elif tname in self.prog.enums:
+                    rt = ("enum", tname, tuple(self.prog.enums[tname]))
+                elif tname == "str":
+                    rt = T_STR
+                elif tname.startswith("["):
+                    rt = ("list", T_ANY)
+                else:
+                    rt = ("struct", tname)
+            out = ValInfo.of(rt, taint=arg.taint)
+            return out
+        if sig is None:
+            self.diag("E104", self.cur_sym, sp, f"unknown function '{dotted}'",
+                      have="none", need="defined fn")
+            for a in expr.items:
+                self.check_expr(a, env, allowed)
+            return ValInfo.of(self.fresh())
+        for eff in sorted(sig.effects):
+            if eff not in allowed:
+                self.diag("E201", self.cur_sym, sp,
+                          f"missing effect !{eff} in function signature",
+                          have="pure" if not allowed else ",".join(sorted(allowed)),
+                          need=f"!{eff}",
+                          fix_ins=f" !{eff}", fix_at=self.cur_effect_end)
+        is_sink = bool(sig.effects & SINK_EFFECTS)
+        ret_taint = "public"
+        # instantiate generic vars fresh per call site
+        vmap: dict = {}
+
+        def inst(t):
+            if t is None:
+                return T_ANY
+            if t[0] == "var":
+                return vmap.setdefault(t[1], self.fresh())
+            if t[0] == "list":
+                return ("list", inst(t[1]))
+            if t[0] == "opt":
+                return ("opt", inst(t[1]))
+            if t[0] == "vec":
+                return ("vec", inst(t[1]), t[2])
+            if t[0] == "refined":
+                return ("refined", inst(t[1]), t[2], t[3], t[4])
+            return t
+
+        ret_ty = inst(sig.ret)
+        iparams = [(pn, inst(pt), po, ps) for (pn, pt, po, ps) in sig.params]
+        for i, a in enumerate(expr.items):
+            consume = True
+            if i < len(iparams) and iparams[i][2] == "~" and a.kind == "var":
+                consume = False  # borrowing an `own` value does not move it
+            av = self.check_expr(a, env, allowed, consume=consume)
+            if i < len(iparams):
+                pname, pty, pown, psecret = iparams[i]
+                self.unify(self.cur_sym, av.ty, pty, span_of(a, sp))
+                if av.taint == "secret" and is_sink and not psecret:
+                    self.diag("E210", self.cur_sym, sp,
+                              f"@secret value flows into !{','.join(sorted(sig.effects))} sink '{dotted}'; wrap with redact(...)",
+                              have="@secret", need="redact(...)",
+                              fix_ins="redact(...)", fix_at=sp.start)
+            ret_taint = "secret" if "secret" in (ret_taint, av.taint) else "public"
+        if dotted == "redact":
+            return ValInfo.of(self.resolve(expr.items[0].__class__ and T_ANY), taint="public") \
+                if not expr.items else ValInfo.of(T_ANY, taint="public")
+        if dotted == "len":
+            return ValInfo.of(T_U64)
+        if dotted == "env":
+            ret_taint = "secret"
+        out = ValInfo.of(self.resolve(ret_ty), taint=ret_taint)
+        out.own = sig.ret_own
+        return out
+
+    def check_method_call(self, expr, env, allowed) -> ValInfo:
+        sp = expr.span
+        callee = expr.a  # field expr
+        method = callee.value
+        obj_expr = callee.a
+        obj = self.check_expr(obj_expr, env, allowed, consume=False)
+        ot = self.resolve(obj.ty)
+        taint = obj.taint
+        if method == "len":
+            for a in expr.items:
+                self.check_expr(a, env, allowed)
+            v = ValInfo.of(T_U64)
+            if obj.min_len:
+                v.interval = (obj.min_len, ANY_I[1])
+            return v
+        if method in ("push", "append"):
+            for a in expr.items:
+                av = self.check_expr(a, env, allowed)
+                if av.own == "~":
+                    self.diag("E140", self.cur_sym, sp,
+                              "cannot push ~T borrow into a list", have="~T", need="owned")
+                taint = "secret" if "secret" in (taint, av.taint) else "public"
+            return ValInfo.of(T_VOID, taint=taint)
+        if method in ("filter", "map"):
+            elem = ot[1] if ot[0] == "list" else self.fresh()
+            lenv = {n: i.clone() for n, i in env.items()}
+            lam = expr.items[0] if expr.items else None
+            mapped = elem
+            if lam is not None and lam.kind == "lambda" and lam.params:
+                lenv[lam.params[0].name] = ValInfo.of(elem)
+                bv = self.check_expr(lam.body, lenv, allowed)
+                mapped = bv.ty if method == "map" else elem
+            elif lam is not None:
+                self.check_expr(lam, env, allowed)
+            return ValInfo.of(("list", self.resolve(mapped)), taint=taint)
+        if method == "sum":
+            elem = ot[1] if ot[0] == "list" else T_F64
+            return ValInfo.of(elem, taint=taint)
+        if method == "iter":
+            return ValInfo.of(ot if ot[0] == "list" else ("list", T_ANY), taint=taint)
+        if method == "contains":
+            for a in expr.items:
+                self.check_expr(a, env, allowed)
+            return ValInfo.of(T_BOOL, taint=taint)
+        if method == "keys":
+            return ValInfo.of(("list", T_STR), taint=taint)
+        if method == "values":
+            return ValInfo.of(("list", T_ANY), taint=taint)
+        if method == "get":
+            for a in expr.items:
+                self.check_expr(a, env, allowed)
+            return ValInfo.of(T_ANY, taint=taint)
+        # unknown method: check args, return any (Tier-0 lenient for std growth)
+        for a in expr.items:
+            self.check_expr(a, env, allowed)
+        return ValInfo.of(T_ANY, taint=taint)
+
+
+def span_of(expr, default):
+    return getattr(expr, "span", default)
+
+
+def prepare_program(files: dict):
+    """files: {module: FileAST} -> (Program, Checker) fully registered.
+
+    Order matters: structs/enums -> refined aliases -> struct fields ->
+    fn signatures -> per-fn checking (``checker.check_program()``).
+    """
+    prog = Program()
+    prog.modules.update(files)
+    for mod, f in files.items():
+        for it in f.items:
+            tn = type(it).__name__
+            if tn == "TypeDef" and it.kind == "struct":
+                prog.structs[it.name] = {}
+                prog.struct_fields[it.name] = list(it.fields)
+            elif tn == "EnumDef":
+                prog.enums[it.name] = list(it.variants)
+    checker = Checker(prog)
+    # refined alias registry (idempotent; check_program also ensures it)
+    checker._register_refined()
+    for name, fields in list(prog.struct_fields.items()):
+        converted = [(fn, checker.tyref_to_ty(ft)) for fn, ft in fields]
+        prog.struct_fields[name] = converted
+        prog.structs[name] = dict(converted)
+    for mod, f in files.items():
+        for it in f.items:
+            if type(it).__name__ == "FnDef" and it.kind == "fn":
+                gmap = {g: checker.fresh() for g, _ in it.generics}
+                params = []
+                for p in it.params:
+                    ty = checker.tyref_to_ty(p.ty, gmap) if p.ty else checker.fresh()
+                    own = "~" if p.own == "~" else "own" if p.own == "own" else "arc"
+                    params.append((p.name, ty, own, p.secret))
+                ret = checker.tyref_to_ty(it.ret, gmap) if it.ret else T_VOID
+                ret_own = "~" if it.ret and it.ret.own == "~" else "arc"
+                qname = f"{mod}::{it.name}"
+                prog.fns[qname] = FnSig(params, ret, set(it.effects), ret_own, it)
+                prog.fn_by_short[it.name] = qname
+    return prog, checker

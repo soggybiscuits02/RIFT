@@ -1,0 +1,515 @@
+"""RIR interpreter — the v0.1 execution engine behind `rift run`/`test`.
+
+Executes lowered RIR (never the AST) under a RiftCtx: coalesced fuel
+ticks (E901), memory accounting (E902), capability dispatch through
+the Ctx vtable (mocks, sandbox denial E903, .rlog record/replay).
+"""
+from __future__ import annotations
+
+import json
+import sys
+
+from .contracts import eval_contract
+from .runtime import Ctx, MockHandler, RiftTrap, fmt_value
+
+sys.setrecursionlimit(100_000)
+
+MAX_DEPTH = 4000
+CAP_EFFECT = {"fs": "FS", "net": "Net", "http": "Net", "clock": "Clock",
+              "rand": "Rand", "log": "Log", "io": "IO", "env": "IO"}
+
+
+class _ReturnNone(Exception):
+    pass
+
+
+class Machine:
+    def __init__(self, prog, fns: dict, ctx: Ctx = None, enforce_contracts: bool = False):
+        self.prog = prog
+        self.fns = fns
+        self.ctx = ctx or Ctx()
+        self.enforce_contracts = enforce_contracts
+        self.depth = 0
+
+    # ------------------------------------------------------------ entry
+    def call(self, symbol: str, args: list):
+        """Call by qualified name, short name, or builtin dotted name."""
+        fn = self.fns.get(symbol)
+        if fn is None:
+            q = self.prog.fn_by_short.get(symbol) if self.prog else None
+            fn = self.fns.get(q) if q else None
+            symbol = q or symbol
+        if fn is None:
+            return self.call_builtin(symbol, args, [], symbol, None, propagate=False)
+        return self.execute(fn, args)
+
+    def call_checked(self, symbol: str, args: list):
+        q = symbol if symbol in self.fns else \
+            (self.prog.fn_by_short.get(symbol) if self.prog else None) or symbol
+        sig = self.prog.fns.get(q) if self.prog else None
+        decl = sig.decl if sig else None
+        if decl is None or not (decl.reqs or decl.enss):
+            return self.call(q, args)
+        env = {p.name: v for p, v in zip(decl.params, args)}
+        for r in decl.reqs:
+            eval_contract(r, env, q, "req")
+        old = dict(env)
+        result = self.call(q, args)
+        env2 = dict(env)
+        env2["res"] = result
+        env2["__old__"] = old
+        for e in decl.enss:
+            eval_contract(e, env2, q, "ens")
+        return result
+
+    def execute(self, fn: dict, args: list, captures: dict = None):
+        ctx = self.ctx
+        sym = fn.get("symbol", "?")
+        if self.depth > MAX_DEPTH:
+            raise RiftTrap("E163", "call depth exceeded (possible unbounded recursion)", sym)
+        self.depth += 1
+        try:
+            regs: dict = {}
+            slots: dict = dict(captures or {})
+            for slot, v in zip(fn.get("param_slots", []), args):
+                slots[slot] = v
+            sizes = {int(k): v for k, v in fn.get("val_sizes", {}).items()}
+            freed: set = set()
+            blocks = fn["blocks"]
+            bid = fn.get("entry", 0)
+            try:
+                while True:
+                    blk = blocks.get(str(bid))
+                    if blk is None:
+                        raise RiftTrap("E199", f"missing block {bid}", sym)
+                    for inst in blk["insts"]:
+                        op = inst.get("op")
+                        if op == "fueltick":
+                            ctx.charge_fuel(inst.get("cost", 1), sym)
+                        elif op == "const":
+                            v = inst.get("val")
+                            if isinstance(v, list) and len(v) == 2 and v[0] == "__enum__":
+                                v = ("__enum__", v[1])
+                            regs[inst["dst"]] = v
+                        elif op == "load":
+                            regs[inst["dst"]] = slots.get(inst["slot"])
+                        elif op == "store":
+                            slots[inst["slot"]] = regs.get(inst["src"])
+                        elif op == "alloc":
+                            ctx.charge_mem(inst.get("size", 32), sym)
+                            regs[inst["dst"]] = None
+                        elif op == "reusealloc":
+                            ctx.charge_mem(inst.get("size", 32), sym)
+                            regs[inst["dst"]] = None
+                        elif op == "dup":
+                            pass
+                        elif op == "drop":
+                            v = inst.get("val")
+                            if v in sizes and v not in freed:
+                                freed.add(v)
+                                ctx.free_mem(sizes[v])
+                        elif op == "listlit":
+                            regs[inst["dst"]] = [regs.get(e) for e in inst.get("elems", [])]
+                        elif op == "dictlit":
+                            d = {}
+                            for kk, vv in inst.get("pairs", []):
+                                key = regs.get(kk)
+                                try:
+                                    d[key] = regs.get(vv)
+                                except TypeError:
+                                    d[fmt_value(key)] = regs.get(vv)
+                            regs[inst["dst"]] = d
+                        elif op == "structlit":
+                            d = {"__type__": inst.get("type")}
+                            for fname, fv in inst.get("fields", []):
+                                d[fname] = regs.get(fv)
+                            regs[inst["dst"]] = d
+                        elif op == "indexget":
+                            arr = regs.get(inst["arr"])
+                            idx = regs.get(inst["idx"])
+                            regs[inst["dst"]] = self._index_get(arr, idx, inst, sym)
+                        elif op == "indexset":
+                            arr = regs.get(inst["arr"])
+                            idx = regs.get(inst["idx"])
+                            try:
+                                arr[idx] = regs.get(inst["val"])
+                            except Exception as e:
+                                raise RiftTrap("E150", f"index set failed: {e}", sym)
+                        elif op == "fieldget":
+                            obj = regs.get(inst["obj"])
+                            f = inst.get("field")
+                            if isinstance(obj, dict) and f in obj:
+                                regs[inst["dst"]] = obj[f]
+                            else:
+                                raise RiftTrap("E151", f"no field '{f}' on {fmt_value(obj)[:60]}", sym)
+                        elif op == "fieldset":
+                            obj = regs.get(inst["obj"])
+                            if isinstance(obj, dict):
+                                obj[inst.get("field")] = regs.get(inst["val"])
+                            else:
+                                raise RiftTrap("E151", f"field set on non-struct {fmt_value(obj)[:60]}", sym)
+                        elif op == "len":
+                            regs[inst["dst"]] = len(regs.get(inst["obj"]))
+                        elif op == "binop":
+                            regs[inst["dst"]] = self._binop(inst.get("bin"),
+                                                            regs.get(inst["a"]),
+                                                            regs.get(inst["b"]), sym)
+                        elif op == "unop":
+                            v = regs.get(inst["a"])
+                            regs[inst["dst"]] = (not v) if inst.get("un") == "!" else -v
+                        elif op == "range":
+                            lo = int(regs.get(inst["lo"]))
+                            hi = int(regs.get(inst["hi"]))
+                            # lazy range: O(1) memory; fuel bounds iteration
+                            ctx.charge_mem(64, sym)
+                            regs[inst["dst"]] = range(lo, hi + 1 if inst.get("incl") else hi)
+                        elif op == "optprop":
+                            v = regs.get(inst["src"])
+                            if v is None:
+                                raise _ReturnNone()
+                            regs[inst["dst"]] = v
+                        elif op == "forceunwrap":
+                            v = regs.get(inst["src"])
+                            if v is None:
+                                raise RiftTrap("E150", "force-unwrap (!) of None", sym)
+                            regs[inst["dst"]] = v
+                        elif op == "assert":
+                            if not regs.get(inst["cond"]):
+                                raise RiftTrap("E170", "assertion failed", sym, detail={
+                                    "bindings": self._bindings(slots)})
+                        elif op == "mockbegin":
+                            src = regs.get(inst.get("src"))
+                            cap = inst.get("cap") or "FS"
+                            mapping = src if isinstance(src, dict) else {}
+                            ctx.push_mock(cap, MockHandler(cap, mapping))
+                        elif op == "mockend":
+                            ctx.pop_mock(inst.get("cap") or "FS")
+                        elif op == "refine":
+                            self._refine_check(inst, regs.get(inst["src"]), sym)
+                        elif op == "closure":
+                            caps = {slot: regs.get(v) for slot, v in inst.get("captures", {}).items()}
+                            regs[inst["dst"]] = ("__closure__", inst.get("fn"), caps)
+                        elif op == "call":
+                            args_v = [regs.get(a) for a in inst.get("args", [])]
+                            regs[inst["dst"]] = self._call(inst.get("callee"), args_v,
+                                                           inst.get("typeargs") or [],
+                                                           bool(inst.get("propagate")), sym)
+                        elif op == "callval":
+                            fv = regs.get(inst.get("fn"))
+                            args_v = [regs.get(a) for a in inst.get("args", [])]
+                            regs[inst["dst"]] = self._call_value(fv, args_v, sym,
+                                                                 bool(inst.get("propagate")))
+                        elif op == "method":
+                            obj = regs.get(inst["obj"])
+                            args_v = [regs.get(a) for a in inst.get("args", [])]
+                            regs[inst["dst"]] = self._method(obj, inst.get("method"), args_v, sym)
+                        else:
+                            raise RiftTrap("E199", f"unknown RIR op '{op}'", sym)
+                    term = blk.get("term") or {"kind": "ret", "val": None}
+                    if term.get("kind") == "ret":
+                        tv = term.get("val")
+                        return regs.get(tv) if tv is not None else None
+                    elif term.get("kind") == "jump":
+                        bid = term["to"]
+                    elif term.get("kind") == "branch":
+                        bid = term["then"] if regs.get(term["cond"]) else term["else"]
+                    else:
+                        raise RiftTrap("E199", f"bad terminator {term}", sym)
+            except _ReturnNone:
+                return None
+        finally:
+            self.depth -= 1
+
+    # ------------------------------------------------------------ helpers
+    def _bindings(self, slots):
+        out = {}
+        for slot, v in slots.items():
+            name = slot.rsplit("#", 1)[0]
+            out[name] = fmt_value(v)[:80]
+        return dict(list(out.items())[:24])
+
+    def _index_get(self, arr, idx, inst, sym):
+        try:
+            i = int(idx)
+        except Exception:
+            raise RiftTrap("E150", f"index is not an integer: {fmt_value(idx)!r}", sym)
+        if isinstance(arr, (list, str, bytes, range)):
+            if not inst.get("elided") and not (0 <= i < len(arr)):
+                raise RiftTrap("E150", f"index out of bounds: {i} (len {len(arr)})", sym,
+                               detail={"index": i, "len": len(arr)})
+            try:
+                return arr[i]
+            except IndexError:
+                raise RiftTrap("E150", f"index out of bounds: {i} (len {len(arr)})", sym,
+                               detail={"index": i, "len": len(arr)})
+        raise RiftTrap("E150", f"cannot index {fmt_value(arr)[:60]}", sym)
+
+    def _binop(self, op, a, b, sym):
+        try:
+            if op == "+":
+                return a + b
+            if op == "-":
+                return a - b
+            if op == "*":
+                return a * b
+            if op == "/":
+                if b == 0:
+                    raise RiftTrap("E152", "division by zero", sym)
+                if isinstance(a, int) and isinstance(b, int):
+                    return a // b
+                return a / b
+            if op == "%":
+                return a % b
+            if op == "==":
+                return a == b
+            if op == "!=":
+                return a != b
+            if op == "<":
+                return a < b
+            if op == "<=":
+                return a <= b
+            if op == ">":
+                return a > b
+            if op == ">=":
+                return a >= b
+            if op == "and":
+                return bool(a) and bool(b)
+            if op == "or":
+                return bool(a) or bool(b)
+            if op == "&":
+                return a & b
+            if op == "^":
+                return a ^ b
+        except RiftTrap:
+            raise
+        except Exception as e:
+            raise RiftTrap("E153", f"bad operands for '{op}': {e}", sym)
+        raise RiftTrap("E199", f"unknown binop '{op}'", sym)
+
+    def _refine_check(self, inst, v, sym):
+        lo, hi, min_len = inst.get("lo"), inst.get("hi"), inst.get("min_len") or 0
+        if lo is not None and isinstance(v, (int, float)) and not isinstance(v, bool):
+            if v < lo or v > hi:
+                raise RiftTrap("E112", f"refined type '{inst.get('name')}' violated at runtime: {v} outside {lo}..={hi}",
+                               sym, detail={"value": v, "lo": lo, "hi": hi})
+        if min_len and isinstance(v, (str, list, bytes)) and len(v) < min_len:
+            raise RiftTrap("E112", f"refined type '{inst.get('name')}' violated: len {len(v)} < {min_len}",
+                           sym, detail={"len": len(v)})
+
+    def _execute_maybe_checked(self, fn, qname, args):
+        if self.enforce_contracts and self.prog is not None:
+            sig = self.prog.fns.get(qname)
+            decl = sig.decl if sig else None
+            if decl is not None and (decl.reqs or decl.enss):
+                env = {pn: v for pn, v in zip(fn.get("params", []), args)}
+                for r in decl.reqs:
+                    eval_contract(r, env, qname, "req")
+                result = self.execute(fn, args)
+                env2 = dict(env)
+                env2["res"] = result
+                env2["__old__"] = dict(env)
+                for e in decl.enss:
+                    eval_contract(e, env2, qname, "ens")
+                return result
+        return self.execute(fn, args)
+
+    def _call(self, callee, args, typeargs, propagate, sym):
+        try:
+            fn = self.fns.get(callee)
+            if fn is not None:
+                return self._execute_maybe_checked(fn, callee, args)
+            if callee and callee.startswith("std::"):
+                return self.call_builtin(callee[5:], args, typeargs, sym, None, propagate=False)
+            if callee:
+                q = self.prog.fn_by_short.get(callee.rsplit(".", 1)[-1]) if self.prog else None
+                if q and q in self.fns:
+                    return self._execute_maybe_checked(self.fns[q], q, args)
+            return self.call_builtin(callee, args, typeargs, sym, None, propagate=False)
+        except RiftTrap as t:
+            if propagate and t.fallible:
+                raise _ReturnNone()
+            if not t.sym:
+                t.sym = sym
+            raise
+
+    def _call_value(self, fv, args, sym, propagate):
+        try:
+            if isinstance(fv, tuple) and len(fv) == 3 and fv[0] == "__closure__":
+                lfn = self.fns.get(fv[1])
+                if lfn is None:
+                    raise RiftTrap("E162", f"missing closure fn {fv[1]}", sym)
+                return self.execute(lfn, args, captures=fv[2])
+            raise RiftTrap("E162", f"value is not callable: {fmt_value(fv)[:60]}", sym)
+        except RiftTrap as t:
+            if propagate and t.fallible:
+                raise _ReturnNone()
+            raise
+
+    def _method(self, obj, method, args, sym):
+        if method == "len":
+            try:
+                return len(obj)
+            except TypeError:
+                raise RiftTrap("E153", f"len() on {fmt_value(obj)[:40]}", sym)
+        if method in ("push", "append"):
+            if isinstance(obj, list):
+                obj.append(args[0] if args else None)
+                return None
+            raise RiftTrap("E153", "push on non-list", sym)
+        if method == "filter":
+            pred = args[0] if args else None
+            return [x for x in obj if self._call_value(pred, [x], sym, False)]
+        if method == "map":
+            fnv = args[0] if args else None
+            return [self._call_value(fnv, [x], sym, False) for x in obj]
+        if method == "sum":
+            total = 0
+            for x in obj:
+                total = total + x
+            return total
+        if method == "iter":
+            return list(obj)
+        if method == "contains":
+            return (args[0] in obj) if args else False
+        if method == "keys":
+            return list(obj.keys()) if isinstance(obj, dict) else []
+        if method == "values":
+            return list(obj.values()) if isinstance(obj, dict) else []
+        if method == "get":
+            if isinstance(obj, dict):
+                return obj.get(args[0]) if args else None
+            return None
+        if method == "join":
+            sep = args[0] if args else ""
+            return str(sep).join(fmt_value(x) for x in obj)
+        if method == "split":
+            sep = args[0] if args else None
+            return str(obj).split(sep) if sep else str(obj).split()
+        if method == "upper":
+            return str(obj).upper()
+        if method == "lower":
+            return str(obj).lower()
+        if method == "strip":
+            return str(obj).strip()
+        if method == "trim":
+            return str(obj).strip()
+        raise RiftTrap("E162", f"unknown method '.{method}' on {fmt_value(obj)[:40]}", sym)
+
+    # ------------------------------------------------------------ builtins
+    def call_builtin(self, name, args, typeargs, sym, span, propagate=False):
+        ctx = self.ctx
+        try:
+            return self._builtin(name, args, typeargs, sym)
+        except RiftTrap as t:
+            if propagate and t.fallible:
+                raise _ReturnNone()
+            if not t.sym:
+                t.sym = sym
+            raise
+
+    def _builtin(self, name, args, typeargs, sym):
+        ctx = self.ctx
+        if name is None:
+            raise RiftTrap("E162", "missing callee", sym)
+        if name == "print":
+            if ctx.trace_mode == 2:
+                ctx.out.append(fmt_value(args[0] if args else ""))
+                return ctx.dispatch("IO", "print", tuple(args), sym)
+            ctx.dispatch("IO", "print", tuple(args), sym)
+            return None
+        if name == "len":
+            return len(args[0]) if args else 0
+        if name == "redact":
+            v = args[0] if args else None
+            if isinstance(v, str):
+                return "***"
+            if isinstance(v, (bytes, bytearray)):
+                return b"***"
+            return "***" if isinstance(v, (int, float)) and not isinstance(v, bool) else v
+        if name == "str":
+            return fmt_value(args[0] if args else "")
+        if name == "abort":
+            ctx.dispatch("Unsafe", "abort", tuple(args), sym)
+            raise RiftTrap("E161", f"abort: {fmt_value(args[0] if args else '')}", sym)
+        if name == "env":
+            return ctx.dispatch("IO", "env", tuple(args), sym)
+        if name == "json.encode":
+            return json.dumps(self._to_json(args[0] if args else None),
+                              separators=(",", ":"), ensure_ascii=False)
+        if name == "json.decode":
+            return self._json_decode(args[0] if args else "", typeargs, sym)
+        if "." in name:
+            base, op = name.rsplit(".", 1)
+            eff = CAP_EFFECT.get(base)
+            if eff:
+                if name == "log.info":
+                    return ctx.dispatch("Log", "info", tuple(args), sym)
+                if name == "json.encode":
+                    return json.dumps(self._to_json(args[0] if args else None),
+                                      separators=(",", ":"), ensure_ascii=False)
+                if name == "json.decode":
+                    return self._json_decode(args[0] if args else "", typeargs, sym)
+                return ctx.dispatch(eff, op, tuple(args), sym)
+        # short builtin names that map onto caps (e.g. read(path) style)
+        raise RiftTrap("E162", f"unknown builtin '{name}'", sym)
+
+    # ---- json ----------------------------------------------------------
+    def _to_json(self, v):
+        if isinstance(v, tuple) and len(v) == 2 and v[0] == "__enum__":
+            return v[1]
+        if isinstance(v, dict):
+            return {str(k): self._to_json(x) for k, x in v.items() if k != "__type__"}
+        if isinstance(v, (list, tuple, range)):
+            return [self._to_json(x) for x in v]
+        if isinstance(v, (bytes, bytearray)):
+            return v.decode("utf-8", "replace")
+        return v
+
+    def _json_decode(self, raw, typeargs, sym):
+        try:
+            data = json.loads(raw if isinstance(raw, str) else fmt_value(raw))
+        except Exception as e:
+            raise RiftTrap("E160", f"json.decode failed: {e}", sym, fallible=True)
+        tname = typeargs[0] if typeargs else None
+        return self._to_rift(data, tname)
+
+    def _to_rift(self, v, tname):
+        if tname is None:
+            if isinstance(v, list):
+                return [self._to_rift(x, None) for x in v]
+            return v
+        if tname.startswith("[") and tname.endswith("]"):
+            inner = tname[1:-1].strip()
+            if isinstance(v, list):
+                return [self._to_rift(x, inner) for x in v]
+            return self._to_rift(v, inner)
+        if self.prog and tname in self.prog.struct_fields and isinstance(v, dict):
+            out = {"__type__": tname}
+            fmap = dict(self.prog.struct_fields[tname])
+            for k, val in v.items():
+                ft = fmap.get(k)
+                if ft is not None and ft[0] == "enum" and isinstance(val, str):
+                    out[k] = ("__enum__", val)
+                elif ft is not None and ft[0] == "opt" and ft[1][0] == "enum" and isinstance(val, str):
+                    out[k] = ("__enum__", val)
+                else:
+                    out[k] = self._to_rift(val, self._ty_name(ft)) if ft else self._to_rift(val, None)
+            return out
+        if isinstance(v, list):
+            return [self._to_rift(x, None) for x in v]
+        return v
+
+    def _ty_name(self, ty):
+        if ty is None:
+            return None
+        k = ty[0]
+        if k == "struct":
+            return ty[1]
+        if k == "list":
+            inner = self._ty_name(ty[1])
+            return f"[{inner}]" if inner else "[]"
+        if k == "opt":
+            return self._ty_name(ty[1])
+        if k == "refined":
+            return self._ty_name(ty[1])
+        return None

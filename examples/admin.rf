@@ -1,0 +1,28 @@
+use std/{fs, json}
+
+type User:
+  id: u64
+  name: str
+  role: enum[Admin, Member, Guest]
+
+fn loadAdmin(path: str) -> User? !FS:
+  req path.len() > 0
+  let raw = fs.read(path)?
+  let u = json.decode[User](raw)?
+  match u.role:
+    Admin -> Some(u)
+    _ -> None
+
+fn main() !IO,FS:
+  with FS.mock({"/u.json": "{\"id\":1,\"name\":\"ada\",\"role\":\"Admin\"}"}):
+    let u = loadAdmin("/u.json")!
+    print(u.name)
+    print(u.id)
+  with FS.mock({"/u.json": "{\"id\":2,\"name\":\"bo\",\"role\":\"Member\"}"}):
+    print(loadAdmin("/u.json") == None)
+
+test "admins only":
+  with FS.mock({"/u.json": "{\"id\":1,\"name\":\"ada\",\"role\":\"Admin\"}"}):
+    assert loadAdmin("/u.json")!.name == "ada"
+  with FS.mock({"/u.json": "{\"id\":2,\"name\":\"bo\",\"role\":\"Member\"}"}):
+    assert loadAdmin("/u.json") == None

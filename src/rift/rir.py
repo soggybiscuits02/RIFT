@@ -1,0 +1,765 @@
+"""RIR (RIFT IR) lowering + optimisation passes.
+
+RIR is a register IR: expression temporaries are SSA ValIds, named
+locals are explicit slots (phi-free, branch merges are trivially
+correct — a documented deviation from pure SSA that keeps the IR
+honest for v0.1). Two passes run on every function:
+
+1. Perceus pass — Dup only when an ARC value is consumed and still
+   live; Drop after last use; dead ARC alloc + fresh alloc fuse into
+   ReuseAlloc. `own`/`~T` values emit zero Dup/Drop.
+2. Fuel pass — one coalesced FuelTick at entry and loop headers.
+"""
+from __future__ import annotations
+
+
+def _dotted(expr):
+    parts = []
+    while expr is not None and expr.kind == "field":
+        parts.append(expr.value)
+        expr = expr.a
+    if expr is not None and expr.kind == "var":
+        parts.append(expr.value)
+        return ".".join(reversed(parts))
+    return None
+
+
+class Lowerer:
+    def __init__(self, prog, checker):
+        self._cur = None
+        self.prog = prog
+        self.checker = checker
+        self.fns: dict = {}          # qname -> RirFn dict
+        self.lambda_counter = 0
+
+    # ------------------------------------------------------------ util
+    def new_fn(self, symbol, params):
+        return {"symbol": symbol, "params": list(params), "param_slots": [], "slots": [],
+                "slot_modes": {}, "val_sizes": {}, "val_modes": {},
+                "blocks": {}, "entry": 0, "_next_val": 0, "_next_block": 0}
+
+    def new_block(self, fn):
+        bid = fn["_next_block"]
+        fn["_next_block"] += 1
+        fn["blocks"][str(bid)] = {"insts": [], "term": None}
+        return bid
+
+    def fresh_val(self, fn):
+        v = fn["_next_val"]
+        fn["_next_val"] += 1
+        return v
+
+    def emit(self, fn, cur, inst):
+        inst = dict(inst)
+        sp = inst.get("span")
+        if sp is not None and not isinstance(sp, list):
+            inst["span"] = [sp.start, sp.end, sp.line, sp.col]
+        inst.setdefault("span", None)
+        fn["blocks"][str(cur)]["insts"].append(inst)
+        return inst
+
+    def set_term(self, fn, cur, term):
+        fn["blocks"][str(cur)]["term"] = term
+
+    def fresh_slot(self, fn, base, mode="arc"):
+        slot = f"{base}#{fn['_next_val']}"
+        fn["_next_val"] += 1
+        if slot not in fn["slots"]:
+            fn["slots"].append(slot)
+        fn["slot_modes"][slot] = mode
+        return slot
+
+    def load_slot(self, fn, cur, slot, span=None):
+        dst = self.fresh_val(fn)
+        fn["val_modes"][str(dst)] = fn["slot_modes"].get(slot, "arc")
+        self.emit(fn, cur, {"op": "load", "dst": dst, "slot": slot, "span": span})
+        return dst
+
+    def store_slot(self, fn, cur, slot, src, span=None):
+        self.emit(fn, cur, {"op": "store", "slot": slot, "src": src, "span": span})
+
+    def alloc(self, fn, cur, size, mode="arc", span=None):
+        dst = self.fresh_val(fn)
+        fn["val_sizes"][str(dst)] = size
+        fn["val_modes"][str(dst)] = mode
+        self.emit(fn, cur, {"op": "alloc", "dst": dst, "size": size, "mode": mode, "span": span})
+        return dst
+
+    def const(self, fn, cur, val, span=None):
+        dst = self.fresh_val(fn)
+        self.emit(fn, cur, {"op": "const", "dst": dst, "val": val, "span": span})
+        return dst
+
+    # ------------------------------------------------------------ entry
+    def lower_program(self):
+        for mod, f in self.prog.modules.items():
+            for it in f.items:
+                if type(it).__name__ == "FnDef":
+                    self.lower_fn(mod, it)
+        # strip compiler counters from output
+        for fn in self.fns.values():
+            fn.pop("_next_val", None)
+            fn.pop("_next_block", None)
+        return self.fns
+
+    def lower_fn(self, mod, decl, env_seed=None, symbol=None, is_lambda=False):
+        sym = symbol or f"{mod}::{decl.name}"
+        fn = self.new_fn(sym, [p.name for p in decl.params])
+        entry = self.new_block(fn)
+        fn["entry"] = entry
+        env: dict = {}
+        if env_seed:
+            env.update(env_seed)
+        modes = self.checker.slot_modes.get(sym, {})
+        param_slots = []
+        for p in decl.params:
+            mode = modes.get(p.name) or decl_slot_mode(p)
+            slot = self.fresh_slot(fn, p.name, mode)
+            env[p.name] = slot
+            param_slots.append(slot)
+        fn["param_slots"] = param_slots
+        cur = entry
+        self._cur = entry
+        body = decl.body
+        if body and body[-1].kind == "match" and not is_lambda and decl.kind == "fn":
+            cur = self.lower_stmts(fn, cur, body[:-1], env, sym, restore=False)
+            tail = body[-1]
+            merge_bb, res_slot = self.lower_match(fn, cur, tail.expr, tail.cases, env, sym, want_value=True)
+            rv = self.load_slot(fn, merge_bb, res_slot, tail.span)
+            self.set_term(fn, merge_bb, {"kind": "ret", "val": rv})
+            cur = merge_bb
+        else:
+            cur = self.lower_stmts(fn, cur, body, env, sym)
+        if fn["blocks"][str(cur)]["term"] is None:
+            none_v = self.const(fn, cur, None)
+            self.set_term(fn, cur, {"kind": "ret", "val": none_v})
+        self.fns[sym] = fn
+        fn.pop("_next_val", None)
+        fn.pop("_next_block", None)
+        return fn
+
+    def lower_lambda(self, fn, cur, expr, env, sym):
+        lname = f"{sym}::__lambda_{self.lambda_counter}"
+        self.lambda_counter += 1
+        # capture current outer slots
+        seed_env = dict(env)
+        captures = {}
+        for name, slot in env.items():
+            v = self.load_slot(fn, cur, slot, expr.span)
+            captures[slot] = v
+        # lower lambda body as its own fn with seeded env
+        lfn = self.new_fn(lname, [p.name for p in expr.params])
+        entry = self.new_block(lfn)
+        lfn["entry"] = entry
+        lenv = dict(seed_env)
+        param_slots = []
+        for p in expr.params:
+            mode = "~" if p.own == "~" else "own" if p.own == "own" else "arc"
+            slot = self.fresh_slot(lfn, p.name, mode)
+            lenv[p.name] = slot
+            param_slots.append(slot)
+        lfn["param_slots"] = param_slots
+        saved_cur = self._cur
+        self._cur = entry
+        val = self.lower_expr(lfn, entry, expr.body, lenv, lname)
+        self._cur = saved_cur
+        self.set_term(lfn, entry, {"kind": "ret", "val": val})
+        self.fns[lname] = lfn
+        lfn.pop("_next_val", None)
+        lfn.pop("_next_block", None)
+        dst = self.fresh_val(fn)
+        self.emit(fn, cur, {"op": "closure", "dst": dst, "fn": lname,
+                            "captures": captures, "span": expr.span})
+        return dst
+
+    # ------------------------------------------------------------ stmts
+    def lower_stmts(self, fn, cur, stmts, env, sym, restore=True):
+        self._cur = cur
+        snap = dict(env)
+        for st in stmts:
+            cur = self.lower_stmt(fn, cur, st, env, sym)
+            if self._cur is not None:
+                cur = self._cur
+            if fn["blocks"][str(cur)]["term"] is not None:
+                # terminated (ret): start a fresh unreachable block
+                cur = self.new_block(fn)
+                self._cur = cur
+        # restore scope (slots created inside do not leak bindings)
+        if restore:
+            env.clear()
+            env.update(snap)
+        # NOTE: stores to pre-existing slots persist because env maps
+        # names to the same slot ids as before the block.
+        return cur
+
+    def lower_block_value(self, fn, cur, stmts, env, sym):
+        """Lower a block used as a value; last expr-stmt is the value."""
+        last_val = None
+        for i, st in enumerate(stmts):
+            if i == len(stmts) - 1 and st.kind == "expr":
+                last_val = self.lower_expr(fn, cur, st.expr, env, sym)
+            else:
+                cur = self.lower_stmt(fn, cur, st, env, sym)
+                if self._cur is not None:
+                    cur = self._cur
+                if fn["blocks"][str(cur)]["term"] is not None:
+                    cur = self.new_block(fn)
+                    self._cur = cur
+        if last_val is None:
+            last_val = self.const(fn, cur, None)
+        return cur, last_val
+
+    def lower_stmt(self, fn, cur, st, env, sym):
+        if self._cur is not None:
+            cur = self._cur
+        k = st.kind
+        if k == "let":
+            val = self.lower_expr(fn, cur, st.expr, env, sym)
+            if self._cur is not None:
+                cur = self._cur
+            mode = "~" if st.own == "~" else "own" if st.own == "own" else "arc"
+            slot = self.fresh_slot(fn, st.name, mode)
+            env[st.name] = slot
+            self.store_slot(fn, cur, slot, val, st.span)
+            # runtime refined-constructor check for alias-typed lets
+            if st.ty is not None and getattr(st.ty, "name", "") in self.prog.refined:
+                rt = self.prog.refined[st.ty.name]
+                b = rt[1]
+                is_int = b[0] == "int"
+                self.emit(fn, cur, {"op": "refine", "src": val, "name": st.ty.name,
+                                    "lo": rt[2][0] if is_int else None,
+                                    "hi": rt[2][1] if is_int else None,
+                                    "min_len": rt[3], "span": st.span})
+            return cur
+        if k == "ret":
+            if st.expr is None:
+                self.set_term(fn, cur, {"kind": "ret", "val": None})
+            else:
+                v = self.lower_expr(fn, cur, st.expr, env, sym)
+                if self._cur is not None:
+                    cur = self._cur
+                self.set_term(fn, cur, {"kind": "ret", "val": v})
+            return cur
+        if k == "expr":
+            self.lower_expr(fn, cur, st.expr, env, sym)
+            return cur
+        if k == "assert":
+            v = self.lower_expr(fn, cur, st.expr, env, sym)
+            if self._cur is not None:
+                cur = self._cur
+            self.emit(fn, cur, {"op": "assert", "cond": v, "span": st.span})
+            return cur
+        if k == "assign":
+            val = self.lower_expr(fn, cur, st.expr, env, sym)
+            if self._cur is not None:
+                cur = self._cur
+            t = st.target
+            if t.kind == "var":
+                slot = env.get(t.value)
+                if slot is None:
+                    slot = self.fresh_slot(fn, t.value)
+                    env[t.value] = slot
+                self.store_slot(fn, cur, slot, val, st.span)
+            elif t.kind == "field":
+                obj = self.lower_expr(fn, cur, t.a, env, sym)
+                self.emit(fn, cur, {"op": "fieldset", "obj": obj, "field": t.value,
+                                    "val": val, "span": st.span})
+            elif t.kind == "index":
+                arr = self.lower_expr(fn, cur, t.a, env, sym)
+                idx = self.lower_expr(fn, cur, t.b, env, sym)
+                self.emit(fn, cur, {"op": "indexset", "arr": arr, "idx": idx,
+                                    "val": val, "span": st.span})
+            return cur
+        if k == "if":
+            return self.lower_if(fn, cur, st, env, sym)
+        if k == "while":
+            return self.lower_while(fn, cur, st, env, sym)
+        if k == "for":
+            return self.lower_for(fn, cur, st, env, sym)
+        if k == "with":
+            cap = st.mock_eff or ""
+            src = None
+            if st.expr is not None and st.expr.kind == "call" and st.expr.items:
+                src = self.lower_expr(fn, cur, st.expr.items[0], env, sym)
+            else:
+                src = self.const(fn, cur, None)
+            self.emit(fn, cur, {"op": "mockbegin", "cap": cap, "src": src, "span": st.span})
+            cur = self.lower_stmts(fn, cur, st.then, env, sym)
+            if fn["blocks"][str(cur)]["term"] is None:
+                self.emit(fn, cur, {"op": "mockend", "cap": cap, "span": st.span})
+            return cur
+        if k == "match":
+            cur, _ = self.lower_match(fn, cur, st.expr, st.cases, env, sym, want_value=False)
+            return cur
+        return cur
+
+    def lower_if(self, fn, cur, st, env, sym):
+        cond = self.lower_expr(fn, cur, st.cond, env, sym)
+        if self._cur is not None:
+            cur = self._cur
+        then_bb = self.new_block(fn)
+        else_bb = self.new_block(fn)
+        merge_bb = self.new_block(fn)
+        self.set_term(fn, cur, {"kind": "branch", "cond": cond, "then": then_bb, "else": else_bb})
+        tend = self.lower_stmts(fn, then_bb, st.then, env, sym)
+        if fn["blocks"][str(tend)]["term"] is None:
+            self.set_term(fn, tend, {"kind": "jump", "to": merge_bb})
+        eend = self.lower_stmts(fn, else_bb, st.els, env, sym)
+        if fn["blocks"][str(eend)]["term"] is None:
+            self.set_term(fn, eend, {"kind": "jump", "to": merge_bb})
+        self._cur = merge_bb
+        return merge_bb
+
+    def lower_while(self, fn, cur, st, env, sym):
+        header = self.new_block(fn)
+        body_bb = self.new_block(fn)
+        exit_bb = self.new_block(fn)
+        self.set_term(fn, cur, {"kind": "jump", "to": header})
+        cond = self.lower_expr(fn, header, st.cond, env, sym)
+        if self._cur is not None:
+            header = self._cur
+        self.set_term(fn, header, {"kind": "branch", "cond": cond, "then": body_bb, "else": exit_bb})
+        bend = self.lower_stmts(fn, body_bb, st.then, env, sym)
+        if fn["blocks"][str(bend)]["term"] is None:
+            self.set_term(fn, bend, {"kind": "jump", "to": header, "back": True})
+        self._cur = exit_bb
+        return exit_bb
+
+    def lower_for(self, fn, cur, st, env, sym):
+        arr = self.lower_expr(fn, cur, st.expr, env, sym)
+        if self._cur is not None:
+            cur = self._cur
+        arr_slot = self.fresh_slot(fn, "__arr", "arc")
+        self.store_slot(fn, cur, arr_slot, arr)
+        idx_slot = self.fresh_slot(fn, "__i", "arc")
+        zero = self.const(fn, cur, 0)
+        self.store_slot(fn, cur, idx_slot, zero)
+        header = self.new_block(fn)
+        body_bb = self.new_block(fn)
+        exit_bb = self.new_block(fn)
+        self.set_term(fn, cur, {"kind": "jump", "to": header})
+        # header: i < len(arr)
+        av = self.load_slot(fn, header, arr_slot)
+        ln = self.fresh_val(fn)
+        self.emit(fn, header, {"op": "len", "dst": ln, "obj": av})
+        iv = self.load_slot(fn, header, idx_slot)
+        cond = self.fresh_val(fn)
+        self.emit(fn, header, {"op": "binop", "dst": cond, "bin": "<", "a": iv, "b": ln})
+        self.set_term(fn, header, {"kind": "branch", "cond": cond, "then": body_bb, "else": exit_bb})
+        # body
+        var_slot = self.fresh_slot(fn, st.var, "arc")
+        benv = dict(env)
+        benv[st.var] = var_slot
+        av2 = self.load_slot(fn, body_bb, arr_slot)
+        iv2 = self.load_slot(fn, body_bb, idx_slot)
+        elem = self.fresh_val(fn)
+        self.emit(fn, body_bb, {"op": "indexget", "dst": elem, "arr": av2, "idx": iv2, "elided": True})
+        self.store_slot(fn, body_bb, var_slot, elem)
+        bend = self.lower_stmts(fn, body_bb, st.then, benv, sym)
+        if fn["blocks"][str(bend)]["term"] is None:
+            iv3 = self.load_slot(fn, bend, idx_slot)
+            one = self.const(fn, bend, 1)
+            nv = self.fresh_val(fn)
+            self.emit(fn, bend, {"op": "binop", "dst": nv, "bin": "+", "a": iv3, "b": one})
+            self.store_slot(fn, bend, idx_slot, nv)
+            self.set_term(fn, bend, {"kind": "jump", "to": header, "back": True})
+        env.update({kk: vv for kk, vv in benv.items() if kk != st.var})
+        self._cur = exit_bb
+        return exit_bb
+
+    def lower_match(self, fn, cur, subject_expr, cases, env, sym, want_value):
+        if self._cur is not None:
+            cur = self._cur
+        discr = self.lower_expr(fn, cur, subject_expr, env, sym) if subject_expr is not None \
+            else self.const(fn, cur, None)
+        merge_bb = self.new_block(fn)
+        res_slot = self.fresh_slot(fn, "__matchres", "arc") if want_value else None
+        test_cur = cur
+        case_blocks = []
+        for idx, (pat, payload, is_block) in enumerate(cases):
+            case_bb = self.new_block(fn)
+            next_bb = self.new_block(fn) if idx < len(cases) - 1 else merge_bb
+            case_blocks.append(case_bb)
+            # pattern test at test_cur
+            tv = self.pattern_test(fn, test_cur, discr, pat)
+            if tv is None:
+                self.set_term(fn, test_cur, {"kind": "jump", "to": case_bb})
+            else:
+                self.set_term(fn, test_cur, {"kind": "branch", "cond": tv,
+                                             "then": case_bb, "else": next_bb})
+            # case body
+            cenv = dict(env)
+            if pat.kind in ("bind", "variant"):
+                bslot = self.fresh_slot(fn, pat.value if pat.kind == "bind" else "__pat", "arc")
+                self.store_slot(fn, case_bb, bslot, discr, pat.span)
+                if pat.kind == "bind":
+                    cenv[pat.value] = bslot
+            if is_block:
+                if want_value:
+                    bend, cval = self.lower_block_value(fn, case_bb, payload, cenv, sym)
+                    # lower_block_value uses lower_stmt which restores env;
+                    # explicitly store result:
+                    self.store_slot(fn, bend, res_slot, cval)
+                    end = bend
+                else:
+                    end = self.lower_stmts(fn, case_bb, payload, cenv, sym)
+            else:
+                cval = self.lower_expr(fn, case_bb, payload, dict(cenv), sym)
+                if want_value:
+                    self.store_slot(fn, case_bb, res_slot, cval)
+                end = case_bb
+            if fn["blocks"][str(end)]["term"] is None:
+                self.set_term(fn, end, {"kind": "jump", "to": merge_bb})
+            test_cur = next_bb
+        if test_cur != merge_bb and fn["blocks"][str(test_cur)]["term"] is None:
+            self.set_term(fn, test_cur, {"kind": "jump", "to": merge_bb})
+        self._cur = merge_bb
+        return merge_bb, (res_slot if want_value else None)
+
+    def pattern_test(self, fn, cur, discr, pat):
+        if pat.kind in ("wild", "bind"):
+            return None
+        if pat.kind == "variant":
+            cv = self.const(fn, cur, ["__enum__", pat.value], pat.span)
+        elif pat.kind == "none":
+            cv = self.const(fn, cur, None, pat.span)
+        else:
+            cv = self.const(fn, cur, pat.value, pat.span)
+        dst = self.fresh_val(fn)
+        self.emit(fn, cur, {"op": "binop", "dst": dst, "bin": "==", "a": discr, "b": cv,
+                            "span": pat.span})
+        return dst
+
+    # ------------------------------------------------------------ exprs
+    def lower_expr(self, fn, cur, expr, env, sym, propagate=False):
+        if self._cur is not None:
+            cur = self._cur
+        k = expr.kind
+        sp = expr.span
+        if k in ("int", "float", "str", "bool"):
+            return self.const(fn, cur, expr.value, sp)
+        if k == "none":
+            return self.const(fn, cur, None, sp)
+        if k == "var":
+            slot = env.get(expr.value)
+            if slot is not None:
+                return self.load_slot(fn, cur, slot, sp)
+            if expr.value[:1].isupper():
+                return self.const(fn, cur, ["__enum__", expr.value], sp)
+            if expr.value == "res":
+                return self.load_slot(fn, cur, env.get("res", "__res#0"), sp) \
+                    if "res" in env else self.const(fn, cur, None, sp)
+            # unknown: load a scratch slot (checker already diagnosed)
+            slot = self.fresh_slot(fn, expr.value)
+            env[expr.value] = slot
+            return self.load_slot(fn, cur, slot, sp)
+        if k == "paren":
+            return self.lower_expr(fn, cur, expr.a, env, sym, propagate)
+        if k == "old":
+            inner = expr.items[0] if expr.items else None
+            if inner is not None and inner.kind == "var" and inner.value in env:
+                return self.load_slot(fn, cur, env[inner.value], sp)
+            return self.const(fn, cur, None, sp)
+        if k == "list":
+            dst = self.alloc(fn, cur, 64 + 16 * len(expr.items), "arc", sp)
+            elems = [self.lower_expr(fn, cur, it, env, sym) for it in expr.items]
+            self.emit(fn, cur, {"op": "listlit", "dst": dst, "elems": elems, "span": sp})
+            return dst
+        if k == "dict":
+            dst = self.alloc(fn, cur, 64 + 32 * len(expr.items), "arc", sp)
+            pairs = []
+            for kk, vv in expr.items:
+                kv = self.lower_expr(fn, cur, kk, env, sym)
+                vvv = self.lower_expr(fn, cur, vv, env, sym)
+                pairs.append([kv, vvv])
+            self.emit(fn, cur, {"op": "dictlit", "dst": dst, "pairs": pairs, "span": sp})
+            return dst
+        if k == "field":
+            obj = self.lower_expr(fn, cur, expr.a, env, sym)
+            dst = self.fresh_val(fn)
+            self.emit(fn, cur, {"op": "fieldget", "dst": dst, "obj": obj,
+                                "field": expr.value, "span": sp})
+            return dst
+        if k == "index":
+            arr = self.lower_expr(fn, cur, expr.a, env, sym)
+            idx = self.lower_expr(fn, cur, expr.b, env, sym)
+            dst = self.fresh_val(fn)
+            elided = sp.start in self.checker.proven_safe
+            self.emit(fn, cur, {"op": "indexget", "dst": dst, "arr": arr, "idx": idx,
+                                "elided": bool(elided), "span": sp})
+            return dst
+        if k == "binop":
+            a = self.lower_expr(fn, cur, expr.a, env, sym)
+            b = self.lower_expr(fn, cur, expr.b, env, sym)
+            dst = self.fresh_val(fn)
+            self.emit(fn, cur, {"op": "binop", "dst": dst, "bin": expr.value,
+                                "a": a, "b": b, "span": sp})
+            return dst
+        if k == "unop":
+            a = self.lower_expr(fn, cur, expr.a, env, sym)
+            dst = self.fresh_val(fn)
+            self.emit(fn, cur, {"op": "unop", "dst": dst, "un": expr.value, "a": a, "span": sp})
+            return dst
+        if k == "range":
+            lo = self.lower_expr(fn, cur, expr.a, env, sym)
+            hi = self.lower_expr(fn, cur, expr.b, env, sym)
+            dst = self.fresh_val(fn)
+            self.emit(fn, cur, {"op": "range", "dst": dst, "lo": lo, "hi": hi,
+                                "incl": expr.value == "..=", "span": sp})
+            return dst
+        if k == "opt":
+            inner = expr.a
+            v = self.lower_expr(fn, cur, inner, env, sym, propagate=True)
+            dst = self.fresh_val(fn)
+            self.emit(fn, cur, {"op": "optprop", "dst": dst, "src": v, "span": sp})
+            return dst
+        if k == "force":
+            v = self.lower_expr(fn, cur, expr.a, env, sym)
+            dst = self.fresh_val(fn)
+            self.emit(fn, cur, {"op": "forceunwrap", "dst": dst, "src": v, "span": sp})
+            return dst
+        if k == "lambda":
+            return self.lower_lambda(fn, cur, expr, env, sym)
+        if k == "match":
+            merge_bb, res_slot = self.lower_match(fn, cur, expr.a, expr.items, env, sym, want_value=True)
+            return self.load_slot(fn, merge_bb, res_slot, sp)
+        if k == "call":
+            return self.lower_call(fn, cur, expr, env, sym, propagate)
+        return self.const(fn, cur, None, sp)
+
+    def resolve_callee(self, expr, env):
+        """Return (kind, name): kind in fn|builtin|method|value."""
+        callee = expr.a
+        dotted = _dotted(callee)
+        if callee.kind == "field":
+            base = callee.a
+            base_dotted = _dotted(base)
+            # module/builtin call if base chain resolves to a known fn or
+            # the base var is not a local slot
+            if dotted and base.kind == "var" and base.value not in env:
+                q = self._resolve_fn_name(dotted)
+                if q:
+                    return ("fn", q)
+                return ("builtin", dotted)
+            if dotted and base_dotted and "." not in base_dotted:
+                # e.g. fs.read where fs is not a local
+                if base.kind == "var" and base.value not in env:
+                    q = self._resolve_fn_name(dotted)
+                    return ("fn", q) if q else ("builtin", dotted)
+            return ("method", callee.value)
+        if callee.kind == "var":
+            if callee.value in env:
+                return ("value", callee.value)
+            if callee.value in self.prog.struct_fields and \
+                    self.prog.fn_by_short.get(callee.value) is None:
+                return ("struct", callee.value)
+            q = self._resolve_fn_name(callee.value)
+            if q:
+                return ("fn", q)
+            return ("builtin", callee.value)
+        return ("value_expr", None)
+
+    def _resolve_fn_name(self, dotted):
+        if dotted in self.prog.fns:
+            return dotted
+        short = dotted.rsplit(".", 1)[-1]
+        q = self.prog.fn_by_short.get(short)
+        if q:
+            # prefer module match when dotted has a module prefix
+            if "." in dotted:
+                modpart = dotted.rsplit(".", 1)[0].replace(".", "::")
+                if q.rsplit("::", 1)[0] == modpart:
+                    return q
+                return q
+            return q
+        s = self.prog.fns.get(f"std::{dotted}")
+        return s and f"std::{dotted}" or None
+
+    def lower_call(self, fn, cur, expr, env, sym, propagate=False):
+        sp = expr.span
+        callee = expr.a
+        # Some(x) is the identity on values (Opt = raw value | None)
+        if callee.kind == "var" and callee.value == "Some":
+            if expr.items:
+                return self.lower_expr(fn, cur, expr.items[0], env, sym, propagate)
+            return self.const(fn, cur, None, sp)
+        kind, name = self.resolve_callee(expr, env)
+        if kind == "struct":
+            fields = self.prog.struct_fields.get(name, [])
+            dst = self.alloc(fn, cur, 32 + 16 * len(fields), "arc", sp)
+            fvals = []
+            for i, a in enumerate(expr.items):
+                v = self.lower_expr(fn, cur, a, env, sym)
+                fname = fields[i][0] if i < len(fields) else f"f{i}"
+                fvals.append([fname, v])
+            self.emit(fn, cur, {"op": "structlit", "dst": dst, "type": name,
+                                "fields": fvals, "span": sp})
+            return dst
+        if kind == "method":
+            obj = self.lower_expr(fn, cur, callee.a, env, sym)
+            args = [self.lower_expr(fn, cur, a, env, sym) for a in expr.items]
+            dst = self.fresh_val(fn)
+            self.emit(fn, cur, {"op": "method", "dst": dst, "obj": obj, "method": name,
+                                "args": args, "span": sp})
+            return dst
+        if kind == "value":
+            fv = self.load_slot(fn, cur, env[name], sp)
+            args = [self.lower_expr(fn, cur, a, env, sym) for a in expr.items]
+            dst = self.fresh_val(fn)
+            self.emit(fn, cur, {"op": "callval", "dst": dst, "fn": fv, "args": args,
+                                "propagate": propagate, "span": sp})
+            return dst
+        if kind == "value_expr":
+            fv = self.lower_expr(fn, cur, callee, env, sym)
+            args = [self.lower_expr(fn, cur, a, env, sym) for a in expr.items]
+            dst = self.fresh_val(fn)
+            self.emit(fn, cur, {"op": "callval", "dst": dst, "fn": fv, "args": args,
+                                "propagate": propagate, "span": sp})
+            return dst
+        args = [self.lower_expr(fn, cur, a, env, sym) for a in expr.items]
+        dst = self.fresh_val(fn)
+        self.emit(fn, cur, {"op": "call", "dst": dst, "callee": name, "args": args,
+                            "typeargs": list(expr.args), "propagate": propagate,
+                            "span": sp})
+        return dst
+
+
+def decl_slot_mode(p):
+    return "~" if p.own == "~" else "own" if p.own == "own" else "arc"
+
+
+def lower_program(prog, checker):
+    lw = Lowerer(prog, checker)
+    fns = lw.lower_program()
+    for fn in fns.values():
+        run_perceus_pass(fn)
+        run_fuel_pass(fn)
+    return fns
+
+
+# ------------------------------------------------------------ passes
+def _defs_uses(inst):
+    """(defs, uses, escaping_uses, consuming_uses) as ValId lists."""
+    op = inst.get("op")
+    d = lambda *xs: [x for x in xs if x is not None]
+    if op in ("const", "load", "alloc", "closure", "range", "len"):
+        uses = []
+        if op == "closure":
+            uses = list(inst.get("captures", {}).values())
+            return d(inst.get("dst")), uses, uses, []
+        return d(inst.get("dst")), uses, [], []
+    if op in ("listlit",):
+        uses = list(inst.get("elems", []))
+        return d(inst.get("dst")), uses, uses, []
+    if op == "dictlit":
+        uses = [x for pair in inst.get("pairs", []) for x in pair]
+        return d(inst.get("dst")), uses, uses, []
+    if op == "structlit":
+        uses = [v for _, v in inst.get("fields", [])]
+        return d(inst.get("dst")), uses, uses, []
+    if op == "binop":
+        return d(inst.get("dst")), d(inst.get("a"), inst.get("b")), [], []
+    if op == "unop":
+        return d(inst.get("dst")), d(inst.get("a")), [], []
+    if op == "indexget":
+        return d(inst.get("dst")), d(inst.get("arr"), inst.get("idx")), [], d(inst.get("arr"))
+    if op == "fieldget":
+        return d(inst.get("dst")), d(inst.get("obj")), [], d(inst.get("obj"))
+    if op == "store":
+        return [], d(inst.get("src")), d(inst.get("src")), []
+    if op == "fieldset":
+        uses = d(inst.get("obj"), inst.get("val"))
+        return [], uses, d(inst.get("val")), d(inst.get("obj"))
+    if op == "indexset":
+        uses = d(inst.get("arr"), inst.get("idx"), inst.get("val"))
+        return [], uses, d(inst.get("val")), d(inst.get("arr"))
+    if op == "call":
+        uses = list(inst.get("args", []))
+        return d(inst.get("dst")), uses, uses, uses
+    if op == "callval":
+        uses = [inst.get("fn")] + list(inst.get("args", []))
+        uses = [u for u in uses if u is not None]
+        return d(inst.get("dst")), uses, uses, uses
+    if op == "method":
+        uses = ([inst.get("obj")] if inst.get("obj") is not None else []) + list(inst.get("args", []))
+        return d(inst.get("dst")), uses, uses, uses
+    if op == "optprop":
+        return d(inst.get("dst")), d(inst.get("src")), [], []
+    if op == "forceunwrap":
+        return d(inst.get("dst")), d(inst.get("src")), [], []
+    if op == "assert":
+        return [], d(inst.get("cond")), [], []
+    if op == "mockbegin":
+        return [], d(inst.get("src")), d(inst.get("src")), []
+    if op in ("refine", "fueltick", "mockend", "dup", "drop"):
+        src = inst.get("src")
+        return [], ([src] if src is not None else []), [], []
+    if op == "reusealloc":
+        return d(inst.get("dst")), d(inst.get("dead")), [], []
+    return d(inst.get("dst")), [], [], []
+
+
+def run_perceus_pass(fn):
+    modes = {int(k): v for k, v in fn.get("val_modes", {}).items()}
+    sizes = {int(k): v for k, v in fn.get("val_sizes", {}).items()}
+    for blk in fn["blocks"].values():
+        term = blk.get("term") or {}
+        live = set()
+        if term.get("kind") == "ret" and term.get("val") is not None:
+            live.add(term["val"])
+        if term.get("kind") == "branch" and term.get("cond") is not None:
+            live.add(term["cond"])
+        escaped: set = set()
+        dead_by_size: dict = {}
+        out_rev: list = []
+        for inst in reversed(blk["insts"]):
+            defs, uses, esc, consuming = _defs_uses(inst)
+            # fuse Drop+Alloc into ReuseAlloc (forward: alloc reuses dead)
+            if inst.get("op") == "alloc" and modes.get(inst.get("dst"), "arc") == "arc":
+                lst = dead_by_size.get(inst.get("size"), [])
+                if lst:
+                    dead = lst.pop()
+                    out_rev.append({"op": "reusealloc", "dst": inst["dst"],
+                                    "dead": dead, "size": inst["size"],
+                                    "span": inst.get("span")})
+                    for dv in defs:
+                        live.discard(dv)
+                    continue
+            # Drops for non-escaping last uses (emitted after inst, forward)
+            for u in uses:
+                if u in esc or u in live or u in escaped:
+                    continue
+                if modes.get(u, "arc") == "arc":
+                    out_rev.append({"op": "drop", "val": u})
+                    if u in sizes:
+                        dead_by_size.setdefault(sizes[u], []).append(u)
+            out_rev.append(inst)
+            # Dups for consuming uses that stay live (emitted before inst)
+            for u in consuming:
+                if modes.get(u, "arc") == "arc" and u in live:
+                    out_rev.append({"op": "dup", "val": u})
+            escaped |= set(esc)
+            for dv in defs:
+                live.discard(dv)
+            live |= set(uses)
+        out_rev.reverse()
+        blk["insts"] = out_rev
+    return fn
+
+
+def run_fuel_pass(fn):
+    metered = {fn.get("entry", 0)}
+    for blk in fn["blocks"].values():
+        t = blk.get("term") or {}
+        if t.get("kind") == "jump" and t.get("back"):
+            metered.add(t["to"])
+    for bid in metered:
+        blk = fn["blocks"].get(str(bid))
+        if blk is None:
+            continue
+        cost = max(1, len(blk["insts"]))
+        # avoid double metering on re-run (cache reload safety)
+        if blk["insts"] and blk["insts"][0].get("op") == "fueltick":
+            continue
+        blk["insts"].insert(0, {"op": "fueltick", "cost": cost, "span": None})
+    return fn

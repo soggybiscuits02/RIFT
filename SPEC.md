@@ -1,0 +1,194 @@
+# RIFT v0.1 — Locked Specification
+
+RIFT is a programming language optimized for AI coding agents: minimal
+tokens, canonical byte-exact formatting, explicit effects/contracts,
+tiered verification, and a single-binary toolchain (`rift`).
+
+This document is the normative v0.1 spec for the implementation in
+`src/rift/`. Where the implementation is a deliberate subset, it says
+so under *v0.1 limitations*.
+
+## 1. Lexical structure
+
+- Source is UTF-8. Indentation is significant: **2 spaces** per level.
+  Tabs are `E002`; odd indentation is `E003`; inconsistent dedent `E004`.
+- `#` comments run to end of line. Blank/comment-only lines emit no
+  indent tokens.
+- Strings: `"..."` with escapes `\" \\ \n \t \r`; `"""..."""` raw
+  multiline. Unterminated string is `E005`.
+- Integers decimal with `_` separators (overflow `E006`); floats `1.5`.
+- **20 hard keywords** (cannot be identifiers):
+  `fn let mut type enum if else for in match ret use pub test prop req ens with as await`
+- **Contextual keywords** (act as keywords only in their slot):
+  `where own verify old` (+ parser-contextual `while`, `assert`).
+- Sigils: `?` propagate/optional, `!` effect or force-unwrap, `@`
+  attribute/capability, `~` borrow view, `..`/`..=` ranges.
+- No semicolons. Blocks open with `:` + newline + indent; they close
+  by dedent. Braces are only for dict literals and inline type/enum
+  shorthand, never for blocks.
+
+## 2. Grammar (core)
+
+```ebnf
+File       := Import* TopItem*
+Import     := "use" Ident ("/" Ident)* ("/{" PathList "}")? NEWLINE
+TopItem    := Attr* ("pub")? (FnDef | TypeDef | EnumDef | TestDef)
+Attr       := "@" Ident ("(" ArgList ")")? NEWLINE
+FnDef      := "fn" Ident Generics? "(" Params ")" ("->" Type)? Effects? ":" Block
+Generics   := "[" Ident (":" Type)? ("," Ident (":" Type)?)* "]"
+Params     := Param ("," Param)*
+Param      := Attr* ("~" | "own")? Ident (":" Type)?
+Effects    := "!" Ident ("," Ident)*
+Block      := NEWLINE INDENT Contract* Stmt* DEDENT
+Contract   := ("req" | "ens") Expr NEWLINE
+TypeDef    := "type" Ident ":" (StructBlock | "{" Fields "}" | Type ("where" Expr)?)
+EnumDef    := "enum" Ident ":" (VariantsBlock | Variant ("," Variant)*)
+TestDef    := ("test" | "prop" | "verify") Str ("(" Params ")")? ":" Block
+Type       := ("~" | "own")? (Prim | "[" Type "]" | "enum" "[" Idents "]"
+              | "vec" "[" Type "," Int "]" | Ident ("[" TypeArgs "]")?) "?"?
+Stmt       := "let" Bind | "mut" Bind | "ret" Expr? | "if" Expr ":" Block ("else" (":" Block | If))?
+            | "for" Ident "in" Expr ":" Block | "while" Expr ":" Block
+            | "match" Expr ":" CaseBlock | "with" Expr ":" Block
+            | "assert" Expr | Assign | Expr
+Case       := Pattern "->" (Expr NEWLINE | ":" Block)
+Pattern    := "_" | LowerIdent | UpperIdent | Int | Float | Str | "true" | "false" | "None"
+Expr       := OrExpr with Pratt precedence:
+  or < and < range(.., ..=) < == != < < <= > >= < + - < * / % & ^ < unary(!,-,not) < postfix
+Postfix    := "?" | "!" | "(" Args ")" | "[" Expr "]" | "." Ident | "[" TypeArgs "]" "(" Args ")"
+Atom       := literal | Ident | "(" Expr ")" | "[" ExprList "]" | "{" Pairs "}"
+            | "|" Params "|" Expr | "match" ... | "old" "(" Expr ")"
+```
+
+Contracts (`req`/`ens`) are the first indented lines of a function
+body. `ens` binds `res` (the result) and `old(x)` (pre-call value).
+
+## 3. Types
+
+Primitives: `u8 u16 u32 u64 i8 i16 i32 i64 f32 f64 bool str bytes void`.
+Composites: `[T]`, `T?`, `~[T]`, `own T`, `vec[T, N]`, named structs,
+named/inline enums, refined aliases.
+
+- **Boundary signatures are explicit**: every parameter needs a type
+  (`E120` otherwise). Bodies use HM-lite local inference with
+  unification.
+- **Refinements**: `type Port: u16 where 1..=65535`,
+  `type NonEmpty: str where _.len() > 0`. Tier-0 proves assignments
+  with the interval/length lattice; unprovable -> `E112`. A runtime
+  constructor check (`refine` RIR op) re-validates at runtime.
+- **Generics**: `fn sort[T: Ord](xs: ~[T])` — parsed, bounds recorded;
+  execution is type-erased (monomorphisation is a native-codegen
+  concern, roadmap).
+- Structs are nominal; construction is positional `Item("a", 1.0)`.
+  Enum values are bare variants; `Some(x)`/`None` are the `T?` values
+  (runtime: raw value / `None`).
+
+## 4. Memory model (no `'a` lifetimes, ever)
+
+| Form | Meaning | Cost |
+|---|---|---|
+| `T` (default) | Perceus-style ARC value semantics, copy-on-write, static reuse | dup/drop only when analysis requires |
+| `own T` | linear, move-only, single owner | zero RC header, zero dup/drop |
+| `~T` | second-class lexical view | zero RC; **cannot escape**: not returnable (`E140`), not storable in heap fields/lists (`E140`) |
+
+Reading an `own` binding moves it; a second read is `E141`. Passing an
+`own` value to a `~` parameter borrows instead of moving. Because
+`~T` can never escape its lexical frame, no lifetime parameters exist.
+
+## 5. Effects, capabilities, taint
+
+Every side effect is a declared capability on the signature:
+`!FS !Net !IO !Log !Clock !Rand !Unsafe !Err`. Pure functions have no
+`!` clause. Calling a function whose effects are not declared (and not
+currently satisfied by a `with …mock` scope) is `E201`, with an agent
+fix that inserts the missing effect.
+
+`@secret` parameters (and `env(...)` results) are taint-tracked:
+flowing into an `!IO/!Net/!FS/!Log` sink argument is `E210` unless
+wrapped in `redact(...)`. Tests (`test`/`prop`/`verify`) run with all
+capabilities available through the sandbox harness.
+
+`with FS.mock({"/path": "contents"})` swaps the capability handler
+in O(1). All capability calls dispatch through the pinned `Ctx`
+vtable (see ARCHITECTURE.md), which is also what makes sandboxed
+denial (`E903`), deterministic `record`/`replay` (`.rlog`), and
+MCP `@tool` firewalls possible without recompiling.
+
+## 6. Verification tiers
+
+| Tier | Trigger | Engine | Cost target |
+|---|---|---|---|
+| 0 | `rift check` | HM inference + interval/length lattice + effect/taint flow + `~T`/`own` rules | linear, no solver |
+| 1 | `rift test` | `prop` fuzzing from signatures + req filtering + delta-shrinking; `verify` bounded exploration over seeded trajectories; contract enforcement at every call boundary | bounded iterations |
+| 2 | `rift check --prove` | `@verify` functions -> SMT-LIB2 (z3/bitwuzla/cvc5 if on PATH); `@total(dec …)` termination variant required (`E220`) | opt-in only |
+
+Contracts are enforced at runtime on every call boundary when
+contracts are enabled (`run`/`test`/`mcp`): violated `req` is `E171`,
+violated `ens` is `E172`, both with captured bindings.
+
+## 7. Errors and the agent protocol
+
+Codes: `E001–E099` lex/parse/stale-hash (`E090`), `E100–E199`
+type/refinement/ownership (`E112` bounds, `E121` immutable assign,
+`E140` borrow escape, `E141` use-after-move), `E200–E299`
+effect/taint/contract (`E201`, `E210`, `E220`), `E900–E999` runtime
+sandbox (`E901` fuel, `E902` mem, `E903` cap-denied, `E904` io-fail,
+`E905` mock-miss).
+
+`--agent`/`RIFT_AGENT=1` emits one NDJSON object per diagnostic with
+`loc`, `sym`, `msg`, `have`, `need`, and a machine-applicable `fix`
+(byte `offset` + insertion text). Test failures carry captured
+bindings; prop failures carry the shrunk minimal counterexample.
+
+## 8. CLI
+
+One binary: `rift init|check|run|build|test|sandbox|fmt|map|slice|
+patch|record|replay|mcp|spec|eval|migrate|import-py|import-ts`.
+
+- `check [--prove] [--emit-smt]` — Tier-0 (+Tier-2 obligations).
+- `run|record|replay|sandbox [--fuel=N] [--mem=BYTES] [--allow=fs:PATH] [--allow=net:HOST] [--seed=N]`
+- `test [file] [filter] [--iterations=N]` — `test`/`prop`/`verify`.
+- `build [--release] [--wasm] [-o OUT]` — self-contained executable
+  zipapp (native) or RIR component JSON (`--wasm`).
+- `fmt [--check] [--stdout]` — canonical, idempotent.
+- `map` — ~signature skeleton. `slice <sym>` — self-contained buffer
+  (target + transitive types + callee signatures). `patch <sym>
+  [--expect-hash=H] [--from FILE|-]` — symbol replacement, `E090` guard.
+- `mcp [--schema]` — `@tool` pub functions as MCP tools over stdio.
+- `spec --compact` — the bundled 1-file agent spec.
+- `eval '<expr>'` — one-shot expression evaluation.
+- `import-py`/`import-ts` — subset transpilers (unsupported constructs
+  become `# TODO(rift-import)` comments, never silent guesses).
+- `migrate [--to=V] [--apply]` — deterministic scripted rewrites.
+
+## 9. Semantics notes
+
+- `expr?` propagates: `None` (or a fallible call's failure) from a
+  `T?` function becomes `None`. `expr!` force-unwraps (`E150` on None).
+- A `match` as the **last statement** of a function body is the
+  return value (tail-match); elsewhere it is a statement.
+- `let` bindings are immutable (`E121` on assignment); `mut` bindings
+  are reassignable. Parameters and loop variables are immutable.
+- Ranges are lazy. Integer division truncates. `for` over a list
+  binds elements; over `0..n` binds indices (bounds proven for
+  `req i < xs.len()`-style headers).
+- Modules are flat and order-independent: a directory is a namespace,
+  files in a directory share a module, visibility is `pub` or private,
+  and calls resolve by short name across modules.
+
+## 10. v0.1 limitations (explicit, not hidden)
+
+1. **Execution engine**: RIR is executed by a register interpreter
+   (the "instant JIT" slot in the pipeline). Cranelift/LLVM native
+   codegen and Wasm component *code emission* are roadmap; `--wasm`
+   emits the RIR component payload a backend will consume.
+2. **Tier-2 SMT**: linear integer arithmetic over params (+ `res`
+   for single-`ret` bodies). Full functional translation is roadmap.
+3. `@derive(...)` is parsed and recorded; derive codegen
+   (Json/Cli/Sql) is roadmap — `json.decode[T]` covers decoding today.
+4. `par`, `async`/`await` are reserved/contextual but not yet lowered.
+5. Manifest `rift.rf` is valid RIFT (comments + code); the structured
+   `app:`/`target:` manifest form is roadmap.
+6. Imports are resolved by short name (flat modules); `use` lines are
+   checked for well-formedness, not enforced as visibility gates.
+7. `rift build` produces a self-contained zipapp executable (Python
+   runtime bundled by the zipapp format), not a native ELF — see (1).

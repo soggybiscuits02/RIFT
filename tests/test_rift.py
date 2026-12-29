@@ -1,0 +1,535 @@
+"""RIFT v0.1 test suite: lexer -> parser -> Tier-0 checker -> RIR ->
+interpreter -> CLI, plus agent surfaces (map/slice/patch/fmt/mcp)."""
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "src"))
+
+from rift.fmt import format_source
+from rift.interp import Machine
+from rift.lexer import LexError, lex
+from rift.parser import parse_source
+from rift.rir import lower_program, run_fuel_pass, run_perceus_pass
+from rift.runtime import Ctx, RiftTrap
+from rift.types import prepare_program
+
+LAUNCHER = os.path.join(ROOT, "rift")
+
+
+def compile_src(src, module="main"):
+    f = parse_source(src, module, f"{module}.rf")
+    prog, chk = prepare_program({module: f})
+    diags = chk.check_program()
+    return prog, chk, diags
+
+
+def machine_for(src, ctx=None, module="main"):
+    prog, chk, diags = compile_src(src, module)
+    assert not diags, [d.to_agent("x.rf") for d in diags]
+    fns = lower_program(prog, chk)
+    return Machine(prog, fns, ctx or Ctx(fuel=10_000_000), enforce_contracts=True), prog, fns
+
+
+def cli(args, cwd, stdin=None):
+    return subprocess.run([sys.executable, LAUNCHER] + args, cwd=cwd,
+                          input=stdin, capture_output=True, text=True, timeout=60)
+
+
+class TestLexer(unittest.TestCase):
+    def test_indent_dedent(self):
+        toks = lex("fn f():\n  ret 1\n")
+        kinds = [t.kind for t in toks]
+        self.assertIn("Indent", kinds)
+        self.assertIn("Dedent", kinds)
+
+    def test_tab_rejected_e002(self):
+        with self.assertRaises(LexError) as cm:
+            lex("fn f():\n\tret 1\n")
+        self.assertEqual(cm.exception.code, "E002")
+
+    def test_odd_indent_e003(self):
+        with self.assertRaises(LexError) as cm:
+            lex("fn f():\n   ret 1\n")
+        self.assertEqual(cm.exception.code, "E003")
+
+
+class TestChecker(unittest.TestCase):
+    def codes(self, src):
+        _p, _c, diags = compile_src(src)
+        return [d.id for d in diags], diags
+
+    def test_clean_program(self):
+        codes, _ = self.codes('''
+fn add(a: u64, b: u64) -> u64:
+  ens res == a + b
+  ret a + b
+''')
+        self.assertEqual(codes, [])
+
+    def test_bounds_unproven_e112_and_req_proves(self):
+        codes, _ = self.codes('''
+fn bad(xs: [u64], i: u64) -> u64:
+  ret xs[i]
+''')
+        self.assertIn("E112", codes)
+        codes, _ = self.codes('''
+fn ok(xs: [u64], i: u64) -> u64:
+  req i < xs.len()
+  ret xs[i]
+''')
+        self.assertNotIn("E112", codes)
+
+    def test_missing_effect_e201_with_fix(self):
+        _codes, diags = self.codes('''
+fn eff() -> str:
+  ret fs.read("/x")
+''')
+        d = [x for x in diags if x.id == "E201"][0]
+        self.assertEqual(d.need, "!FS")
+        self.assertEqual(d.fix_ins, " !FS")
+        nd = json.loads(d.to_agent("main.rf"))
+        self.assertEqual(nd["fix"]["ins"], " !FS")
+        self.assertIn("offset", nd["fix"])
+
+    def test_secret_leak_e210_and_redact_ok(self):
+        codes, _ = self.codes('''
+fn leak(@secret pw: str) -> void !IO:
+  print(pw)
+''')
+        self.assertIn("E210", codes)
+        codes, _ = self.codes('''
+fn ok(@secret pw: str) -> void !IO:
+  print(redact(pw))
+''')
+        self.assertNotIn("E210", codes)
+
+    def test_borrow_escape_e140(self):
+        codes, _ = self.codes('''
+fn esc(~xs: [u64]) -> [u64]:
+  ret xs
+''')
+        self.assertIn("E140", codes)
+
+    def test_own_use_after_move_e141(self):
+        codes, _ = self.codes('''
+fn take(own x: u64) -> u64:
+  ret x
+
+fn use_it(own y: u64) -> u64:
+  let a = take(y)
+  ret y
+''')
+        self.assertIn("E141", codes)
+
+    def test_immutable_assign_e121(self):
+        codes, _ = self.codes('''
+fn f() -> u64:
+  let x = 1
+  x = 2
+  ret x
+''')
+        self.assertIn("E121", codes)
+        codes, _ = self.codes('''
+fn f() -> u64:
+  mut x = 1
+  x = 2
+  ret x
+''')
+        self.assertNotIn("E121", codes)
+
+    def test_non_exhaustive_e110(self):
+        codes, _ = self.codes('''
+fn f(x: enum[A, B]) -> u64:
+  match x:
+    A -> 1
+''')
+        self.assertIn("E110", codes)
+
+    def test_refined_range(self):
+        codes, _ = self.codes('''
+type Port: u16 where 1..=65535
+
+fn mk(p: u64) -> Port:
+  ret p
+''')
+        self.assertIn("E112", codes)
+        codes, _ = self.codes('''
+type Port: u16 where 1..=65535
+
+fn mk() -> Port:
+  ret 8080
+''')
+        self.assertNotIn("E112", codes)
+
+    def test_missing_param_type_e120(self):
+        codes, _ = self.codes('''
+fn f(x) -> u64:
+  ret x
+''')
+        self.assertIn("E120", codes)
+
+
+class TestRIR(unittest.TestCase):
+    def test_fuel_ticks_entry_and_loop(self):
+        src = '''
+fn count(n: u64) -> u64:
+  mut s: u64 = 0
+  for i in 0..n:
+    s = s + i
+  ret s
+'''
+        _m, _prog, fns = machine_for(src)
+        fn = fns["main::count"]
+        self.assertEqual(fn["blocks"]["0"]["insts"][0]["op"], "fueltick")
+        headers = [b for b in fn["blocks"].values()
+                   if b.get("term", {}).get("back")]
+        self.assertTrue(headers)
+        # loop header block (jump target) starts with a fueltick
+        target = headers[0]["term"]["to"]
+        self.assertEqual(fn["blocks"][str(target)]["insts"][0]["op"], "fueltick")
+
+    def test_perceus_reuse_alloc_and_own_no_dup(self):
+        fn = {"symbol": "t", "params": [], "param_slots": [], "slots": [],
+              "slot_modes": {}, "val_sizes": {"1": 64, "3": 64},
+              "val_modes": {"1": "arc", "2": "arc", "3": "own"},
+              "entry": 0,
+              "blocks": {"0": {"insts": [
+                  {"op": "alloc", "dst": 1, "size": 64, "mode": "arc"},
+                  {"op": "const", "dst": 2, "val": 3},
+                  {"op": "binop", "dst": 3, "bin": "+", "a": 1, "b": 2},
+                  {"op": "alloc", "dst": 3, "size": 64, "mode": "own"},
+              ], "term": {"kind": "ret", "val": 3}}}}
+        run_perceus_pass(fn)
+        ops = [i["op"] for i in fn["blocks"]["0"]["insts"]]
+        # own-mode alloc: no Dup emitted for val 3 uses (it is the ret val,
+        # and its mode is own so the pass never emits dup/drop for it)
+        self.assertNotIn("dup", [o for o in ops])
+        fn2 = {"symbol": "t2", "params": [], "param_slots": [], "slots": [],
+               "slot_modes": {}, "val_sizes": {"1": 64, "5": 64},
+               "val_modes": {"1": "arc", "5": "arc"},
+               "entry": 0,
+               "blocks": {"0": {"insts": [
+                   {"op": "alloc", "dst": 1, "size": 64, "mode": "arc"},
+                   {"op": "const", "dst": 2, "val": 3},
+                   {"op": "binop", "dst": 4, "bin": "+", "a": 1, "b": 2},
+                   {"op": "alloc", "dst": 5, "size": 64, "mode": "arc"},
+                   {"op": "const", "dst": 6, "val": 4},
+                   {"op": "binop", "dst": 7, "bin": "+", "a": 5, "b": 6},
+               ], "term": {"kind": "ret", "val": 7}}}}
+        run_perceus_pass(fn2)
+        ops2 = [i["op"] for i in fn2["blocks"]["0"]["insts"]]
+        self.assertIn("drop", ops2)
+        self.assertIn("reusealloc", ops2)
+
+
+class TestInterp(unittest.TestCase):
+    def test_fib_and_loops(self):
+        m, _p, _f = machine_for('''
+fn fib(n: u64) -> u64:
+  if n < 2:
+    ret n
+  ret fib(n - 1) + fib(n - 2)
+
+fn sum_to(n: u64) -> u64:
+  mut s: u64 = 0
+  for i in 0..n:
+    s = s + i
+  ret s
+''')
+        self.assertEqual(m.call_checked("main::fib", [15]), 610)
+        self.assertEqual(m.call_checked("main::sum_to", [101]), 5050)
+
+    def test_tail_match_and_opt(self):
+        m, _p, _f = machine_for('''
+fn classify(x: u64) -> str:
+  match x:
+    0 -> "zero"
+    1 -> "one"
+    _ -> "many"
+
+fn maybe(flag: bool) -> u64?:
+  if flag:
+    ret Some(7)
+  ret None
+''')
+        self.assertEqual(m.call_checked("main::classify", [0]), "zero")
+        self.assertEqual(m.call_checked("main::classify", [9]), "many")
+        self.assertEqual(m.call_checked("main::maybe", [True]), 7)
+        self.assertIsNone(m.call_checked("main::maybe", [False]))
+
+    def test_req_violation_trap(self):
+        m, _p, _f = machine_for('''
+fn first(xs: [u64], i: u64) -> u64:
+  req i < xs.len()
+  ret xs[i]
+''')
+        with self.assertRaises(RiftTrap) as cm:
+            m.call_checked("main::first", [[1, 2], 5])
+        self.assertEqual(cm.exception.code, "E171")
+
+    def test_mock_fs_and_json(self):
+        m, _p, _f = machine_for('''
+use std/{fs, json}
+
+type Item:
+  name: str
+  price: f64
+
+fn totalAbove(path: str, min: f64) -> f64? !FS:
+  let raw = fs.read(path)?
+  let items = json.decode[[Item]](raw)?
+  mut s: f64 = 0.0
+  for it in items:
+    if it.price > min:
+      s = s + it.price
+  ret s
+
+fn main() !IO,FS:
+  with FS.mock({"/a.json": """[{"name":"a","price":10.0},{"name":"b","price":2.0}]"""}):
+    print(totalAbove("/a.json", 5.0)!)
+''')
+        ctx = m.ctx
+        m.call_checked("main::main", [])
+        self.assertEqual(ctx.out, ["10.0"])
+
+    def test_fuel_trap_e901(self):
+        m, _p, _f = machine_for('''
+fn loop() -> u64:
+  mut s: u64 = 0
+  for i in 0..999999999:
+    s = s + i
+  ret s
+''', ctx=Ctx(fuel=1000))
+        with self.assertRaises(RiftTrap) as cm:
+            m.call_checked("main::loop", [])
+        self.assertEqual(cm.exception.code, "E901")
+
+    def test_filter_map_lambda(self):
+        m, _p, _f = machine_for('''
+fn scaled(xs: [u64]) -> [u64]:
+  ret xs.iter().filter(|v| v > 5).map(|v| v * 2)
+''')
+        self.assertEqual(m.call_checked("main::scaled", [[1, 10, 3, 20]]), [20, 40])
+
+
+class TestFuzz(unittest.TestCase):
+    def test_prop_shrinks_to_minimal(self):
+        from rift.fuzz import run_prop
+        src = '''
+fn dec(x: u64) -> u64:
+  req x >= 10
+  ret x + 1
+
+prop "dec decreases" (x: u64):
+  assert dec(x) < x
+'''
+        prog, chk, diags = compile_src(src)
+        self.assertEqual([d.id for d in diags], [])
+        fns = lower_program(prog, chk)
+
+        def make_machine(seed):
+            return Machine(prog, fns, Ctx(fuel=1_000_000, seed=seed,
+                                          deterministic=True),
+                           enforce_contracts=True)
+        decl = None
+        for f in prog.modules.values():
+            for it in f.items:
+                if getattr(it, "kind", "") == "prop":
+                    decl = it
+        ptys = [chk.tyref_to_ty(p.ty) for p in decl.params]
+        res = run_prop(make_machine, prog, "main::" + decl.name,
+                       iterations=200, seed=1, decl=decl, param_tys=ptys)
+        self.assertFalse(res["ok"])
+        ce = res["counterexample_values"]
+        self.assertEqual(len(ce), 1)
+        self.assertGreaterEqual(ce[0], 10)   # req floor respected
+        self.assertLessEqual(ce[0], 20)      # shrunk close to minimal
+
+
+class TestFmt(unittest.TestCase):
+    def test_idempotent_and_canonicalizes(self):
+        messy = "fn f(a: u64)->u64:\n  ret   a+1\n"
+        once = format_source(messy)
+        self.assertIn("ret a + 1", once)
+        self.assertEqual(format_source(once), once)
+
+
+class TestCLI(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = self.tmp.name
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def write(self, name, text):
+        p = os.path.join(self.dir, name)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "w") as fh:
+            fh.write(text)
+        return p
+
+    def test_init_run_test(self):
+        r = cli(["init", "proj"], cwd=self.dir)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        proj = os.path.join(self.dir, "proj")
+        r = cli(["run", "main.rf"], cwd=proj)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("55", r.stdout)
+        r = cli(["test", "main.rf"], cwd=proj)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("1/1", r.stdout)
+
+    def test_check_agent_ndjson(self):
+        self.write("bad.rf", 'fn eff() -> str:\n  ret fs.read("/x")\n')
+        r = cli(["check", "bad.rf", "--agent"], cwd=self.dir)
+        self.assertEqual(r.returncode, 1)
+        d = json.loads(r.stdout.strip().splitlines()[0])
+        self.assertEqual(d["id"], "E201")
+        self.assertEqual(d["fix"]["ins"], " !FS")
+
+    def test_cache_second_check_hits(self):
+        self.write("main.rf", 'fn main() !IO:\n  print(1)\n')
+        r1 = cli(["run", "main.rf"], cwd=self.dir)
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        r2 = cli(["check", "main.rf", "--agent"], cwd=self.dir)
+        d = json.loads(r2.stdout.strip().splitlines()[-1])
+        self.assertTrue(d["ok"])
+        self.assertGreaterEqual(d["cache"]["hits"], 1)
+
+    def test_sandbox_fuel_and_net_denied(self):
+        self.write("loop.rf", '''
+fn main() !IO:
+  mut s: u64 = 0
+  for i in 0..999999999:
+    s = s + i
+  print(s)
+''')
+        r = cli(["sandbox", "loop.rf", "--fuel=5000", "--agent"], cwd=self.dir)
+        self.assertEqual(r.returncode, 1)
+        d = json.loads(r.stdout.strip().splitlines()[-1])
+        self.assertEqual(d["id"], "E901")
+
+        self.write("net.rf", '''
+fn main() !IO,Net:
+  print(net.get("https://example.com"))
+''')
+        r = cli(["sandbox", "net.rf", "--agent"], cwd=self.dir)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("E903", r.stdout)
+
+    def test_map_slice_patch(self):
+        self.write("main.rf", '''type User:
+  id: u64
+  name: str
+
+fn greet(u: User) -> str:
+  ret u.name
+
+fn main() !IO:
+  print(greet(User(7, "ada")))
+''')
+        r = cli(["map", "main.rf"], cwd=self.dir)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("fn greet", r.stdout)
+        r = cli(["slice", "greet", "main.rf"], cwd=self.dir)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("type User:", r.stdout)
+        self.assertIn("fn greet", r.stdout)
+
+        new_fn = 'fn greet(u: User) -> str:\n  ret "hi " + u.name\n'
+        r = cli(["patch", "greet", "main.rf", "--expect-hash=b2_deadbeef",
+                 "--from", "-"], cwd=self.dir, stdin=new_fn)
+        self.assertEqual(r.returncode, 1)
+        r = cli(["patch", "greet", "main.rf", "--from", "-"], cwd=self.dir,
+                stdin=new_fn)
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        r = cli(["run", "main.rf"], cwd=self.dir)
+        self.assertIn("hi ada", r.stdout)
+
+    def test_record_replay(self):
+        self.write("data.txt", "payload-data")
+        self.write("main.rf", '''
+fn main() !IO,FS:
+  print(fs.read("data.txt"))
+''')
+        r = cli(["record", "main.rf", "--out", "t.rlog"], cwd=self.dir)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("payload-data", r.stdout)
+        r = cli(["replay", "main.rf", "--trace", "t.rlog"], cwd=self.dir)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("payload-data", r.stdout)
+
+    def test_mcp_schema_and_call(self):
+        self.write("tool.rf", '''@tool
+pub fn add(a: u64, b: u64) -> u64:
+  ret a + b
+''')
+        r = cli(["mcp", "tool.rf", "--schema"], cwd=self.dir)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        schema = json.loads(r.stdout)
+        self.assertEqual(schema["tools"][0]["name"], "add")
+        self.assertEqual(schema["tools"][0]["inputSchema"]["properties"]["a"],
+                         {"type": "integer"})
+        reqs = ('{"jsonrpc":"2.0","id":1,"method":"tools/call",'
+                '"params":{"name":"add","arguments":{"a":2,"b":40}}}\n')
+        r = cli(["mcp", "tool.rf"], cwd=self.dir, stdin=reqs)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        resp = json.loads(r.stdout.strip().splitlines()[-1])
+        self.assertEqual(resp["result"]["structuredContent"], 42)
+
+    def test_build_zipapp_runs(self):
+        self.write("main.rf", 'fn main() !IO:\n  print("built-ok")\n')
+        r = cli(["build", "main.rf", "-o", "app"], cwd=self.dir)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        r2 = subprocess.run([os.path.join(self.dir, "app")], cwd=self.dir,
+                            capture_output=True, text=True, timeout=30)
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        self.assertIn("built-ok", r2.stdout)
+
+    def test_eval_and_spec(self):
+        r = cli(["eval", "20 + 22"], cwd=self.dir)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("42", r.stdout)
+        r = cli(["spec", "--compact"], cwd=self.dir)
+        self.assertEqual(r.returncode, 0)
+        self.assertIn("E201", r.stdout)
+        self.assertIn("20 hard", r.stdout)
+
+    def test_import_py_runs(self):
+        self.write("sample.py", '''
+def total_above(prices: list, threshold: float) -> float:
+    s = 0.0
+    for p in prices:
+        if p > threshold:
+            s = s + p
+    return s
+
+def main() -> None:
+    print(total_above([1.0, 5.0], 2.0))
+''')
+        r = cli(["import-py", "sample.py", "-o", "sample.rf"], cwd=self.dir)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        r = cli(["run", "sample.rf"], cwd=self.dir)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("5.0", r.stdout)
+
+    def test_fmt_check_mode(self):
+        p = self.write("main.rf", 'fn main() !IO:\n  print( 1 )\n')
+        r = cli(["fmt", "main.rf", "--check"], cwd=self.dir)
+        self.assertEqual(r.returncode, 1)
+        r = cli(["fmt", "main.rf"], cwd=self.dir)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        with open(p) as fh:
+            self.assertIn("print(1)", fh.read())
+        r = cli(["fmt", "main.rf", "--check"], cwd=self.dir)
+        self.assertEqual(r.returncode, 0)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
