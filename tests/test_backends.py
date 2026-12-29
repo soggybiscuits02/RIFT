@@ -932,6 +932,41 @@ class TestContractParity(unittest.TestCase):
             self.assertTrue(err and err.startswith("ERROR E172 ens violated"),
                             f"{name}: {err}")
 
+    def test_req_and_guard_short_circuit(self):
+        # `and` in req short-circuits like the interpreter evaluator:
+        # the guarded division must not trap on the failing path.
+        src = ("fn f(x: i64) -> i64:\n"
+               "  req x != 0 and 10 / x > 1\n"
+               "  ret x\n\n"
+               "fn main() !IO:\n"
+               "  print(f(5))\n"
+               "  print(f(0))\n")
+        res = self.assert_all_agree(src)
+        for name, (_l, err, _rc) in res.items():
+            self.assertTrue(err and err.startswith("ERROR E171 req violated"),
+                            f"{name}: {err}")
+
+    def test_req_or_guard_short_circuit(self):
+        src = ("fn f(x: i64) -> i64:\n"
+               "  req x == 0 or 10 / x > 1\n"
+               "  ret x\n\n"
+               "fn main() !IO:\n"
+               "  print(f(0))\n"
+               "  print(f(2))\n")
+        self.assert_all_agree(src, ["0", "2"])
+
+    def test_ens_and_or_guards(self):
+        src = ("fn g(x: i64) -> i64:\n"
+               "  ens res > 0 and (res == x + 1 or res == 0 - x)\n"
+               "  ret x + 1\n\n"
+               "fn main() !IO:\n"
+               "  print(g(4))\n"
+               "  print(g(0 - 5))\n")
+        res = self.assert_all_agree(src)
+        for name, (_l, err, _rc) in res.items():
+            self.assertTrue(err and err.startswith("ERROR E172 ens violated"),
+                            f"{name}: {err}")
+
     def test_old_snapshot_mutation(self):
         src = ("fn push1(xs: [i64]) -> [i64]:\n"
                "  ens xs.len() == old(xs).len() + 1\n"

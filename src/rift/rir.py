@@ -36,6 +36,8 @@ class Lowerer:
         self.checker = checker
         self.fns: dict = {}          # qname -> RirFn dict
         self.lambda_counter = 0
+        self.contract_counter = 0
+        self._contract_mode = False
 
     # ------------------------------------------------------------ util
     def new_fn(self, symbol, params):
@@ -312,8 +314,7 @@ class Lowerer:
         contract_snaps = None
         if decl.kind == "fn" and not getattr(decl, "is_async", False) \
                 and not getattr(decl, "is_extern", False) \
-                and (decl.reqs or decl.enss) \
-                and self._contracts_lowerable(decl):
+                and (decl.reqs or decl.enss):
             contract_snaps = self._lower_contract_entry(fn, entry, env, sym, decl)
         body = decl.body
         if body and body[-1].kind == "match" and not is_lambda and decl.kind == "fn":
@@ -350,25 +351,6 @@ class Lowerer:
         if hasattr(e, "body") and e.body is not None and hasattr(e.body, "kind"):
             out.append(e.body)
         return out
-
-    def _contracts_lowerable(self, decl):
-        """Native contract lowering supports straight-line contract
-        expressions only (no if/match branching inside req/ens);
-        anything else stays interpreter-enforced."""
-        bad = {"if", "match"}
-
-        def walk(e):
-            if e.kind in bad:
-                return False
-            return all(walk(c) for c in self._expr_children(e))
-
-        for r in decl.reqs:
-            if not walk(r):
-                return False
-        for e in decl.enss:
-            if not walk(e):
-                return False
-        return True
 
     def _collect_old_inners(self, exprs):
         out = []
@@ -407,9 +389,11 @@ class Lowerer:
         tmp = self.new_block(fn)
         self._cur = tmp
         for r in decl.reqs:
-            v = self.lower_expr(fn, tmp, r, env, sym)
-            self.emit(fn, self._cur, {"op": "contractcheck", "kind": "req",
-                                      "val": v, "span": r.span})
+            hname = self._make_contract_helper(r, env, sym)
+            v = self._emit_contract_call(fn, tmp, hname, env, r.span)
+            self.emit(fn, self._cur if self._cur is not None else tmp,
+                      {"op": "contractcheck", "kind": "req",
+                       "val": v, "span": r.span})
         snaps = []
         for i, inner in enumerate(self._collect_old_inners(decl.enss)):
             rv = self.lower_expr(fn, self._cur, inner, env, sym)
@@ -418,11 +402,6 @@ class Lowerer:
             slot = self.fresh_slot(fn, f"__oldsnap{i}", "arc")
             self.store_slot(fn, self._cur, slot, dst, getattr(inner, "span", None))
             snaps.append(slot)
-        if fn["blocks"][str(self._cur)]["term"] is None and self._cur != tmp:
-            # branching contract expr (excluded by _contracts_lowerable
-            # for if/match; safety net: splice what we have and let
-            # leftovers be unreachable rather than crashing lowering)
-            pass
         blk = fn["blocks"].pop(str(tmp), None)
         if blk is not None:
             fn["blocks"][str(entry)]["insts"] = blk["insts"] + \
@@ -432,6 +411,44 @@ class Lowerer:
         self._cur = entry
         return snaps
 
+    def _make_contract_helper(self, expr, env, sym):
+        """Lower a req/ens expr as its own helper fn (no params; captures
+        every env slot, lambda-style) so branching inside the expr
+        (short-circuit and/or, match) stays local to the helper CFG
+        and never disturbs the caller's block structure."""
+        hname = f"{sym}::__contract_{self.contract_counter}"
+        self.contract_counter += 1
+        seed_env = dict(env)
+        hfn = self.new_fn(hname, [])
+        entry = self.new_block(hfn)
+        hfn["entry"] = entry
+        saved_cur = self._cur
+        saved_mode = getattr(self, "_contract_mode", False)
+        self._contract_mode = True
+        self._cur = entry
+        val = self.lower_expr(hfn, entry, expr, seed_env, hname)
+        last = self._cur if self._cur is not None else entry
+        self._contract_mode = saved_mode
+        self._cur = saved_cur
+        self.set_term(hfn, last, {"kind": "ret", "val": val})
+        self.fns[hname] = hfn
+        hfn.pop("_next_val", None)
+        hfn.pop("_next_block", None)
+        return hname
+
+    def _emit_contract_call(self, fn, cur, hname, env, span):
+        captures = {}
+        for name, slot in env.items():
+            v = self.load_slot(fn, cur, slot, span)
+            captures[slot] = v
+        dst = self.fresh_val(fn)
+        self.emit(fn, cur, {"op": "closure", "dst": dst, "fn": hname,
+                            "captures": captures, "span": span})
+        res = self.fresh_val(fn)
+        self.emit(fn, cur, {"op": "callval", "dst": res, "fn": dst, "args": [],
+                            "propagate": False, "span": span})
+        return res
+
     def _lower_contract_exit(self, fn, env, sym, decl, snaps):
         """Append ens checks (res bound, old() rewritten to snapshot
         slots) to every ret block."""
@@ -440,6 +457,11 @@ class Lowerer:
         for e in decl.enss:
             rewritten.append(self._rewrite_old(_copy.deepcopy(e), snaps, [0]))
         res_slot = self.fresh_slot(fn, "__res", "arc")
+        env2 = dict(env)
+        env2["res"] = res_slot
+        for i, s in enumerate(snaps):
+            env2[f"__oldsnap{i}"] = s
+        helpers = [self._make_contract_helper(e, env2, sym) for e in rewritten]
         for bid in sorted(fn["blocks"], key=lambda x: int(x)):
             blk = fn["blocks"][bid]
             term = blk.get("term") or {}
@@ -450,16 +472,41 @@ class Lowerer:
             if rv is None:
                 rv = self.const(fn, self._cur, None)
             self.store_slot(fn, self._cur, res_slot, rv, decl.span)
-            env2 = dict(env)
-            env2["res"] = res_slot
-            for i, s in enumerate(snaps):
-                env2[f"__oldsnap{i}"] = s
-            for e in rewritten:
-                v = self.lower_expr(fn, self._cur, e, env2, sym)
-                self.emit(fn, self._cur, {"op": "contractcheck",
-                                          "kind": "ens", "val": v,
-                                          "span": e.span})
+            for e, hname in zip(rewritten, helpers):
+                v = self._emit_contract_call(fn, int(bid), hname, env2, e.span)
+                self.emit(fn, self._cur if self._cur is not None else int(bid),
+                          {"op": "contractcheck",
+                           "kind": "ens", "val": v, "span": e.span})
             self._cur = int(bid)
+
+    def _lower_sc_binop(self, fn, cur, expr, env, sym):
+        """Short-circuit and/or (contract mode only): the interpreter's
+        contract evaluator short-circuits, so lowered contract code
+        must too (guarded divisions must not trap)."""
+        sp = expr.span
+        a = self.lower_expr(fn, cur, expr.a, env, sym)
+        if self._cur is not None:
+            cur = self._cur
+        res_slot = self.fresh_slot(fn, "__scres", "arc")
+        else_bb = self.new_block(fn)
+        rhs_bb = self.new_block(fn)
+        join_bb = self.new_block(fn)
+        if expr.value == "and":
+            then_bb, else_target = rhs_bb, else_bb
+        else:
+            then_bb, else_target = else_bb, rhs_bb
+        self.set_term(fn, cur, {"kind": "branch", "cond": a,
+                                "then": then_bb, "else": else_target})
+        self.store_slot(fn, else_bb, res_slot, a, sp)
+        self.set_term(fn, else_bb, {"kind": "jump", "to": join_bb})
+        self._cur = rhs_bb
+        b = self.lower_expr(fn, rhs_bb, expr.b, env, sym)
+        if self._cur is not None:
+            rhs_bb = self._cur
+        self.store_slot(fn, rhs_bb, res_slot, b, sp)
+        self.set_term(fn, rhs_bb, {"kind": "jump", "to": join_bb})
+        self._cur = join_bb
+        return self.load_slot(fn, join_bb, res_slot, sp)
 
     def lower_lambda(self, fn, cur, expr, env, sym):
         lname = f"{sym}::__lambda_{self.lambda_counter}"
@@ -836,6 +883,8 @@ class Lowerer:
                                 "elided": bool(elided), "span": sp})
             return dst
         if k == "binop":
+            if expr.value in ("and", "or") and getattr(self, "_contract_mode", False):
+                return self._lower_sc_binop(fn, cur, expr, env, sym)
             a = self.lower_expr(fn, cur, expr.a, env, sym)
             b = self.lower_expr(fn, cur, expr.b, env, sym)
             dst = self.fresh_val(fn)
