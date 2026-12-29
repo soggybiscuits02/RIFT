@@ -5,14 +5,15 @@
 //! including its exception-string quirks (LoadFailure's
 //! tuple-repr message, KeyError repr stripping).
 
-use crate::ast::FileAst;
+use crate::ast::{FileAst, FnDef, Item};
 use crate::diag::Diagnostic;
 use crate::fmt::format_source;
-use crate::hash::blake2b;
+use crate::hash::{blake2b, to_hex};
 use crate::json::{py_repr_value, py_str_repr, Json};
 use crate::parser::{parse_source, SourceError};
+use crate::span::Span;
 use crate::store::ItemStore;
-use crate::types::{prepare_program, Checker};
+use crate::types::{prepare_program, Checker, Prog};
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 
@@ -112,7 +113,7 @@ fn walk_dir(root: &Path, dir: &Path, out: &mut Vec<DiscoveredFile>) -> Result<()
             if !is_link {
                 subdirs.push(path);
             }
-        } else if path.is_file() && name.ends_with(".rf") {
+        } else if path.is_file() && name.ends_with(".rf") && !(dir == root && name == "rift.rf") {
             files.push((name, path));
         }
     }
@@ -265,7 +266,8 @@ pub fn load_program(target: &str) -> Result<LoadedProgram, LoadError> {
         }
     }
     let mut checker = prepare_program(&mut modules);
-    let diags = checker.check_program();
+    let mut diags = checker.check_program();
+    diags.extend(firewall_diags(&target_dir(target), &checker.prog));
     let root = std::env::current_dir()
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
@@ -276,6 +278,303 @@ pub fn load_program(target: &str) -> Result<LoadedProgram, LoadError> {
         diags,
         filemap,
     })
+}
+
+/// Directory holding a target's `rift.rf` / `.rift-spec.lock`:
+/// the target dir itself, or the parent of a target file.
+pub fn target_dir(target: &str) -> PathBuf {
+    let p = Path::new(if target.is_empty() { "." } else { target });
+    if p.is_dir() {
+        return p.to_path_buf();
+    }
+    match p.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+        _ => PathBuf::from("."),
+    }
+}
+
+fn glob_match(pat: &str, s: &str) -> bool {
+    if !pat.contains('*') {
+        return pat == s;
+    }
+    let parts: Vec<&str> = pat.split('*').collect();
+    let mut pos = 0usize;
+    for (i, part) in parts.iter().enumerate() {
+        if part.is_empty() {
+            continue;
+        }
+        match s[pos..].find(part) {
+            Some(idx) => {
+                if i == 0 && idx != 0 {
+                    return false;
+                }
+                pos += idx + part.len();
+            }
+            None => return false,
+        }
+    }
+    match parts.last() {
+        Some(last) if !last.is_empty() => s.ends_with(last),
+        _ => true,
+    }
+}
+
+enum FwKind {
+    Pure,
+    Allow(Vec<String>),
+}
+
+struct Firewall {
+    rules: Vec<(String, FwKind)>,
+    verify_globs: Vec<String>,
+}
+
+fn parse_firewall(text: &str) -> Firewall {
+    let mut fw = Firewall {
+        rules: Vec::new(),
+        verify_globs: Vec::new(),
+    };
+    for raw in text.lines() {
+        let line = match raw.find('#') {
+            Some(i) => &raw[..i],
+            None => raw,
+        };
+        let toks: Vec<&str> = line.split_whitespace().collect();
+        if toks.is_empty() {
+            continue;
+        }
+        match toks[0] {
+            "pure" if toks.len() >= 2 => fw.rules.push((toks[1].to_string(), FwKind::Pure)),
+            "allow" if toks.len() >= 2 => {
+                let mut effs: Vec<String> = Vec::new();
+                for tok in &toks[2..] {
+                    if *tok == "=" {
+                        continue;
+                    }
+                    for e in tok.split(',') {
+                        let e = e.trim();
+                        if !e.is_empty() {
+                            effs.push(e.to_string());
+                        }
+                    }
+                }
+                fw.rules.push((toks[1].to_string(), FwKind::Allow(effs)));
+            }
+            "require_verify" if toks.len() >= 2 => fw.verify_globs.push(toks[1].to_string()),
+            _ => {}
+        }
+    }
+    fw
+}
+
+/// `rift.rf` capability firewall (Tier-0, at program load):
+/// `pure <mod>`, `allow <mod> = [Effs]`, `require_verify <glob>`.
+pub fn firewall_diags(dir: &Path, prog: &Prog) -> Vec<Diagnostic> {
+    let text = match std::fs::read_to_string(dir.join("rift.rf")) {
+        Ok(t) => t,
+        Err(_) => return Vec::new(),
+    };
+    let fw = parse_firewall(&text);
+    let mut out: Vec<Diagnostic> = Vec::new();
+    for (mod_name, file) in &prog.modules {
+        for item in &file.items {
+            if let Item::Fn(decl) = item {
+                if decl.kind != "fn" {
+                    continue;
+                }
+                let q = format!("{}::{}", mod_name, decl.name);
+                for (mod_glob, kind) in &fw.rules {
+                    if !glob_match(mod_glob, mod_name) {
+                        continue;
+                    }
+                    match kind {
+                        FwKind::Pure => {
+                            if !decl.effects.is_empty() {
+                                out.push(Diagnostic {
+                                    id: "E181".to_string(),
+                                    sym: q.clone(),
+                                    span: decl.span,
+                                    msg: format!(
+                                        "firewall: module '{}' is pure but fn '{}' declares effects {}",
+                                        mod_name,
+                                        q,
+                                        decl.effects.join(", ")
+                                    ),
+                                    have: decl.effects.join(","),
+                                    need: "pure (no effects)".to_string(),
+                                    fix_ins: None,
+                                    fix_at: None,
+                                });
+                            }
+                        }
+                        FwKind::Allow(allowed) => {
+                            let off: Vec<String> = decl
+                                .effects
+                                .iter()
+                                .filter(|e| !allowed.iter().any(|a| a == *e))
+                                .cloned()
+                                .collect();
+                            if !off.is_empty() {
+                                let mut sorted = allowed.clone();
+                                sorted.sort();
+                                out.push(Diagnostic {
+                                    id: "E181".to_string(),
+                                    sym: q.clone(),
+                                    span: decl.span,
+                                    msg: format!(
+                                        "firewall: fn '{}' effects {} exceed allowlist for module '{}'",
+                                        q,
+                                        off.join(", "),
+                                        mod_name
+                                    ),
+                                    have: off.join(","),
+                                    need: sorted.join(","),
+                                    fix_ins: None,
+                                    fix_at: None,
+                                });
+                            }
+                        }
+                    }
+                }
+                for g in &fw.verify_globs {
+                    if glob_match(g, &q) {
+                        let ok = decl
+                            .attrs
+                            .iter()
+                            .any(|a| a.name == "verify" || a.name == "total");
+                        if !ok {
+                            out.push(Diagnostic {
+                                id: "E182".to_string(),
+                                sym: q.clone(),
+                                span: decl.span,
+                                msg: format!(
+                                    "firewall: fn '{}' matches require_verify '{}' but has no @verify/@total",
+                                    q, g
+                                ),
+                                have: "unverified".to_string(),
+                                need: "@verify or @total".to_string(),
+                                fix_ins: None,
+                                fix_at: None,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Canonical text of a fn's spec header (req/ens + @verify/@total/@equiv),
+/// the unit frozen by the spec lock.
+pub fn spec_header_text(decl: &FnDef) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for a in &decl.attrs {
+        if a.name == "verify" || a.name == "total" || a.name == "equiv" {
+            parts.push(format!("@{}({})", a.name, a.args.join(", ")));
+        }
+    }
+    for r in &decl.reqs {
+        parts.push(format!("req {}", crate::fmt::format_expr(r, 0, 0)));
+    }
+    for e in &decl.enss {
+        parts.push(format!("ens {}", crate::fmt::format_expr(e, 0, 0)));
+    }
+    parts.join("\n")
+}
+
+pub fn spec_header_hash(decl: &FnDef) -> String {
+    to_hex(&blake2b(16, spec_header_text(decl).as_bytes()))
+}
+
+pub fn read_spec_lock(dir: &Path) -> HashMap<String, String> {
+    let mut out: HashMap<String, String> = HashMap::new();
+    if let Ok(text) = std::fs::read_to_string(dir.join(".rift-spec.lock")) {
+        for line in text.lines() {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.len() >= 2 {
+                out.insert(parts[0].to_string(), parts[1].to_string());
+            }
+        }
+    }
+    out
+}
+
+/// Spec lock: first call freezes current spec headers into
+/// `<dir>/.rift-spec.lock`; later calls reject changed/removed
+/// specs with E092. Additive fns are allowed.
+pub fn spec_lock_diags(prog: &Prog, dir: &Path) -> Vec<Diagnostic> {
+    let mut current: Vec<(String, String, Span)> = Vec::new();
+    for (mod_name, file) in &prog.modules {
+        for item in &file.items {
+            if let Item::Fn(decl) = item {
+                if decl.kind != "fn" || spec_header_text(decl).is_empty() {
+                    continue;
+                }
+                let h = spec_header_hash(decl);
+                current.push((format!("{}::{}", mod_name, decl.name), h, decl.span));
+            }
+        }
+    }
+    let lockpath = dir.join(".rift-spec.lock");
+    if !lockpath.exists() {
+        let mut lines: Vec<String> =
+            current.iter().map(|(q, h, _)| format!("{} {}", q, h)).collect();
+        lines.sort();
+        let mut content = lines.join("\n");
+        if !content.is_empty() {
+            content.push('\n');
+        }
+        let _ = std::fs::write(&lockpath, content);
+        return Vec::new();
+    }
+    let locked = read_spec_lock(dir);
+    let mut out: Vec<Diagnostic> = Vec::new();
+    let curq: std::collections::HashSet<&str> =
+        current.iter().map(|(q, _, _)| q.as_str()).collect();
+    for (q, h, span) in &current {
+        if let Some(old) = locked.get(q) {
+            if old != h {
+                out.push(Diagnostic {
+                    id: "E092".to_string(),
+                    sym: q.clone(),
+                    span: *span,
+                    msg: format!(
+                        "spec_locked: spec header changed since lock (locked {}, now {}); restore the locked spec or delete .rift-spec.lock",
+                        &old[..8],
+                        &h[..8]
+                    ),
+                    have: old.clone(),
+                    need: h.clone(),
+                    fix_ins: None,
+                    fix_at: None,
+                });
+            }
+        }
+    }
+    let mut missing: Vec<&String> = locked
+        .keys()
+        .filter(|q| !curq.contains(q.as_str()))
+        .collect();
+    missing.sort();
+    for q in missing {
+        out.push(Diagnostic {
+            id: "E092".to_string(),
+            sym: q.clone(),
+            span: Span {
+                start: 0,
+                end: 0,
+                line: 0,
+                col: 0,
+            },
+            msg: format!("spec_locked: locked fn '{}' removed or lost its spec", q),
+            have: "locked spec missing".to_string(),
+            need: "restore spec".to_string(),
+            fix_ins: None,
+            fix_at: None,
+        });
+    }
+    out
 }
 
 pub fn emit_diags(

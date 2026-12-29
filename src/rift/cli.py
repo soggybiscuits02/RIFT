@@ -77,7 +77,7 @@ def discover_files(target):
                        if d not in (".rift", ".git", "__pycache__")
                        and not d.startswith(".")]
         for fn in sorted(filenames):
-            if fn.endswith(".rf"):
+            if fn.endswith(".rf") and not (dirpath == root and fn == "rift.rf"):
                 ap = os.path.join(dirpath, fn)
                 rel = os.path.relpath(ap, root)
                 with open(ap, encoding="utf-8") as fh:
@@ -94,9 +94,179 @@ class LoadFailure(Exception):
         self.filemap = filemap    # module -> display
 
 
-def load_program(target):
+def _target_dir(target):
+    target = target or "."
+    if os.path.isdir(target):
+        return target
+    return os.path.dirname(os.path.abspath(target)) or "."
+
+
+def _glob_match(pat, s):
+    if "*" not in pat:
+        return pat == s
+    parts = pat.split("*")
+    pos = 0
+    for i, part in enumerate(parts):
+        if not part:
+            continue
+        idx = s.find(part, pos)
+        if idx < 0:
+            return False
+        if i == 0 and idx != 0:
+            return False
+        pos = idx + len(part)
+    last = parts[-1]
+    if last and not s.endswith(last):
+        return False
+    return True
+
+
+def _prog_modules(prog):
+    mods = prog.modules
+    if isinstance(mods, dict):
+        return list(mods.items())
+    return list(mods)
+
+
+def _firewall_diags(prog, target):
+    from .types import Diagnostic
+    path = os.path.join(_target_dir(target), "rift.rf")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            text = fh.read()
+    except OSError:
+        return []
+    rules = []
+    verify_globs = []
+    for raw in text.splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        toks = line.split()
+        if toks[0] == "pure" and len(toks) >= 2:
+            rules.append((toks[1], "pure", []))
+        elif toks[0] == "allow" and len(toks) >= 2:
+            effs = []
+            for tok in toks[2:]:
+                if tok == "=":
+                    continue
+                effs.extend(e.strip() for e in tok.split(",") if e.strip())
+            rules.append((toks[1], "allow", effs))
+        elif toks[0] == "require_verify" and len(toks) >= 2:
+            verify_globs.append(toks[1])
+    out = []
+    for mod_name, file in _prog_modules(prog):
+        for decl in file.items:
+            if getattr(decl, "kind", None) != "fn":
+                continue
+            q = f"{mod_name}::{decl.name}"
+            for mod_glob, kind, allowed in rules:
+                if not _glob_match(mod_glob, mod_name):
+                    continue
+                if kind == "pure":
+                    if decl.effects:
+                        out.append(Diagnostic(
+                            "E181", q, decl.span,
+                            f"firewall: module '{mod_name}' is pure but fn '{q}' declares effects {', '.join(decl.effects)}",
+                            have=",".join(decl.effects), need="pure (no effects)"))
+                else:
+                    off = [e for e in decl.effects if e not in allowed]
+                    if off:
+                        out.append(Diagnostic(
+                            "E181", q, decl.span,
+                            f"firewall: fn '{q}' effects {', '.join(off)} exceed allowlist for module '{mod_name}'",
+                            have=",".join(off), need=",".join(sorted(allowed))))
+            for g in verify_globs:
+                if _glob_match(g, q):
+                    names = [a.name for a in decl.attrs]
+                    if "verify" not in names and "total" not in names:
+                        out.append(Diagnostic(
+                            "E182", q, decl.span,
+                            f"firewall: fn '{q}' matches require_verify '{g}' but has no @verify/@total",
+                            have="unverified", need="@verify or @total"))
+    return out
+
+
+def _spec_header_text(decl):
+    from .fmt import format_expr
+    parts = []
+    for a in decl.attrs:
+        if a.name in ("verify", "total", "equiv"):
+            parts.append(f"@{a.name}({', '.join(a.args)})")
+    for r in decl.reqs:
+        parts.append(f"req {format_expr(r, 0, 0)}")
+    for e in decl.enss:
+        parts.append(f"ens {format_expr(e, 0, 0)}")
+    return "\n".join(parts)
+
+
+def _spec_header_hash(decl):
+    import hashlib
+    return hashlib.blake2b(_spec_header_text(decl).encode(), digest_size=16).hexdigest()
+
+
+def _read_spec_lock(dirpath):
+    out = {}
+    try:
+        with open(os.path.join(dirpath, ".rift-spec.lock"), encoding="utf-8") as fh:
+            for line in fh:
+                parts = line.split()
+                if len(parts) >= 2:
+                    out[parts[0]] = parts[1]
+    except OSError:
+        pass
+    return out
+
+
+def _spec_lock_diags(prog, dirpath):
+    from .types import Diagnostic
+    current = []
+    for mod_name, file in _prog_modules(prog):
+        for decl in file.items:
+            if getattr(decl, "kind", None) != "fn":
+                continue
+            if not _spec_header_text(decl):
+                continue
+            current.append((f"{mod_name}::{decl.name}", _spec_header_hash(decl), decl.span))
+    lockpath = os.path.join(dirpath, ".rift-spec.lock")
+    if not os.path.exists(lockpath):
+        lines = sorted(f"{q} {h}" for q, h, _ in current)
+        with open(lockpath, "w", encoding="utf-8") as fh:
+            fh.write(("\n".join(lines) + "\n") if lines else "")
+        return []
+    locked = _read_spec_lock(dirpath)
+    out = []
+    curq = {q for q, _, _ in current}
+    for q, h, span in current:
+        old = locked.get(q)
+        if old is not None and old != h:
+            out.append(Diagnostic(
+                "E092", q, span,
+                f"spec_locked: spec header changed since lock (locked {old[:8]}, now {h[:8]}); restore the locked spec or delete .rift-spec.lock",
+                have=old, need=h))
+    fallback = current[0][2] if current else None
+    for q in sorted(locked):
+        if q not in curq:
+            if fallback is not None:
+                span = type(fallback)(0, 0, 0, 0)
+            else:
+                try:
+                    from .lexer import Span as _Span
+                except Exception:
+                    from .ast_nodes import Span as _Span
+                span = _Span(0, 0, 0, 0)
+            out.append(Diagnostic(
+                "E092", q, span,
+                f"spec_locked: locked fn '{q}' removed or lost its spec",
+                have="locked spec missing", need="restore spec"))
+    return out
+
+
+def load_program(target, lock_spec=False):
     """Parse + prepare + check. Returns (prog, checker, files, root)."""
     from .types import prepare_program
+    if not lock_spec:
+        lock_spec = os.environ.get("RIFT_LOCK_SPEC") == "1"
 
     files = discover_files(target)
     if not files:
@@ -117,6 +287,15 @@ def load_program(target):
             modules[module] = fast
     prog, checker = prepare_program(modules)
     diags = checker.check_program()
+    fw = _firewall_diags(prog, target)
+    if fw:
+        diags = list(diags) + fw
+        checker.diags = diags
+    if lock_spec:
+        sds = _spec_lock_diags(prog, _target_dir(target))
+        if sds:
+            diags = list(diags) + sds
+            checker.diags = diags
     # Cache/artifacts always live under the invocation cwd (.rift/),
     # regardless of whether the target is a file in a subdirectory.
     root = os.getcwd()
@@ -1216,6 +1395,7 @@ def build_parser():
                    help="NDJSON agent diagnostics (or set RIFT_AGENT=1)")
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--agent", action="store_true")
+    common.add_argument("--lock-spec", action="store_true")
     sub = p.add_subparsers(dest="cmd")
 
     sp = sub.add_parser("init", parents=[common]); sp.add_argument("dir", nargs="?"); sp.set_defaults(fn=cmd_init)
@@ -1299,6 +1479,8 @@ def build_parser():
 def main(argv=None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if getattr(args, "lock_spec", False):
+        os.environ["RIFT_LOCK_SPEC"] = "1"
     if not getattr(args, "cmd", None):
         if BUNDLED_SOURCES and all(len(e) == 3 for e in BUNDLED_SOURCES):
             # a built app with no arguments runs its bundled main()

@@ -46,6 +46,7 @@ def dev_tools():
              "include_slice": {"type": "boolean", "default": False},
              "auto_fix": {"type": "boolean", "default": False, "description": "Apply safe checker fixes (E201 effect tags) to the replacement before verifying; write only if the fixed text checks clean"},
              "expect_hash": {**s, "description": "Optional stale-edit guard (E090 on mismatch)"},
+             "lock_spec": {"type": "boolean", "default": False},
              "target": s},
              "required": ["symbol", "replacement"]}},
         {"name": "rift_check",
@@ -53,7 +54,8 @@ def dev_tools():
          "inputSchema": {"type": "object", "properties": {
              "target": s, "symbol": s,
              "auto_fix": {"type": "boolean", "default": False},
-             "include_slice": {"type": "boolean", "default": False}},
+             "include_slice": {"type": "boolean", "default": False},
+             "lock_spec": {"type": "boolean", "default": False}},
              "required": []}},
         {"name": "rift_mutate",
          "description": "Mutation-test one symbol: generates operator/int-literal mutants of its AST, runs the program tests/props (plus the fn's own contracts as oracle) against each, and returns only surviving mutants (boundaries tests miss).",
@@ -65,7 +67,8 @@ def dev_tools():
          "description": "Run test/prop/verify suites; returns summary + failures (with schedules for races).",
          "inputSchema": {"type": "object", "properties": {
              "target": s,
-             "filter": s},
+             "filter": s,
+             "blame": {"type": "boolean", "default": False}},
              "required": []}},
     ]
 
@@ -171,7 +174,44 @@ class DevMcp:
         except KeyError as e:
             return {"ok": False, "id": "E091", "msg": str(e).strip("'")}
 
+    def _spec_lock_block(self, args):
+        from .cli import (load_program, parse_source, _spec_lock_diags,
+                          _spec_header_hash, _read_spec_lock, _target_dir)
+        target = self._target(args)
+        symbol = args.get("symbol", "")
+        replacement = args.get("replacement", "")
+        store = self._store(target)
+        item = store.resolve(symbol)
+        if item is None:
+            return None
+        dirpath = _target_dir(target)
+        try:
+            prog, checker, files, root, diags, filemap = load_program(target)
+        except Exception:
+            return None
+        sds = _spec_lock_diags(prog, dirpath)
+        if sds:
+            d = sds[0]
+            f = filemap.get(d.sym.split("::")[0], "")
+            loc = f"{f}:{d.span.line}:{d.span.col}"
+            return {"ok": False, "diagnostics": [{"id": "E092", "msg": d.msg, "loc": loc}]}
+        try:
+            fast = parse_source(replacement, item.module, item.file)
+        except Exception:
+            return None
+        locked = _read_spec_lock(dirpath)
+        for decl in fast.items:
+            if getattr(decl, "name", None) == item.name and hasattr(decl, "reqs"):
+                old = locked.get(item.symbol)
+                if old is not None and old != _spec_header_hash(decl):
+                    return {"ok": False, "diagnostics": [{"id": "E092", "msg": f"spec_locked: replacing '{item.symbol}' would change its locked spec header", "loc": f"{item.file}:{decl.span.line}:{decl.span.col}"}]}
+        return None
+
     def _patch(self, args):
+        if args.get("lock_spec"):
+            blocked = self._spec_lock_block(args)
+            if blocked is not None:
+                return blocked
         from .cli import emit_diags
         from .lexer import LexError
         from .parser import ParseError, parse_source
@@ -308,6 +348,8 @@ class DevMcp:
 
 
     def _check(self, args):
+        if args.get("lock_spec"):
+            return self._check_with_lock(args)
         if args.get("auto_fix"):
             return self._check_auto_fix(args)
         from .cli import load_program
@@ -340,6 +382,24 @@ class DevMcp:
         if diags and args.get("include_slice") and args.get("symbol"):
             self._maybe_slice(payload, args.get("symbol"), target)
         return payload
+
+    def _check_with_lock(self, args):
+        from .cli import load_program, emit_diags, _spec_lock_diags, _target_dir
+        target = self._target(args)
+        clean = {k: v for k, v in args.items() if k != "lock_spec"}
+        result = self._check(clean)
+        try:
+            prog, checker, files, root, diags, filemap = load_program(target)
+        except Exception:
+            return result
+        sds = _spec_lock_diags(prog, _target_dir(target))
+        if sds:
+            lines = emit_diags(sds, filemap, True)
+            if isinstance(result, dict) and isinstance(result.get("diagnostics"), list):
+                result = dict(result)
+                result["diagnostics"] = list(result["diagnostics"]) + lines
+                result["ok"] = False
+        return result
 
     def _check_auto_fix(self, args):
         from .cli import (apply_safe_fixes, discover_files, _group_diags_by_file)
