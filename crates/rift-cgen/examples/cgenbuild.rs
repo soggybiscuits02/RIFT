@@ -1,8 +1,8 @@
 //! Differential driver mirroring `cli.cmd_build` (native + wasm
 //! paths, human/agent rendering): load + check-gate + lower_cached
-//! + generate_c + compile_c. The Tier-2 proven/total sets and the
-//! zipapp/--lib packaging paths stay Python-side (prover is z3);
-//! generated C is byte-identical either way.
+//! + Tier-2 proven/total (rift-interp::prove) + generate_c +
+//! compile_c. Only the zipapp/--lib packaging paths stay
+//! Python-side; generated C is byte-identical either way.
 //!
 //! usage: cgenbuild [--agent] [--threaded] [--release] [--wasm]
 //!                    [--link-obj OBJ]... [--link LIB]...
@@ -190,27 +190,6 @@ fn main() {
         std::process::exit(1);
     }
 
-    // cli.cmd_build: @total/@verify-marked fns trigger the Tier-2
-    // prover; with no proofs available (the Rust port has none)
-    // --release prints the same note Python prints when its solver
-    // proves nothing.
-    let marked: Vec<&String> = loaded
-        .checker
-        .prog
-        .fns
-        .iter()
-        .filter(|(_, sig)| {
-            sig.decl.as_ref().map(|d| {
-                d.attrs
-                    .iter()
-                    .any(|a| a.name == "total" || a.name == "verify")
-            }).unwrap_or(false)
-        })
-        .map(|(q, _)| q)
-        .collect();
-    if !marked.is_empty() && release {
-        eprintln!("note: --release: no Tier-2 proofs available; metering elided, arithmetic checks kept");
-    }
     let fns = rift_interp::lower_cached(&loaded.checker, &loaded.root);
     let prefer = loaded.files.first().map(|f| f.module.clone());
     let entry = match find_main(&loaded.checker.prog, prefer.as_deref()) {
@@ -220,15 +199,67 @@ fn main() {
             std::process::exit(1);
         }
     };
-    let empty: HashSet<String> = HashSet::new();
+
+    // cli.cmd_build Tier-2 block: @total/@verify-marked fns run the
+    // prover; proved fns elide checks in release codegen, proved
+    // @total fns get tail-call treatment, and a refuted/failed
+    // @total is a hard E221 build error.
+    let prog = &loaded.checker.prog;
+    let mut total_syms: HashSet<String> = HashSet::new();
+    let mut marked: HashSet<String> = HashSet::new();
+    for (q, sig) in &prog.fns {
+        if let Some(d) = &sig.decl {
+            let is_total = d.attrs.iter().any(|a| a.name == "total");
+            let is_verify = d.attrs.iter().any(|a| a.name == "verify");
+            if is_total {
+                total_syms.insert(q.clone());
+            }
+            if is_total || is_verify {
+                marked.insert(q.clone());
+            }
+        }
+    }
+    let mut proven: HashSet<String> = HashSet::new();
+    let mut total_fns: HashSet<String> = HashSet::new();
+    if !marked.is_empty() {
+        for r in rift_interp::prove::proven_results(prog) {
+            if r.status == "proved" {
+                proven.insert(r.symbol.clone());
+            }
+            if r.total == "proved" {
+                total_fns.insert(r.symbol.clone());
+            } else if total_syms.contains(&r.symbol)
+                && (r.total == "refuted" || r.total == "failed")
+            {
+                let msg = format!(
+                    "@total termination not proved for {} ({}); fix the variant or remove @total",
+                    r.symbol, r.total
+                );
+                if agent {
+                    let j = Json::Object(vec![
+                        ("id".to_string(), Json::Str("E221".to_string())),
+                        ("sym".to_string(), Json::Str(r.symbol.clone())),
+                        ("msg".to_string(), Json::Str(msg)),
+                    ]);
+                    println!("{}", j.dumps(true));
+                } else {
+                    eprintln!("error: E221 {}", msg);
+                }
+                std::process::exit(1);
+            }
+        }
+        if proven.is_empty() && total_fns.is_empty() && release {
+            eprintln!("note: --release: no Tier-2 proofs available; metering elided, arithmetic checks kept");
+        }
+    }
     let csrc = match rift_cgen::generate_c(
         &loaded.checker.prog,
         &fns,
         &entry,
         threaded,
         release,
-        &empty,
-        &empty,
+        &proven,
+        &total_fns,
     ) {
         Ok(s) => s,
         Err(e) => {

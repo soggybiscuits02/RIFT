@@ -1,9 +1,8 @@
 //! Dev-mcp tool handlers (transcription of `devmcp.py`'s DevMcp):
 //! rift_map / rift_impact / rift_slice / rift_patch / rift_check /
 //! rift_mutate / rift_test. Native for map/slice/impact/check/test/
-//! mutate (M4b/M4c: rift-interp) and patch's Tier-0 step; prove
-//! execution proxies to the Python daemon per RUST_PORT.md §5.3
-//! (SMT stays in Python via z3 until a native prover). Any handler
+//! mutate (M4b/M4c: rift-interp), patch's Tier-0 step and Tier-2
+//! prove (rift-interp::prove over crate::smt). Any handler
 //! error falls back to a whole-call proxy when a Python socket is
 //! configured (§5.3 fallback rule).
 
@@ -632,83 +631,6 @@ impl DevMcp {
             Some(v) if json_truthy(Some(v)) => Some(py_str_of(v)),
             _ => None,
         };
-        if mode == "prove" {
-            // §5.3: prove execution stays in Python (SMT); forward the
-            // whole call so check+write+prove run as one Python unit.
-            //
-            // Cache-parity simulation: a pure-Python daemon applies
-            // the patch to its CACHED store in place (write=False),
-            // then writes the (possibly auto-fixed) text to disk,
-            // leaving its cache fingerprint tuple untouched. When the
-            // written bytes equal the pre-patch bytes, later
-            // map/slice calls serve that in-memory (pre-auto-fix)
-            // state via the identical-content fast path. Mirror the
-            // in-memory effect on our cache — rolling back unless
-            // Python reports the patch was applied — so riftd serves
-            // the same state as the pure-Python daemon.
-            let key = if target.is_empty() {
-                self.default_target.clone()
-            } else {
-                target.clone()
-            };
-            let arc = self.store_entry(&key);
-            let snapshot = {
-                let mut entry = arc.write().unwrap();
-                let _ = self.ensure_fresh(&mut entry, &key);
-                let snap = entry.store.snapshot();
-                // Simulate the Python daemon's in-memory patch,
-                // including its auto_fix re-index of the post-fix
-                // text (the file itself is written by the proxy).
-                if let Some(item) = entry.store.resolve(&symbol).cloned() {
-                    if entry
-                        .store
-                        .patch(&symbol, &replacement, expect_hash.as_deref(), false)
-                        .is_ok()
-                    {
-                        if arg_truthy(args, "auto_fix") {
-                            if let Some(updated) =
-                                entry.store.files.get(&item.abspath).cloned()
-                            {
-                                if let Ok(vdiags) =
-                                    check_single(&updated, &item.module, &item.file)
-                                {
-                                    if !vdiags.is_empty() {
-                                        let (fixed_src, nfix) =
-                                            apply_safe_fixes(&updated, &vdiags);
-                                        if nfix > 0 {
-                                            if let Ok(fd) = check_single(
-                                                &fixed_src,
-                                                &item.module,
-                                                &item.file,
-                                            ) {
-                                                if fd.is_empty() {
-                                                    let _ = entry.store.index_file(
-                                                        &item.module,
-                                                        &item.file,
-                                                        &item.abspath,
-                                                        &fixed_src,
-                                                    );
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                snap
-            };
-            let result = self.proxy_call("rift_patch", args);
-            let applied = matches!(&result, Ok(v) if matches!(v.get("applied"), Some(Json::Bool(true))));
-            if !applied {
-                arc.write().unwrap().store.restore(snapshot);
-            }
-            // The proxied Python result is already complete — its
-            // fail() attached any include_slice slice on failure.
-            let v = result.map_err(CallErr::Msg)?;
-            return Ok(v);
-        }
         let verify = mode != "none";
         let auto_fix = arg_truthy(args, "auto_fix");
 
@@ -717,6 +639,8 @@ impl DevMcp {
             Applied {
                 new_hash: String,
                 auto_fixed: usize,
+                module: String,
+                name: String,
             },
         }
 
@@ -769,6 +693,8 @@ impl DevMcp {
                         return Ok(Phase::Applied {
                             new_hash,
                             auto_fixed: 0,
+                            module: item.module.clone(),
+                            name: item.name.clone(),
                         });
                     }
                     let updated = store
@@ -846,6 +772,8 @@ impl DevMcp {
                     Ok(Phase::Applied {
                         new_hash,
                         auto_fixed,
+                        module: item.module.clone(),
+                        name: item.name.clone(),
                     })
                 }
             }
@@ -864,6 +792,8 @@ impl DevMcp {
             Phase::Applied {
                 new_hash,
                 auto_fixed,
+                module,
+                name,
             } => {
                 let mut pairs: Vec<(String, Json)> = vec![
                     ("ok".to_string(), Json::Bool(true)),
@@ -897,9 +827,95 @@ impl DevMcp {
                         return Ok(finish(Json::Object(pairs)));
                     }
                 }
+                if mode == "prove" {
+                    let prove = self.prove_symbol(&module, &name, &target);
+                    pairs.push(("applied".to_string(), Json::Bool(true)));
+                    let ok = matches!(prove.get("status"), Some(Json::Str(st)) if st == "proved" || st == "skipped");
+                    pairs.push(("prove".to_string(), prove));
+                    if !ok {
+                        if let Some(first) = pairs.first_mut() {
+                            first.1 = Json::Bool(false);
+                        }
+                        return Ok(finish(Json::Object(pairs)));
+                    }
+                }
                 Ok(Json::Object(pairs))
             }
         }
+    }
+
+    // ------------------------------------------------------------ prove
+    /// Mirror of devmcp._prove_symbol: load the (just-patched) target
+    /// fresh, run Tier-2 prove_program, and map the matching entry's
+    /// detail to E221/E230/E232 diagnostics.
+    fn prove_symbol(&self, module: &str, name: &str, target: &str) -> Json {
+        let qname = format!("{}::{}", module, name);
+        let loaded = match load_program(target) {
+            Ok(l) => l,
+            Err(e) => {
+                return obj(vec![
+                    ("status", js("unknown")),
+                    ("error", js(&e.py_str())),
+                    ("detail", Json::Array(vec![])),
+                ])
+            }
+        };
+        let prog = &loaded.checker.prog;
+        for entry in rift_interp::prove::prove_program(prog, true) {
+            if entry.symbol == qname {
+                let mut detail: Vec<Json> = Vec::new();
+                for ob in &entry.detail {
+                    if ob.status == "refuted" {
+                        let mut pairs: Vec<(String, Json)> = vec![
+                            (
+                                "id".to_string(),
+                                js(if ob.kind == "termination" {
+                                    "E221"
+                                } else {
+                                    "E230"
+                                }),
+                            ),
+                            ("kind".to_string(), js(&ob.kind)),
+                            ("line".to_string(), Json::Int(ob.line as i128)),
+                            ("msg".to_string(), js(&ob.msg)),
+                            (
+                                "counterexample".to_string(),
+                                ob.counterexample
+                                    .clone()
+                                    .unwrap_or_else(|| Json::Object(vec![])),
+                            ),
+                        ];
+                        if let Some(ins) = &ob.fix {
+                            pairs.push((
+                                "fix".to_string(),
+                                obj(vec![("ins", js(ins))]),
+                            ));
+                        }
+                        detail.push(Json::Object(pairs));
+                    } else if ob.status == "unknown" {
+                        detail.push(obj(vec![
+                            ("id", js("E232")),
+                            ("kind", js(&ob.kind)),
+                            ("line", Json::Int(ob.line as i128)),
+                            ("msg", js(&ob.msg)),
+                        ]));
+                    }
+                }
+                return obj(vec![
+                    ("status", js(&entry.status)),
+                    ("obligations", Json::Int(entry.obligations as i128)),
+                    ("unsupported", Json::Int(entry.unsupported as i128)),
+                    ("detail", Json::Array(detail)),
+                ]);
+            }
+        }
+        obj(vec![
+            ("status", js("skipped")),
+            (
+                "note",
+                js(&format!("{} has no @verify; nothing to prove", qname)),
+            ),
+        ])
     }
 
     // ------------------------------------------------------------ mutate/test
