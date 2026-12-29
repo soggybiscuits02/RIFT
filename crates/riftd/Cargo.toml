@@ -11,3 +11,4 @@ path = "src/main.rs"
 
 [dependencies]
 rift-core = { path = "../rift-core" }
+rift-interp = { path = "../rift-interp" }
