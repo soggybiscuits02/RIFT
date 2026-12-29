@@ -1,0 +1,25 @@
+//! C runtime blobs, byte-identical to `RUNTIME_C` /
+//! `RUNTIME_THREAD_C` in `src/rift/cgen.py` (extracted verbatim;
+//! regeneration: `from rift.cgen import RUNTIME_C, RUNTIME_THREAD_C`).
+
+pub const RUNTIME_C: &str = include_str!("runtime_c.txt");
+pub const RUNTIME_THREAD_C: &str = include_str!("runtime_thread_c.txt");
+
+pub const THREAD_GLOBALS: &str = "static _Thread_local long long fuel_remaining = -1;\nstatic _Thread_local long long mem_used = 0;\nstatic _Thread_local long long mem_limit = -1;\nstatic _Thread_local int call_depth = 0;\nstatic _Thread_local const char *trap_code = \"\", *trap_msg = \"\", *trap_sym = \"\";\nstatic _Thread_local int trap_fallible = 0;\nstatic _Thread_local RiftChunk *rift_chunk = NULL;\nstatic _Thread_local int tp_is_worker = 0;\nstatic _Thread_local const char *tp_code = \"\", *tp_msg = \"\", *tp_sym = \"\";\nstatic _Thread_local void *tp_hdr = NULL;\nstatic void (*tp_on_worker_trap)(void) = NULL;";
+
+pub const PLAIN_GLOBALS: &str = "static long long fuel_remaining = -1;\nstatic long long mem_used = 0;\nstatic long long mem_limit = -1;\nstatic int call_depth = 0;\nstatic const char *trap_code = \"\", *trap_msg = \"\", *trap_sym = \"\";\nstatic int trap_fallible = 0;\nstatic RiftChunk *rift_chunk = NULL;\nstatic int tp_is_worker = 0;\nstatic const char *tp_code = \"\", *tp_msg = \"\", *tp_sym = \"\";\nstatic void *tp_hdr = NULL;\nstatic void (*tp_on_worker_trap)(void) = NULL;";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn globals_swap_shapes() {
+        assert!(RUNTIME_C.contains(THREAD_GLOBALS));
+        assert!(!RUNTIME_C.contains(PLAIN_GLOBALS));
+        assert!(RUNTIME_THREAD_C.contains("__RUNTIME_BASE__"));
+        let plain = RUNTIME_C.replace(THREAD_GLOBALS, PLAIN_GLOBALS);
+        assert!(plain.contains(PLAIN_GLOBALS));
+        assert!(!plain.contains(THREAD_GLOBALS));
+    }
+}

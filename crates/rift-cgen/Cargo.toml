@@ -1,0 +1,13 @@
+[package]
+name = "rift-cgen"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "RIFT RIR -> C codegen (byte-parity port of src/rift/cgen.py, RUST_PORT.md M4c)"
+
+[dependencies]
+rift-core = { path = "../rift-core" }
+rift-rir = { path = "../rift-rir" }
+
+[dev-dependencies]
+rift-interp = { path = "../rift-interp" }

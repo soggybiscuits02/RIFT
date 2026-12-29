@@ -9,7 +9,7 @@ sub-millisecond latency on multi-file projects, so agent loops stop
 paying interpreter startup (~80-200ms per CLI call today; ~1-15ms
 warm via the Python daemon) altogether.
 
-Status: **M0–M3 + M4a + M4b implemented**. Std-only Rust workspace in `crates/`
+Status: **M0–M3 + M4a + M4b + M4c implemented**. Std-only Rust workspace in `crates/`
 (zero external crates: BLAKE2b and JSON are in-tree, byte-identical
 to the Python oracle). `rift-core` covers lexer/parser/fmt/Tier-0
 checker/store/derive/loader with golden-corpus + differential-probe
@@ -32,9 +32,15 @@ Python CLI (run/test/record/replay/sandbox, agent+human): 248/248
 cases byte-identical (stdout/stderr/exit/file tree incl. `.rift`
 cache); record traces byte-identical and cross-replay both ways.
 `riftd`'s `rift_test` (and patch verify_mode=test) now run natively
-in-process; `prove` (z3) and `mutate` still proxy (§5.3). Remaining:
-cgen emitter (M4c) — Python remains the backend oracle for compiled
-execution.
+in-process; `prove` (z3) and `mutate` still proxy (§5.3). `crates/rift-cgen`
+(M4c) covers the C emitter + `compile_c` (gcc/zig cc): byte-identical
+C vs Python across corpus+examples+snippets in plain/threaded/
+release/proven modes (132/132 probe cases, incl. E300 error paths),
+and `rift build`-equivalent native/wasm builds with identical
+`.c`/manifest bytes, cache trees, and binary behavior (50/50 probe).
+Remaining Python-only surface: the Tier-2 prover feeding
+`proven`/`total_fns`, `mutate`, and zipapp packaging — the emitter
+takes those sets as inputs and is parity-complete without them.
 
 ## 1. Principles
 
@@ -391,7 +397,10 @@ never be a single point of failure during migration.
 | M1 | `store.rs` + `riftd` map/slice over socket | `agent_eval.py --quick` daemon track passes against `riftd` socket; hashes match Python on corpus projects |
 | M2 | `types.rs` Tier-0 (+ slot_modes export) | diagnostic parity on corpus incl. all `tests/test_rift.py` checker cases ported as golden inputs; shadow-mode mismatch count = 0 over eval tasks ×100 runs |
 | M3 | `riftd` check/patch(check) serving; Python-daemon proxy for test/prove | `bench/agent_eval.py` full run on `riftd`: same pass/tokens/turns, wall budget §4 met; Python daemon still green |
-| M4 (later) | RIR lowering + interp in Rust; cgen emitter parity (byte-identical C) | backend parity tests (`test_backends.py` equivalents) green via Rust; Python interp retired to oracle-only |
+| M4a | RIR lowering (Perceus/Fuel) in Rust | byte-identical RIR JSON vs Python (differential probe: corpus + examples + snippets) |
+| M4b | interpreter + fuzz in Rust; native `rift_test` in riftd | CLI differential probe 248/248 byte-identical (run/test/record/replay/sandbox); daemon/MCP probes green |
+| M4c | cgen emitter + compile_c in Rust | byte-identical C (132/132 across plain/threaded/release/proven); build probe 50/50 (native+wasm, binary behavior + cache trees); `test_backends.py` green |
+| M5 (later) | native prover (replace z3 proxy), Cranelift/WASI-in-Rust | `prove` served natively; Python retired to oracle-only |
 
 Non-goals for M0-M3: threaded native `par`, WASI-in-Rust, Cranelift —
 independent roadmap items (`ARCHITECTURE.md`), unblocked but not
