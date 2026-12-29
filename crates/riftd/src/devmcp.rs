@@ -611,9 +611,58 @@ impl DevMcp {
             })
             .collect();
         let has_diags = !loaded.diags.is_empty();
+        // v0.4 #1: additive files/cache fields so the native `rift`
+        // CLI's auto-daemon check path can render the exact
+        // `rift check --agent` ok payload ({files, cache:{hits,
+        // misses}, ms}) without re-loading client-side.
+        let mut cache_hits: i128 = 0;
+        let mut cache_total: i128 = 0;
+        {
+            let mut mods: Vec<&(String, rift_core::ast::FileAst)> =
+                loaded.checker.prog.modules.iter().collect();
+            mods.sort_by(|a, b| a.0.cmp(&b.0));
+            for (mod_name, file) in mods {
+                {
+                    for item in &file.items {
+                        if let rift_core::ast::Item::Fn(decl) = item {
+                            let k = format!(
+                                "{}::{}={}",
+                                mod_name,
+                                decl.name,
+                                rift_core::hash::content_hash(
+                                    &rift_core::fmt::format_item(item)
+                                )
+                            );
+                            cache_total += 1;
+                            let kk = rift_core::hash::content_hash(&format!(
+                                "{}|{}",
+                                rift_interp::CACHE_VERSION,
+                                k
+                            ));
+                            if rift_core::store::cache_get(
+                                &loaded.root,
+                                &format!("item_{}", kk),
+                            )
+                            .is_some()
+                            {
+                                cache_hits += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let mut payload = obj(vec![
             ("ok", Json::Bool(!has_diags)),
             ("diagnostics", Json::Array(out)),
+            ("files", Json::Int(loaded.files.len() as i128)),
+            (
+                "cache",
+                obj(vec![
+                    ("hits", Json::Int(cache_hits)),
+                    ("misses", Json::Int(cache_total - cache_hits)),
+                ]),
+            ),
         ]);
         if has_diags && include_slice && !symbol.is_empty() {
             self.maybe_slice(&mut payload, &symbol, &target);

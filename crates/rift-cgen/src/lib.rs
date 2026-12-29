@@ -246,6 +246,71 @@ pub fn find_zig() -> Option<Vec<String>> {
     None
 }
 
+/// Content-addressed native object cache (v0.4 #1): native builds
+/// compile the generated C to `~/.rift/cache/native/<key>.o`
+/// (key = blake2b of opt level | threaded | link args | C source),
+/// so repeat builds — across projects and across the Python/Rust
+/// engines, which share the key format — run cc only on a cache
+/// miss and link the cached object thereafter. The `.c` sidecar
+/// sits next to the object for debugging. `$RIFT_CACHE_DIR`
+/// overrides the base; `RIFT_NO_NATIVE_CACHE=1` disables.
+pub fn native_cache_dir() -> Option<std::path::PathBuf> {
+    if let Ok(d) = std::env::var("RIFT_CACHE_DIR") {
+        if !d.is_empty() {
+            return Some(std::path::PathBuf::from(d).join("native"));
+        }
+    }
+    std::env::var_os("HOME")
+        .map(|h| std::path::PathBuf::from(h).join(".rift").join("cache").join("native"))
+}
+
+fn native_cache_key(
+    csrc: &str,
+    target: &str,
+    link_args: &[String],
+    threaded: bool,
+    release: bool,
+) -> String {
+    let _ = target; // native-only cache; key format shared with Python
+    rift_core::hash::content_hash(&format!(
+        "native-v1|{}|{}|{}|{}",
+        if release { "-O3" } else { "-O2" },
+        if threaded { "1" } else { "0" },
+        link_args.join(","),
+        csrc
+    ))
+}
+
+/// Run one cc/zig subprocess; on failure raise the Python-parity
+/// `E300: C compilation failed:\n<stderr tail>` error.
+fn run_compile_cmd(cmd: &[String]) -> CResult<()> {
+    let mut command = std::process::Command::new(&cmd[0]);
+    command.args(&cmd[1..]).stdin(std::process::Stdio::null());
+    // CPython coerces the C locale to C.UTF-8 in its own
+    // environment (PEP 538); the Python oracle's gcc children
+    // inherit that, which changes diagnostic quoting. Mirror it.
+    let lc_all = std::env::var("LC_ALL").unwrap_or_default();
+    let lc_ctype = std::env::var("LC_CTYPE").unwrap_or_default();
+    if lc_all.is_empty() && (lc_ctype.is_empty() || lc_ctype == "C" || lc_ctype == "POSIX") {
+        command.env("LC_CTYPE", "C.UTF-8");
+    }
+    let out = command
+        .output()
+        .map_err(|e| CodegenError(format!("E300: C compilation failed:\n{}", e)))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let tail: String = stderr
+            .chars()
+            .skip(stderr.chars().count().saturating_sub(4000))
+            .collect();
+        return Err(CodegenError(format!(
+            "E300: C compilation failed:\n{}",
+            tail
+        )));
+    }
+    Ok(())
+}
+
 /// `cgen.compile_c`. Returns `out_path` on success.
 pub fn compile_c(
     csrc: &str,
@@ -258,7 +323,6 @@ pub fn compile_c(
     let src_path = format!("{}.c", out_path);
     std::fs::write(&src_path, csrc)
         .map_err(|e| CodegenError(format!("E300: cannot write {}: {}", src_path, e)))?;
-    let mut cmd: Vec<String> = Vec::new();
     match target {
         "native" => {
             let cc = which("gcc")
@@ -272,9 +336,81 @@ pub fn compile_c(
                     ))
                 }
             };
-            cmd.push(cc);
-            cmd.push(if release { "-O3" } else { "-O2" }.to_string());
-            for a in ["-std=c11", "-Wall", "-Wextra", "-Wno-unused-parameter", "-Wno-unused-variable"] {
+            // Content-addressed object cache (native only).
+            let cache_enabled =
+                std::env::var("RIFT_NO_NATIVE_CACHE").map(|v| v != "1").unwrap_or(true);
+            if cache_enabled {
+                if let Some(dir) = native_cache_dir() {
+                    if std::fs::create_dir_all(&dir).is_ok() {
+                        let key =
+                            native_cache_key(csrc, target, link_args, threaded, release);
+                        let obj_path = dir.join(format!("{}.o", key));
+                        let link_cmd = |obj: &std::path::Path| -> Vec<String> {
+                            let mut c: Vec<String> = vec![
+                                cc.clone(),
+                                obj.to_string_lossy().into_owned(),
+                                "-o".to_string(),
+                                out_path.to_string(),
+                            ];
+                            if threaded {
+                                c.push("-pthread".to_string());
+                            }
+                            c.extend(link_args.iter().cloned());
+                            c.push("-lm".to_string());
+                            c
+                        };
+                        if !obj_path.exists() {
+                            let c_path = dir.join(format!("{}.c", key));
+                            if std::fs::write(&c_path, csrc).is_ok() {
+                                let tmp_obj = dir.join(format!(
+                                    "{}.tmp{}",
+                                    key,
+                                    std::process::id()
+                                ));
+                                let mut cc_cmd: Vec<String> = vec![
+                                    cc.clone(),
+                                    if release { "-O3" } else { "-O2" }.to_string(),
+                                    "-std=c11".to_string(),
+                                    "-Wall".to_string(),
+                                    "-Wextra".to_string(),
+                                    "-Wno-unused-parameter".to_string(),
+                                    "-Wno-unused-variable".to_string(),
+                                    "-c".to_string(),
+                                    c_path.to_string_lossy().into_owned(),
+                                    "-o".to_string(),
+                                    tmp_obj.to_string_lossy().into_owned(),
+                                ];
+                                let _ = &mut cc_cmd;
+                                match run_compile_cmd(&cc_cmd) {
+                                    Ok(()) => {
+                                        let _ = std::fs::rename(&tmp_obj, &obj_path);
+                                    }
+                                    Err(e) => {
+                                        let _ = std::fs::remove_file(&tmp_obj);
+                                        return Err(e);
+                                    }
+                                }
+                            }
+                        }
+                        if obj_path.exists() {
+                            run_compile_cmd(&link_cmd(&obj_path))?;
+                            return Ok(out_path.to_string());
+                        }
+                    }
+                }
+            }
+            // Uncached path: single-step compile (original behavior).
+            let mut cmd: Vec<String> = vec![
+                cc,
+                if release { "-O3" } else { "-O2" }.to_string(),
+            ];
+            for a in [
+                "-std=c11",
+                "-Wall",
+                "-Wextra",
+                "-Wno-unused-parameter",
+                "-Wno-unused-variable",
+            ] {
                 cmd.push(a.to_string());
             }
             cmd.push(src_path.clone());
@@ -285,6 +421,8 @@ pub fn compile_c(
             }
             cmd.extend(link_args.iter().cloned());
             cmd.push("-lm".to_string());
+            run_compile_cmd(&cmd)?;
+            Ok(out_path.to_string())
         }
         "wasi" => {
             if threaded {
@@ -294,7 +432,8 @@ pub fn compile_c(
             }
             if !link_args.is_empty() {
                 return Err(CodegenError(
-                    "E095: --link-obj/--link are native-only (not supported for --wasm)".to_string(),
+                    "E095: --link-obj/--link are native-only (not supported for --wasm)"
+                        .to_string(),
                 ));
             }
             let zig = match find_zig() {
@@ -305,6 +444,7 @@ pub fn compile_c(
                     ))
                 }
             };
+            let mut cmd: Vec<String> = Vec::new();
             cmd.extend(zig);
             for a in ["cc", "-target", "wasm32-wasi"] {
                 cmd.push(a.to_string());
@@ -317,30 +457,14 @@ pub fn compile_c(
             cmd.push("-o".to_string());
             cmd.push(out_path.to_string());
             cmd.push("-lm".to_string());
+            run_compile_cmd(&cmd)?;
+            Ok(out_path.to_string())
         }
         other => {
             // Python raises ValueError(target) here (not CodegenError).
-            return Err(CodegenError(other.to_string()));
+            Err(CodegenError(other.to_string()))
         }
     }
-    let mut command = std::process::Command::new(&cmd[0]);
-    command.args(&cmd[1..]).stdin(std::process::Stdio::null());
-    // CPython coerces the C locale to C.UTF-8 in its own
-    // environment (PEP 538); the Python oracle's gcc children
-    // inherit that, which changes diagnostic quoting. Mirror it.
-    let lc_all = std::env::var("LC_ALL").unwrap_or_default();
-    let lc_ctype = std::env::var("LC_CTYPE").unwrap_or_default();
-    if lc_all.is_empty() && (lc_ctype.is_empty() || lc_ctype == "C" || lc_ctype == "POSIX") {
-        command.env("LC_CTYPE", "C.UTF-8");
-    }
-    let out = command.output()
-        .map_err(|e| CodegenError(format!("E300: C compilation failed:\n{}", e)))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        let tail: String = stderr.chars().skip(stderr.chars().count().saturating_sub(4000)).collect();
-        return Err(CodegenError(format!("E300: C compilation failed:\n{}", tail)));
-    }
-    Ok(out_path.to_string())
 }
 
 #[cfg(test)]

@@ -290,8 +290,24 @@ bindings; prop failures carry the shrunk minimal counterexample.
 One binary: `rift init|check|run|build|test|sandbox|fmt|map|slice|
 patch|record|replay|mcp|spec|eval|migrate|import-py|import-ts`.
 
+Two entry points ship with identical agent/human rendering:
+`python3 -m rift` (the full surface) and the single static native
+binary `rift` (`crates/rift-cli`, built by `scripts/build-rift.sh`;
+~6 MB, no interpreter startup — cold start ~2 ms). The native
+binary implements `init|check|run|sandbox|record|replay|test|
+equiv|build|fmt|map|impact|slice|patch|mutate|eval|spec|daemon|
+dev-mcp`; the Python-only surfaces (`mcp` public `@tool` server,
+`tools`, `bindgen`, `migrate`, `import-py`/`import-ts`, and
+`build --zipapp|--lib` packaging) fail there with `E095`.
+
 - `check [--prove] [--emit-smt] [--fix] [--dry-run]` — Tier-0 (+Tier-2
-  obligations). `--fix` applies only checker-guaranteed insertions
+  obligations). Plain `check` auto-daemonizes: the first invocation
+  spawns a detached `rift daemon` for the target (per-target AF_UNIX
+  socket under `$TMPDIR`; `RIFT_DAEMON_SOCK` overrides) and later
+  invocations answer over it (warm round-trip <1 ms; the daemon
+  idle-exits after 15 minutes — `RIFT_DAEMON_IDLE_SECS`, 0 disables).
+  `check --no-daemon` / `RIFT_NO_DAEMON=1` forces the in-process path.
+  `--fix` applies only checker-guaranteed insertions
   (`E201` effect tags) plus canonical fmt, writes, and re-checks;
   unfixable diagnostics still fail loudly.
 - `run|record|replay|sandbox [--fuel=N] [--mem=BYTES] [--allow=fs:PATH] [--allow=net:HOST] [--seed=N] [--native] [--threaded] [--link-obj=FILE]... [--link=LIB]...`
@@ -311,7 +327,12 @@ patch|record|replay|mcp|spec|eval|migrate|import-py|import-ts`.
   div-zero checks in native code (proofs make them unreachable);
   unproved release code keeps every arithmetic trap. `--link-obj`/
   `--link` wire native objects/libraries into `extern fn` calls
-  (native only).
+  (native only). Native compilation goes through the
+  content-addressed object cache shared by both engines: the
+  generated C compiles once per unique body to
+  `~/.rift/cache/native/<blake2b>.o` (`RIFT_CACHE_DIR` overrides the
+  base; `RIFT_NO_NATIVE_CACHE=1` disables) and later builds — across
+  projects and engines — only link.
 - `tools [--format=mcp|openai|anthropic|jsonschema]` — export `@tool`
   fns as MCP tools or OpenAI/Anthropic tool schemas.
 - `mutate [symbol] [target] [--max-mutants=N]` — AST mutation testing:
@@ -339,6 +360,8 @@ patch|record|replay|mcp|spec|eval|migrate|import-py|import-ts`.
 - `daemon <socket> [target]` — the same handlers served by a
   persistent warm process over a unix socket (newline JSON); per-call
   latency ~1ms with no interpreter respawn or reindexing.
+  `rift check` auto-spawns it per target (see `check`); it
+  idle-exits after 15 minutes by default (`RIFT_DAEMON_IDLE_SECS`).
 - `spec --compact` — the bundled 1-file agent spec.
 - `eval '<expr>'` — one-shot expression evaluation.
 - `import-py`/`import-ts` — subset transpilers (unsupported constructs

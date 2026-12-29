@@ -2748,10 +2748,35 @@ def find_zig():
         return None
 
 
+def _native_cache_dir():
+    """`~/.rift/cache/native` (or $RIFT_CACHE_DIR/native`); None if
+    HOME is unavailable. Shared with the Rust engine — the key
+    format below must stay identical in `rift-cgen`."""
+    import os
+    base = os.environ.get("RIFT_CACHE_DIR") or os.path.join(
+        os.path.expanduser("~"), ".rift", "cache")
+    if not base or base == "~/.rift/cache" and not os.path.expanduser("~"):
+        return None
+    return os.path.join(base, "native")
+
+
+def _run_cc(cmd):
+    p = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+    if p.returncode != 0:
+        raise CodegenError("E300: C compilation failed:\n" + p.stderr[-4000:])
+
+
 def compile_c(csrc: str, out_path: str, target: str = "native",
               link_args=(), threaded=False, release=False) -> str:
     """target: 'native' (gcc) or 'wasi' (zig cc). link_args are extra
-    linker inputs (object paths / -l<lib>). Returns out_path."""
+    linker inputs (object paths / -l<lib>). Returns out_path.
+
+    Native builds go through the content-addressed object cache
+    (v0.4 #1): the generated C compiles once to
+    `~/.rift/cache/native/<key>.o` (key = blake2b of opt level |
+    threaded | link args | C source, identical in the Rust engine)
+    and later builds just link it. `RIFT_NO_NATIVE_CACHE=1` opts out.
+    """
     import os
     import tempfile
     src_path = out_path + ".c"
@@ -2761,6 +2786,37 @@ def compile_c(csrc: str, out_path: str, target: str = "native",
         cc = shutil.which("gcc") or shutil.which("cc") or shutil.which("clang")
         if not cc:
             raise CodegenError("E300: native backend needs gcc/cc/clang on PATH")
+        opt = "-O3" if release else "-O2"
+        cache_dir = None
+        if os.environ.get("RIFT_NO_NATIVE_CACHE") != "1":
+            cache_dir = _native_cache_dir()
+        if cache_dir:
+            try:
+                from .store import content_hash
+                os.makedirs(cache_dir, exist_ok=True)
+                key = content_hash("native-v1|%s|%s|%s|%s" % (
+                    opt, "1" if threaded else "0",
+                    ",".join(link_args), csrc))
+                obj_path = os.path.join(cache_dir, key + ".o")
+                if not os.path.exists(obj_path):
+                    c_path = os.path.join(cache_dir, key + ".c")
+                    with open(c_path, "w", encoding="utf-8") as fh:
+                        fh.write(csrc)
+                    tmp_obj = obj_path + ".tmp%d" % os.getpid()
+                    _run_cc([cc, opt, "-std=c11", "-Wall", "-Wextra",
+                             "-Wno-unused-parameter", "-Wno-unused-variable",
+                             "-c", c_path, "-o", tmp_obj])
+                    os.replace(tmp_obj, obj_path)
+                cmd = [cc, obj_path, "-o", out_path]
+                if threaded:
+                    cmd.append("-pthread")
+                cmd += list(link_args) + ["-lm"]
+                _run_cc(cmd)
+                return out_path
+            except CodegenError:
+                raise
+            except Exception:
+                pass  # cache trouble falls back to the direct compile
         cmd = [cc, "-O3" if release else "-O2", "-std=c11", "-Wall", "-Wextra", "-Wno-unused-parameter",
                "-Wno-unused-variable", src_path, "-o", out_path]
         if threaded:
@@ -2778,7 +2834,5 @@ def compile_c(csrc: str, out_path: str, target: str = "native",
                      "-Wno-unused-variable", src_path, "-o", out_path, "-lm"]
     else:
         raise ValueError(target)
-    p = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
-    if p.returncode != 0:
-        raise CodegenError("E300: C compilation failed:\n" + p.stderr[-4000:])
+    _run_cc(cmd)
     return out_path

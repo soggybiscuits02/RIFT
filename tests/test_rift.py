@@ -20,6 +20,7 @@ from rift.types import prepare_program
 
 LAUNCHER = os.path.join(ROOT, "rift")
 RIFTD_BIN = os.path.join(ROOT, "target", "release", "riftd")
+RIFT_BIN = os.path.join(ROOT, "target", "release", "rift")
 
 
 def compile_src(src, module="main"):
@@ -1780,6 +1781,150 @@ fn main() !IO:
             s.close()
             r = json.loads(buf)["result"]
             self.assertTrue(r["ok"], r)
+
+
+@unittest.skipUnless(os.path.exists(RIFT_BIN), "native rift binary required (scripts/build-rift.sh)")
+class TestRiftCli(unittest.TestCase):
+    """v0.4 #1: the single static `rift` binary mirrors the Python
+    CLI (run/check/test/equiv/build/fmt/eval) with byte-identical
+    agent output, auto-daemonizes `check`, and shares the
+    content-addressed native object cache with Python builds."""
+
+    SRC = """\
+fn fib(n: u64) -> u64:
+  if n < 2:
+    ret n
+  ret fib(n - 1) + fib(n - 2)
+
+fn inc_v1(x: i64) -> i64:
+  ret x + 1
+
+fn inc_bad(x: i64) -> i64:
+  ret x + 2
+
+fn absent_v1(x: i64) -> i64:
+  if x < 0:
+    ret 0 - x
+  ret x
+
+fn absent_v2(x: i64) -> i64:
+  if x < 0:
+    ret 0 - x
+  ret x
+
+fn main() !IO:
+  print(fib(10))
+
+test "fib(10) == 55":
+  assert fib(10) == 55
+"""
+
+    def _proj(self, src=None):
+        import shutil
+        d = tempfile.mkdtemp()
+        self.addCleanup(lambda: shutil.rmtree(d, ignore_errors=True))
+        with open(os.path.join(d, "main.rf"), "w") as fh:
+            fh.write(src or self.SRC)
+        return d
+
+    def _rift(self, args, cwd, stdin=None, env=None):
+        e = dict(os.environ)
+        if env:
+            e.update(env)
+        return subprocess.run([RIFT_BIN] + args, cwd=cwd, input=stdin,
+                              capture_output=True, text=True, timeout=120, env=e)
+
+    def test_run_and_eval(self):
+        d = self._proj()
+        r = self._rift(["run", d], cwd="/")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout, "55\n")
+        r = self._rift(["eval", "1 + 2 * 3"], cwd=d)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout, "7\n")
+
+    def test_check_agent_parity_and_errors(self):
+        d = self._proj()
+        a = self._rift(["check", "--agent", "--no-daemon", d], cwd="/")
+        b = cli(["check", "--agent", d], cwd="/")
+        self.assertEqual(a.returncode, 0, a.stderr)
+        ja, jb = json.loads(a.stdout), json.loads(b.stdout)
+        ja.pop("ms"); jb.pop("ms")
+        self.assertEqual(ja, jb)
+        # error diagnostics are byte-identical lines
+        bad = self._proj("fn main() !IO:\n  print(nope_fn(1))\n")
+        a = self._rift(["check", "--agent", "--no-daemon", bad], cwd="/")
+        b = cli(["check", "--agent", bad], cwd="/")
+        self.assertEqual(a.returncode, 1)
+        self.assertEqual(a.stdout, b.stdout)
+
+    def test_check_auto_daemon_warm(self):
+        d = self._proj()
+        sock = os.path.join(d, "auto.sock")
+        env = {"RIFT_DAEMON_SOCK": sock, "RIFT_DAEMON_IDLE_SECS": "2"}
+        r1 = self._rift(["check", "--agent", d], cwd="/", env=env)
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        self.assertTrue(os.path.exists(sock), "daemon socket created")
+        r2 = self._rift(["check", "--agent", d], cwd="/", env=env)
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        j1, j2 = json.loads(r1.stdout), json.loads(r2.stdout)
+        self.assertTrue(j1["ok"] and j2["ok"])
+        self.assertLess(j2["ms"], j1["ms"],
+                        "warm daemon check should beat cold spawn+load")
+
+    def test_test_and_equiv_parity(self):
+        d = self._proj()
+        r = self._rift(["test", d], cwd="/")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("1/1 passed", r.stdout)
+        # Tier-2 proved pair: agent JSON identical to Python CLI
+        a = self._rift(["equiv", "--agent", "--prove", d,
+                        "absent_v1", "absent_v2"], cwd="/")
+        b = cli(["equiv", "--agent", "--prove", d,
+                 "absent_v1", "absent_v2"], cwd="/")
+        self.assertEqual(a.returncode, 0, a.stderr)
+        self.assertEqual(a.stdout, b.stdout)
+        # divergent pair exits 1 both engines
+        a = self._rift(["equiv", d, "inc_v1", "inc_bad"], cwd="/")
+        self.assertEqual(a.returncode, 1)
+        self.assertIn("DIVERGENT main::inc_v1 != main::inc_bad at (0)", a.stdout)
+
+    def test_build_native_and_cache(self):
+        import shutil
+        if not (shutil.which("gcc") or shutil.which("cc")):
+            self.skipTest("no C compiler")
+        d = self._proj()
+        cache = os.path.join(d, "cache")
+        env = {"RIFT_CACHE_DIR": cache}
+        out = os.path.join(d, "app")
+        r = self._rift(["build", d, "-o", out], cwd="/", env=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        run = subprocess.run([out], capture_output=True, text=True, timeout=60)
+        self.assertEqual(run.stdout, "55\n")
+        objs = [f for f in os.listdir(os.path.join(cache, "native"))
+                if f.endswith(".o")]
+        self.assertTrue(objs, "content-addressed object cached")
+        # second build reuses the cached object (mtime unchanged)
+        obj = os.path.join(cache, "native", objs[0])
+        mtime = os.path.getmtime(obj)
+        import time as _t; _t.sleep(1.05)
+        r = self._rift(["build", d, "-o", out], cwd="/", env=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(os.path.getmtime(obj), mtime)
+
+    def test_fmt_stdin_and_patch(self):
+        r = self._rift(["fmt", "-"], cwd="/",
+                       stdin="fn main() !IO:\n  print( 1 )\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("print(1)", r.stdout)
+        d = self._proj()
+        new_fib = "fn fib(n: u64) -> u64:\n  ret n\n"
+        r = self._rift(["patch", "main::fib", d, "--from", "-"],
+                       cwd="/", stdin=new_fib)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        r = self._rift(["run", d], cwd="/")
+        self.assertEqual(r.stdout, "10\n")
+
 
 
 class TestDevMcp(unittest.TestCase):
