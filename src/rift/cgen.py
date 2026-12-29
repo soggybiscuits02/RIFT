@@ -852,10 +852,20 @@ def _ty_spec(ty):
 
 
 class CGen:
-    def __init__(self, prog, fns, threaded=False):
+    def __init__(self, prog, fns, threaded=False, release=False,
+                 proven=None, total_fns=None):
         self.prog = prog
         self.fns = fns
         self.threaded = threaded
+        # release profile: no fuel/depth metering (opt-in via
+        # `rift build --release`). `proven` fns (Tier-2 obligations
+        # proved unsat by the caller) additionally skip overflow /
+        # div-zero checks in the scalar fast-path; `total_fns`
+        # (@total termination proved) skip metering even outside
+        # release because termination is already established.
+        self.release = bool(release)
+        self.proven = set(proven or ())
+        self.total_fns = set(total_fns or ())
         self.errors = []
         self.structs_c = self._struct_tables()
 
@@ -977,9 +987,18 @@ class CGen:
         ]
         return lines
 
+    def _meter_off(self, qname):
+        return self.release or qname in self.total_fns
+
     def _wrapper(self, qname, fn):
         params = ", ".join("Val *a%d" % i for i in range(len(fn.get("params", []))))
         arglist = ", ".join("a%d" % i for i in range(len(fn.get("params", []))))
+        if self.release:
+            return "\n".join([
+                f"static Val *{_sy(qname)}({params}) {{",
+                f"    return {_sy(qname)}_impl({arglist});",
+                "}",
+            ])
         return "\n".join([
             f"static Val *{_sy(qname)}({params}) {{",
             f"    if (++call_depth > 1000) trap_now(\"E163\", \"call depth exceeded (possible unbounded recursion)\", {_c_str(qname)});",
@@ -1260,7 +1279,9 @@ class CGen:
         cparams = ", ".join(f"{_SCALAR_CTYPE[k]} a{i}"
                             for i, k in enumerate(pk)) or "void"
         lines = [f"static {_SCALAR_CTYPE[rk]} {_sy(qname)}_s({cparams}) {{"]
-        lines.append(f"    if (++call_depth > 1000) trap_now(\"E163\", \"call depth exceeded (possible unbounded recursion)\", {sym});")
+        meter_off = self._meter_off(qname)
+        if not meter_off:
+            lines.append(f"    if (++call_depth > 1000) trap_now(\"E163\", \"call depth exceeded (possible unbounded recursion)\", {sym});")
         for slot in sorted(slottypes):
             lines.append(f"    {_SCALAR_CTYPE[slottypes[slot]]} slot_{sanitize(slot)} = {_sc_zero(slottypes[slot])};")
         for i, slot in enumerate(fn.get("param_slots", [])):
@@ -1269,21 +1290,51 @@ class CGen:
             t = regtypes[r]
             kind = _sc_const_kind(t[1]) if isinstance(t, tuple) else t
             lines.append(f"    {_SCALAR_CTYPE[kind]} v{r} = {_sc_zero(kind)};")
-        for bid in sorted(_reachable_blocks(fn)):
+        reach = sorted(_reachable_blocks(fn))
+        entry_bid = reach[0] if reach else 0
+        dec = "" if meter_off else "call_depth--; "
+        for bid in reach:
             blk = fn["blocks"][str(bid)]
             lines.append(f"  L{bid}:;")
-            for inst in blk["insts"]:
-                lines.extend(self._scalar_inst(qname, inst, meta))
+            insts = blk["insts"]
             term = blk.get("term") or {"kind": "ret", "val": None}
+            # tail-call optimization (release / @total-proved only):
+            # `ret f(args)` at the end of a block becomes temp-eval +
+            # param reassign + goto entry, so deep tail recursion is
+            # a loop: no stack growth, no E163 bookkeeping.
+            tail_idx = None
+            tail_inst = None
+            if self.release or qname in self.total_fns:
+                if term.get("kind") == "ret" and term.get("val") is not None:
+                    for idx in range(len(insts) - 1, -1, -1):
+                        inst = insts[idx]
+                        if inst.get("op") in ("drop", "dup", "fueltick"):
+                            continue
+                        if (inst.get("op") == "call"
+                                and inst.get("callee") == qname
+                                and inst.get("dst") == term.get("val")):
+                            tail_idx, tail_inst = idx, inst
+                        break
+            for idx, inst in enumerate(insts):
+                if idx == tail_idx:
+                    for ai, a in enumerate(tail_inst.get("args", [])):
+                        lines.append(f"    {_SCALAR_CTYPE[pk[ai]]} __ta{ai} = ({_SCALAR_CTYPE[pk[ai]]})v{a};")
+                    for ai, slot in enumerate(fn.get("param_slots", [])):
+                        lines.append(f"    slot_{sanitize(slot)} = __ta{ai};")
+                    lines.append(f"    goto L{entry_bid};")
+                    break
+                lines.extend(self._scalar_inst(qname, inst, meta))
+            if tail_idx is not None:
+                continue
             if term.get("kind") == "ret":
                 v = term.get("val")
                 ret = f"({_SCALAR_CTYPE[rk]})v{v}" if v is not None else _sc_zero(rk)
-                lines.append(f"    call_depth--; return {ret};")
+                lines.append(f"    {dec}return {ret};")
             elif term.get("kind") == "jump":
                 lines.append(f"    goto L{term['to']};")
             elif term.get("kind") == "branch":
                 lines.append(f"    if (v{term['cond']}) goto L{term['then']}; else goto L{term['else']};")
-        lines.append(f"    call_depth--; return {_sc_zero(rk)};")
+        lines.append(f"    {dec}return {_sc_zero(rk)};")
         lines.append("}")
         return "\n".join(lines)
 
@@ -1295,7 +1346,8 @@ class CGen:
         dst = inst.get("dst")
         L = []
         if op == "fueltick":
-            L.append(f"    charge_fuel({inst.get('cost', 1)}, {sym});")
+            if not self._meter_off(qname):
+                L.append(f"    charge_fuel({inst.get('cost', 1)}, {sym});")
         elif op == "const":
             L.append(f"    v{dst} = {_sc_literal(inst.get('val'))};")
         elif op == "load":
@@ -1316,12 +1368,18 @@ class CGen:
             if bop in _CMP_OPS or common == "f64":
                 L.append(f"    v{dst} = ({va} {bop} {vb});")
             elif bop in ("+", "-", "*"):
-                fnname = {"+": "add", "-": "sub", "*": "mul"}[bop]
-                L.append(f"    {{ {ct} __r; if (__builtin_{fnname}_overflow({va}, {vb}, &__r)) trap_now(\"E152\", \"integer overflow\", {sym}); v{dst} = __r; }}")
+                if qname in self.proven:
+                    # Tier-2 proved this fn trap-free: plain op, same
+                    # code a C compiler emits for unchecked code.
+                    L.append(f"    v{dst} = ({va} {bop} {vb});")
+                else:
+                    fnname = {"+": "add", "-": "sub", "*": "mul"}[bop]
+                    L.append(f"    {{ {ct} __r; if (__builtin_{fnname}_overflow({va}, {vb}, &__r)) trap_now(\"E152\", \"integer overflow\", {sym}); v{dst} = __r; }}")
             elif bop in ("/", "%"):
-                L.append(f"    if ({vb} == 0) trap_now(\"E152\", \"division by zero\", {sym});")
-                if common == "i64":
-                    L.append(f"    if ({va} == INT64_MIN && {vb} == -1) trap_now(\"E152\", \"integer overflow\", {sym});")
+                if qname not in self.proven:
+                    L.append(f"    if ({vb} == 0) trap_now(\"E152\", \"division by zero\", {sym});")
+                    if common == "i64":
+                        L.append(f"    if ({va} == INT64_MIN && {vb} == -1) trap_now(\"E152\", \"integer overflow\", {sym});")
                 L.append(f"    v{dst} = ({va} {bop} {vb});")
         elif op == "unop":
             a = inst["a"]
@@ -1330,7 +1388,8 @@ class CGen:
             if inst.get("un") == "!":
                 L.append(f"    v{dst} = !v{a};")
             elif k == "i64":
-                L.append(f"    if (v{a} == INT64_MIN) trap_now(\"E152\", \"integer overflow\", {sym});")
+                if qname not in self.proven:
+                    L.append(f"    if (v{a} == INT64_MIN) trap_now(\"E152\", \"integer overflow\", {sym});")
                 L.append(f"    v{dst} = -v{a};")
             else:
                 L.append(f"    v{dst} = -v{a};")
@@ -1613,7 +1672,8 @@ class CGen:
         dst = inst.get("dst")
         L = []
         if op == "fueltick":
-            L.append(f"    charge_fuel({inst.get('cost',1)}, {sym});")
+            if not self.release:
+                L.append(f"    charge_fuel({inst.get('cost',1)}, {sym});")
         elif op == "const":
             v = inst.get("val")
             if isinstance(v, list) and len(v) == 2 and v[0] == "__enum__":
@@ -1690,7 +1750,19 @@ class CGen:
             b = inst.get("bin")
             a, bb = f"v{inst['a']}", f"v{inst['b']}"
             if b in ("+", "-", "*", "/", "%", "&", "^"):
-                L.append(f"    v{dst} = arith({_c_str(b)}, {a}, {bb}, {sym});")
+                if qname in self.proven:
+                    # Tier-2 proved this fn trap-free: unchecked int
+                    # fast path, generic checked arith() as fallback.
+                    guard = ""
+                    if b in ("/", "%"):
+                        guard = f" && __b->i != 0 && !(__a->i == INT64_MIN && __b->i == -1)"
+                    L.append(
+                        f"    {{ Val *__a = {a}; Val *__b = {bb};"
+                        f" if (__a->tag == T_INT && __b->tag == T_INT{guard})"
+                        f" v{dst} = mk_int(__a->i {b} __b->i);"
+                        f" else v{dst} = arith({_c_str(b)}, __a, __b, {sym}); }}")
+                else:
+                    L.append(f"    v{dst} = arith({_c_str(b)}, {a}, {bb}, {sym});")
             elif b in ("==", "!="):
                 cmp_ = f"val_eq({a}, {bb})"
                 L.append(f"    v{dst} = mk_bool({'!' if b=='!=' else ''}({cmp_}));")
@@ -2196,8 +2268,10 @@ def _ffi_marshal_return(ty, sym):
     return "    return mk_none();"
 
 
-def generate_c(prog, fns, entry_qname, threaded=False) -> str:
-    return CGen(prog, fns, threaded=threaded).generate(entry_qname)
+def generate_c(prog, fns, entry_qname, threaded=False, release=False,
+               proven=None, total_fns=None) -> str:
+    return CGen(prog, fns, threaded=threaded, release=release,
+                proven=proven, total_fns=total_fns).generate(entry_qname)
 
 
 def find_zig():
@@ -2213,7 +2287,7 @@ def find_zig():
 
 
 def compile_c(csrc: str, out_path: str, target: str = "native",
-              link_args=(), threaded=False) -> str:
+              link_args=(), threaded=False, release=False) -> str:
     """target: 'native' (gcc) or 'wasi' (zig cc). link_args are extra
     linker inputs (object paths / -l<lib>). Returns out_path."""
     import os
@@ -2225,7 +2299,7 @@ def compile_c(csrc: str, out_path: str, target: str = "native",
         cc = shutil.which("gcc") or shutil.which("cc") or shutil.which("clang")
         if not cc:
             raise CodegenError("E300: native backend needs gcc/cc/clang on PATH")
-        cmd = [cc, "-O2", "-std=c11", "-Wall", "-Wextra", "-Wno-unused-parameter",
+        cmd = [cc, "-O3" if release else "-O2", "-std=c11", "-Wall", "-Wextra", "-Wno-unused-parameter",
                "-Wno-unused-variable", src_path, "-o", out_path]
         if threaded:
             cmd.append("-pthread")
@@ -2238,7 +2312,7 @@ def compile_c(csrc: str, out_path: str, target: str = "native",
         zig = find_zig()
         if not zig:
             raise CodegenError("E300: WASI backend needs `zig` (pip install ziglang)")
-        cmd = zig + ["cc", "-target", "wasm32-wasi", "-O2", "-Wno-unused-parameter",
+        cmd = zig + ["cc", "-target", "wasm32-wasi", "-O3" if release else "-O2", "-Wno-unused-parameter",
                      "-Wno-unused-variable", src_path, "-o", out_path, "-lm"]
     else:
         raise ValueError(target)

@@ -9,6 +9,7 @@ Methodology (same for every backend):
   - wall-clock time of the whole process (compile excluded; binaries built once)
   - interpreter: `./rift run bench/fib.rf` (process start + parse + check + lower + run)
   - native:      gcc-built binary from `rift build`
+  - release:     `rift build --release` (-O3, no fuel/depth metering)
   - wasi:        Node WASI preview1 host (includes Node process start)
   - best of N runs; results are machine-dependent — rerun to reproduce.
 """
@@ -64,8 +65,11 @@ def main():
     print("building native + wasi binaries ...", file=sys.stderr)
     with tempfile.TemporaryDirectory() as td:
         native = os.path.join(td, "fib_native")
+        native_rel = os.path.join(td, "fib_native_rel")
         wasm = os.path.join(td, "fib_wasi")
         subprocess.run([os.path.join(ROOT, "rift"), "build", FIB, "-o", native],
+                       check=True, capture_output=True, cwd=ROOT)
+        subprocess.run([os.path.join(ROOT, "rift"), "build", "--release", FIB, "-o", native_rel],
                        check=True, capture_output=True, cwd=ROOT)
         if _has_zig():
             subprocess.run([os.path.join(ROOT, "rift"), "build", FIB, "--wasm", "-o", wasm],
@@ -77,9 +81,11 @@ def main():
 
         interp_ms, out = time_runs([os.path.join(ROOT, "rift"), "run", FIB], reps)
         native_ms, out_n = time_runs([native], reps)
+        rel_ms, out_r = time_runs([native_rel], reps)
         rows = [
             ("interpreter (`rift run`)", interp_ms, out),
             ("native (RIR -> C -> gcc -O2)", native_ms, out_n),
+            ("native release (`rift build --release`, -O3, no metering)", rel_ms, out_r),
         ]
         if wasm_path:
             wasi_ms, out_w = time_runs(

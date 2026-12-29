@@ -808,5 +808,89 @@ class TestContractParity(unittest.TestCase):
         self.assertIn("ERROR E171 req violated (at prog::w)", err)
 
 
+def _build_release(src, proven=None, total_fns=None):
+    """Compile src with the release profile; return (path, csrc)."""
+    from rift.cgen import compile_c, generate_c
+    f = parse_source(src, "prog", "prog.rf")
+    prog, chk = prepare_program({"prog": f})
+    diags = chk.check_program()
+    if diags:
+        raise AssertionError(f"check errors: {[d.id for d in diags]}")
+    fns = lower_program(prog, chk)
+    csrc = generate_c(prog, fns, "prog::main", release=True,
+                      proven=proven, total_fns=total_fns)
+    td = tempfile.mkdtemp(prefix="rift-rel-")
+    out = os.path.join(td, "prog")
+    compile_c(csrc, out, "native", release=True)
+    os.chmod(out, 0o755)
+    return out, csrc
+
+
+@unittest.skipUnless(HAS_GCC, "gcc required for native builds")
+class TestReleaseProfile(unittest.TestCase):
+    """--release: -O3, no fuel/depth metering, TCO for tail calls.
+    Overflow/div checks stay unless Tier-2 proved the fn."""
+
+    def test_release_tco_deep_tail_recursion_loops(self):
+        src = ("fn countdown(n: i64) -> i64:\n"
+               "  if n <= 0:\n"
+               "    ret 0\n"
+               "  ret countdown(n - 1)\n\n"
+               "fn main() !IO:\n"
+               "  print(countdown(200000))\n")
+        path, _csrc = _build_release(src)
+        lines, err, rc = run_native(path)
+        self.assertEqual((lines, rc), (["0"], 0), err)
+        # debug build keeps the E163 depth trap at the same depth
+        dbg = _build(src, "native")
+        _lines, err, rc = run_native(dbg)
+        self.assertEqual(rc, 1)
+        self.assertIn("ERROR E163", err)
+
+    def test_release_keeps_overflow_trap_without_proof(self):
+        src = ("fn boom(x: i64) -> i64:\n"
+               "  ret x + 1\n\n"
+               "fn main() !IO:\n"
+               "  print(boom(9223372036854775807))\n")
+        path, _csrc = _build_release(src)
+        _lines, err, rc = run_native(path)
+        self.assertEqual(rc, 1)
+        self.assertIn("ERROR E152 integer overflow", err)
+
+    def test_release_elides_metering_calls(self):
+        src = ("fn fib(n: u64) -> u64:\n"
+               "  if n < 2:\n"
+               "    ret n\n"
+               "  ret fib(n - 1) + fib(n - 2)\n\n"
+               "fn main() !IO:\n"
+               "  print(fib(10))\n")
+        _path, csrc = _build_release(src)
+        # only the charge_fuel definition remains, no call sites
+        self.assertEqual(csrc.count("charge_fuel("), 1)
+        self.assertNotIn("++call_depth", csrc)
+
+    def test_proof_elision_val_path(self):
+        from rift.prove import prove_program, solver_available
+        if not solver_available():
+            self.skipTest("no SMT solver available")
+        src = ("@verify\n"
+               "fn inc(x: i64) -> i64:\n"
+               "  req x >= 0\n"
+               "  req x < 1000000\n"
+               "  ret x + 1\n\n"
+               "fn main() !IO:\n"
+               "  print(inc(41))\n")
+        f = parse_source(src, "prog", "prog.rf")
+        prog, chk = prepare_program({"prog": f})
+        self.assertEqual([d.id for d in chk.check_program()], [])
+        proven = {r["symbol"] for r in prove_program(prog, only_marked=True)
+                  if r["status"] == "proved"}
+        self.assertIn("prog::inc", proven)
+        path, csrc = _build_release(src, proven=proven)
+        self.assertIn("mk_int(__a->i + __b->i)", csrc)
+        lines, _err, rc = run_native(path)
+        self.assertEqual((lines, rc), (["42"], 0))
+
+
 if __name__ == "__main__":
     unittest.main()

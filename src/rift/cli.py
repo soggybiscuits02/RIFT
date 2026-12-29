@@ -304,6 +304,8 @@ def cmd_check(args):
     prog, checker, files, root, diags, filemap = loaded
     if args.prove:
         return _cmd_prove(args, loaded, agent)
+    if getattr(args, "fix", False):
+        return _cmd_check_fix(args, loaded, agent)
     hits, misses = (0, 0)
     try:
         keys = []
@@ -326,6 +328,130 @@ def cmd_check(args):
     else:
         print(f"ok — {len(files)} file(s), cache {hits} hit/{misses} miss, {ms:.1f}ms")
     return 0
+
+
+def _cmd_check_fix(args, loaded, agent):
+    """`rift check --fix`: apply only checker-guaranteed semantics-
+    preserving insertions (E201 effect tags) + canonical fmt, write
+    the files, and re-check. Unfixable diagnostics are reported and
+    exit 1. --dry-run reports what would change without writing."""
+    dry = bool(getattr(args, "dry_run", False))
+    prog, checker, files, root, diags, filemap = loaded
+    applied_total = 0
+    changed_files = []
+    for _round in range(3):
+        by_file = _group_diags_by_file(diags, filemap)
+        round_applied = 0
+        pending = []
+        for display, module, abspath, src in files:
+            if abspath is None:
+                continue
+            fdiags = by_file.get(display, [])
+            new_src, n = apply_safe_fixes(src, fdiags)
+            formatted = n == 0
+            if n == 0:
+                try:
+                    cand = format_source(src)
+                except Exception:
+                    cand = src
+                if cand != src:
+                    new_src, formatted = cand, True
+            if new_src != src:
+                round_applied += n if n else 1
+                pending.append((abspath, display, new_src))
+        applied_total += round_applied
+        if not pending:
+            break
+        changed_files = [d for _a, d, _s in pending]
+        if dry:
+            break
+        for abspath, _display, new_src in pending:
+            with open(abspath, "w", encoding="utf-8") as fh:
+                fh.write(new_src)
+        reloaded = _load_or_report(args.target, agent)
+        if reloaded is None:
+            return 1
+        prog, checker, files, root, diags, filemap = reloaded
+        if not diags:
+            break
+    if agent:
+        print(json.dumps({"ok": not diags, "fix": {"applied": applied_total,
+                            "files": changed_files, "dry_run": dry,
+                            "remaining": len(diags)}},
+                         separators=(",", ":")))
+    else:
+        if applied_total and not dry:
+            print(f"applied {applied_total} fix(es) in "
+                  f"{', '.join(changed_files) or '-'}")
+        elif dry and changed_files:
+            print(f"would apply fixes in {', '.join(changed_files)} (dry-run)")
+    if diags:
+        emit_diags(diags, filemap, agent)
+        return 1
+    return 0
+
+
+def cmd_tools(args):
+    agent = agent_on(args)
+    loaded = _load_or_report(args.target, agent)
+    if loaded is None:
+        return 1
+    loaded = _check_gate(loaded, agent)
+    if loaded is None:
+        return 1
+    prog = loaded[0]
+    from .mcp import build_tools, public_tools
+    tools = public_tools(build_tools(prog))
+    fmt = getattr(args, "format", None) or "mcp"
+    if fmt == "mcp":
+        out = {"tools": tools}
+    elif fmt == "jsonschema":
+        out = [{"name": t["name"], "description": t.get("description", ""),
+                "parameters": t["inputSchema"]} for t in tools]
+    elif fmt == "openai":
+        out = [{"type": "function",
+                "function": {"name": t["name"],
+                             "description": t.get("description", ""),
+                             "parameters": t["inputSchema"]}} for t in tools]
+    elif fmt == "anthropic":
+        out = [{"name": t["name"], "description": t.get("description", ""),
+                "input_schema": t["inputSchema"]} for t in tools]
+    else:
+        out = {"tools": tools}
+    print(json.dumps(out, separators=(",", ":"), ensure_ascii=False))
+    return 0
+
+
+def cmd_mutate(args):
+    agent = agent_on(args)
+    from .mutate import run_mutation
+    symbol = getattr(args, "symbol", None)
+    target = getattr(args, "target", None) or "."
+    max_mutants = getattr(args, "max_mutants", None) or 20
+    try:
+        result = run_mutation(target, symbol, max_mutants=max_mutants)
+    except KeyError as e:
+        msg = str(e).strip("'")
+        if agent:
+            print(json.dumps({"id": "E091", "msg": msg}, separators=(",", ":")))
+        else:
+            eprint(f"error: {msg}")
+        return 1
+    except ValueError as e:
+        if agent:
+            print(json.dumps({"id": "E000", "msg": str(e)}, separators=(",", ":")))
+        else:
+            eprint(f"error: {e}")
+        return 1
+    if agent:
+        print(json.dumps(result, separators=(",", ":"), ensure_ascii=False))
+    else:
+        print(f"mutants: {result['killed']}/{result['total']} killed, "
+              f"{len(result['survived'])} survived (symbol {result['symbol']})")
+        for s in result["survived"]:
+            print(f"  survived {s['symbol']}:{s['line']}: "
+                  f"{s['orig']!r} -> {s['mut']!r} ({s['op']})")
+    return 0 if result["ok"] else 1
 
 
 def _cmd_prove(args, loaded, agent):
@@ -352,7 +478,8 @@ def _cmd_prove(args, loaded, agent):
         for ob in r.get("detail", []):
             if ob["status"] == "refuted":
                 line = ob.get("line") or 0
-                diag = {"id": "E230", "sym": r["symbol"],
+                diag = {"id": "E221" if ob.get("kind") == "termination" else "E230",
+                        "sym": r["symbol"],
                         "loc": f"{r['symbol']}:{line}",
                         "msg": ob["msg"],
                         "counterexample": ob.get("counterexample") or {}}
@@ -361,7 +488,7 @@ def _cmd_prove(args, loaded, agent):
                 if agent:
                     print(json.dumps(diag, separators=(",", ":")))
                 else:
-                    eprint(f"{r['symbol']}:{line}: E230 {ob['msg']} "
+                    eprint(f"{r['symbol']}:{line}: {diag['id']} {ob['msg']} "
                            f"counterexample={diag['counterexample']}")
                 worst = 1
             elif ob["status"] == "unknown":
@@ -854,8 +981,36 @@ def cmd_build(args):
     if entry is None:
         eprint("error: no fn main() found (native/wasm builds need an entry point)")
         return 1
+    release = bool(getattr(args, "release", False))
+    proven, total_fns = set(), set()
+    total_syms = {q for q, s in prog.fns.items()
+                  if s.decl is not None
+                  and any(a.name == "total" for a in s.decl.attrs)}
+    marked = total_syms | {q for q, s in prog.fns.items()
+                           if s.decl is not None
+                           and any(a.name == "verify" for a in s.decl.attrs)}
+    if marked:
+        from .prove import proven_results
+        for r in proven_results(prog):
+            if r["status"] == "proved":
+                proven.add(r["symbol"])
+            if r.get("total") == "proved":
+                total_fns.add(r["symbol"])
+            elif r["symbol"] in total_syms and r.get("total") in ("refuted", "failed"):
+                msg = (f"@total termination not proved for {r['symbol']} "
+                       f"({r.get('total')}); fix the variant or remove @total")
+                if agent:
+                    print(json.dumps({"id": "E221", "sym": r["symbol"], "msg": msg},
+                                     separators=(",", ":")))
+                else:
+                    eprint(f"error: E221 {msg}")
+                return 1
+        if not proven and not total_fns and release:
+            eprint("note: --release: no Tier-2 proofs available; "
+                   "metering elided, arithmetic checks kept")
     try:
-        csrc = generate_c(prog, fns, entry, threaded=threaded)
+        csrc = generate_c(prog, fns, entry, threaded=threaded, release=release,
+                          proven=proven, total_fns=total_fns)
     except CodegenError as e:
         if agent:
             print(json.dumps({"id": "E300", "msg": str(e)}, separators=(",", ":")))
@@ -865,16 +1020,18 @@ def cmd_build(args):
     try:
         if getattr(args, "wasm", False):
             wasm_out = out if out.endswith(".wasm") else out + ".wasm"
-            compile_c(csrc, wasm_out, "wasi")
+            compile_c(csrc, wasm_out, "wasi", release=release)
             manifest = {"component": "rift/v0.1", "target": "wasm32-wasi",
                         "entry": entry, "symbols": sorted(fns.keys())}
             with open(wasm_out + ".json", "w", encoding="utf-8") as fh:
                 json.dump(manifest, fh, separators=(",", ":"))
             print(f"built {wasm_out} (WASI module, entry {entry})")
             return 0
-        compile_c(csrc, out, "native", link_args=link_args, threaded=threaded)
+        compile_c(csrc, out, "native", link_args=link_args, threaded=threaded,
+                  release=release)
         os.chmod(out, 0o755)
-        print(f"built {out} (native binary via RIR -> C -> gcc)")
+        print(f"built {out} (native binary via RIR -> C -> gcc"
+              f"{', release profile' if release else ''})")
         return 0
     except CodegenError as e:
         if agent:
@@ -1010,6 +1167,49 @@ def cmd_import_ts(args):
 
 
 # ------------------------------------------------------------------ parser
+SAFE_FIX_CODES = {"E201"}
+
+
+def safe_fix_insertions(diags):
+    """(byte_offset, diag_index, text) for semantics-preserving fixes
+    the checker can guarantee are pure insertions. E201 (missing
+    effect tag) is the only auto-appliable code: its fix is defined
+    by the checker as an insertion at the signature's effect span."""
+    out = []
+    for idx, d in enumerate(diags or []):
+        if getattr(d, "id", None) in SAFE_FIX_CODES and getattr(d, "fix_ins", None) \
+                and getattr(d, "fix_at", None) is not None:
+            out.append((d.fix_at, idx, d.fix_ins))
+    return out
+
+
+def apply_safe_fixes(src, diags):
+    """Apply safe insertions (descending offset) + canonical fmt.
+    Returns (new_source, insertions_applied)."""
+    ins = safe_fix_insertions(diags)
+    if not ins:
+        return src, 0
+    b = src.encode("utf-8")
+    for off, _idx, text in sorted(ins, key=lambda x: (x[0], x[1]), reverse=True):
+        if 0 <= off <= len(b):
+            b = b[:off] + text.encode("utf-8") + b[off:]
+    new = b.decode("utf-8")
+    try:
+        new = format_source(new)
+    except Exception:
+        pass
+    return new, len(ins)
+
+
+def _group_diags_by_file(diags, filemap):
+    by_display = {}
+    for d in diags or []:
+        mod = d.sym.split("::")[0] if "::" in getattr(d, "sym", "") else ""
+        disp = (filemap or {}).get(mod, "main.rf")
+        by_display.setdefault(disp, []).append(d)
+    return by_display
+
+
 def build_parser():
     p = argparse.ArgumentParser(prog="rift", description="RIFT programming language CLI")
     p.add_argument("--agent", action="store_true",
@@ -1019,7 +1219,7 @@ def build_parser():
     sub = p.add_subparsers(dest="cmd")
 
     sp = sub.add_parser("init", parents=[common]); sp.add_argument("dir", nargs="?"); sp.set_defaults(fn=cmd_init)
-    sp = sub.add_parser("check", parents=[common]); sp.add_argument("target", nargs="?"); sp.add_argument("--prove", action="store_true"); sp.add_argument("--emit-smt", action="store_true"); sp.set_defaults(fn=cmd_check)
+    sp = sub.add_parser("check", parents=[common]); sp.add_argument("target", nargs="?"); sp.add_argument("--prove", action="store_true"); sp.add_argument("--emit-smt", action="store_true"); sp.add_argument("--fix", action="store_true", help="apply safe checker fixes (E201 effect tags) + fmt, then re-check"); sp.add_argument("--dry-run", action="store_true", help="with --fix: report would-change files without writing"); sp.set_defaults(fn=cmd_check)
     for name, fn in (("run", cmd_run), ("sandbox", cmd_sandbox)):
         sp = sub.add_parser(name, parents=[common])
         sp.add_argument("target", nargs="?")
@@ -1054,7 +1254,7 @@ def build_parser():
     sp.set_defaults(fn=cmd_test)
     sp = sub.add_parser("build", parents=[common])
     sp.add_argument("target", nargs="?"); sp.add_argument("-o", "--out")
-    sp.add_argument("--release", action="store_true"); sp.add_argument("--wasm", action="store_true")
+    sp.add_argument("--release", action="store_true", help="release profile: -O3, no fuel/depth metering; Tier-2-proved fns also skip overflow/div checks"); sp.add_argument("--wasm", action="store_true")
     sp.add_argument("--zipapp", action="store_true")
     sp.add_argument("--lib", action="store_true")
     sp.add_argument("--threaded", action="store_true",
@@ -1080,6 +1280,8 @@ def build_parser():
     sp.add_argument("--verify", action="store_true",
                     help="Tier-0 check the patched program before writing (NDJSON diag + exit 1, file untouched, on error)")
     sp.set_defaults(fn=cmd_patch)
+    sp = sub.add_parser("tools", parents=[common]); sp.add_argument("target", nargs="?"); sp.add_argument("--format", default="mcp", choices=["mcp", "openai", "anthropic", "jsonschema"], help="export @tool fns for an agent SDK"); sp.set_defaults(fn=cmd_tools)
+    sp = sub.add_parser("mutate", parents=[common]); sp.add_argument("symbol", nargs="?"); sp.add_argument("target", nargs="?"); sp.add_argument("--max-mutants", type=int, default=20); sp.set_defaults(fn=cmd_mutate)
     sp = sub.add_parser("bindgen", parents=[common])
     sp.add_argument("header"); sp.add_argument("-o", "--out")
     sp.set_defaults(fn=cmd_bindgen)

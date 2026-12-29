@@ -308,4 +308,12 @@ def format_file(f: FileAST) -> str:
 
 def format_source(src: str, module: str = "main") -> str:
     from .parser import parse_source
-    return format_file(parse_source(src, module))
+    # Preserve a shebang line so `#!/usr/bin/env rift run` scripts stay
+    # directly executable after formatting.
+    prefix = ""
+    if src.startswith("#!"):
+        nl = src.find("\n")
+        if nl == -1:
+            return src if src.endswith("\n") else src + "\n"
+        prefix, src = src[:nl + 1], src[nl + 1:]
+    return prefix + format_file(parse_source(src, module))
