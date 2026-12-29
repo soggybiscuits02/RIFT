@@ -7,6 +7,13 @@ name = "rift-core"
 version = "0.1.0"
 
 [[package]]
+name = "rift-rir"
+version = "0.1.0"
+dependencies = [
+ "rift-core",
+]
+
+[[package]]
 name = "riftd"
 version = "0.1.0"
 dependencies = [

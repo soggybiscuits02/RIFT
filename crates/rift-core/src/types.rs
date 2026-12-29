@@ -1012,6 +1012,19 @@ impl Checker {
     }
 
     // ------------------------------------------------------------ entry
+    /// Slot mode recorded for a parameter of `sym` (RIR lowering).
+    pub fn slot_mode_of(&self, sym: &str, param: &str) -> Option<String> {
+        self.slot_modes
+            .get(sym)
+            .and_then(|m| m.get(param))
+            .cloned()
+    }
+
+    /// Recorded Mutex construction level for a span start (RIR).
+    pub fn mutex_level_of(&self, start: u32) -> i64 {
+        self.mutex_levels.get(&start).copied().unwrap_or(0) as i64
+    }
+
     pub fn check_program(&mut self) -> Vec<Diagnostic> {
         self.register_refined();
         let modules = self.prog.modules.clone();
