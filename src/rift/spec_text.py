@@ -46,7 +46,7 @@ TESTS:  test "name": body      prop "name"(x: u64): body (fuzz+shrink; req filte
         verify "name": body   (bounded exploration over seeded rand/clock trajectories;
                                par bodies also DFS-explore scheduler interleavings ->
                                failure NDJSON carries shrunk "schedule" + "trace":"race.rlog")
-ATTRS:  @tool (pub fn -> MCP tool)  @verify (Tier-2 SMT)  @total(dec x) termination variant
+ATTRS:  @tool (pub fn -> MCP tool)  @verify (Tier-2 SMT)  @total(dec x) termination variant (Tier-2: self-calls + whiles must decrease dec x, or increase a counter to its bound; E221 counterexample; proved @total fns skip fuel/depth metering in native builds)
         @derive(Eq, Hash, Json, Cli) on structs -> Type__eq/hash/to_json/from_json/to_cli/from_cli
         methods a.eq(b) a.hash() a.to_json() a.to_cli() + static Type.from_json(s) Type.from_cli(args); Cli tokens: --field value (None on bad input)
         @dep("std/http@1") single-file scripting directive
@@ -69,9 +69,11 @@ ERRORS: E001-E099 lex/parse/stale-hash (E090 patch) | E100-E199 type/refine/own 
         E150 lock-order, E151 par-disjointness, E167 await-shape)
         E200-E299 effect/taint/contract (E201 effect, E210 secret) | E900-E999 runtime (E901 fuel,
         E902 mem, E903 cap-denied, E904 io-fail, E905 mock-miss)
-PROVE: @verify (QF_LIA) / @verify(bv) (QF_BV exact 64-bit) via `rift check --prove`: ens/assert/index/overflow/divzero obligations checked individually (2s timeout); sat -> E230 with counterexample model, unknown -> E232. Lengths modelled with len__x vars (push +1, pop -1 guarded, xs.slice(lo,hi) clamped). old(e) in ens = pre-call snapshot (shallow copy); E168 outside ens.
-CLI: rift init|check|run|build|test|sandbox|fmt|map|slice|patch|record|replay|mcp|spec|eval|migrate|import-py|import-ts
-DEV-MCP: rift dev-mcp [target] exposes tools rift_map, rift_slice, rift_patch (verify-first: Tier-0 checked in memory, written only when clean; NDJSON diagnostics otherwise), rift_check, rift_test over MCP stdio; `rift daemon <socket> [target]` serves the same handlers warm (~1ms/call).
+PROVE: @verify (QF_LIA) / @verify(bv) (QF_BV exact 64-bit) via `rift check --prove`: ens/assert/index/overflow/divzero obligations checked individually (2s timeout); sat -> E230 with counterexample model, unknown -> E232. Lengths modelled with len__x vars (push +1, pop -1 guarded, xs.slice(lo,hi) clamped). old(e) in ens = pre-call snapshot (shallow copy); E168 outside ens. @total adds termination obligations (kind=termination, E221) + panic-freedom on the modelled subset.
+BUILD: rift build --release = -O3 + no fuel/depth metering (production profile; traps E901/E163 do not fire); Tier-2-proved @verify/@total fns additionally skip overflow/div checks in native code. Tail-recursive scalar fns become loops under --release/@total (TCO).
+FIX/MUTATE/TOOLS: `rift check --fix [--dry-run]` applies safe E201 effect-tag insertions + fmt then re-checks; `rift mutate <symbol> [target]` reports only surviving mutants; `rift tools --format=mcp|openai|anthropic|jsonschema` exports @tool fns. Shebang scripts: first line `#!/usr/bin/env rift run` is preserved by fmt and ignored by the lexer.
+CLI: rift init|check|run|build|test|sandbox|fmt|map|slice|patch|record|replay|mcp|spec|eval|migrate|import-py|import-ts|bindgen|tools|mutate|dev-mcp|daemon
+DEV-MCP: rift dev-mcp [target] exposes tools rift_map, rift_slice, rift_patch (verify-first: Tier-0 checked in memory, written only when clean, auto_fix applies safe E201 fixes first; NDJSON diagnostics otherwise), rift_check (auto_fix), rift_test, rift_mutate over MCP stdio; `rift daemon <socket> [target]` serves the same handlers warm (~1ms/call).
         --agent (or RIFT_AGENT=1): single-line NDJSON diagnostics with loc/sym/have/need/fix.
         --fuel=N --mem=BYTES --sandbox --allow=fs:PATH / --allow=net:HOST --seed=N
 ENTRY: fn main() !IO: ...   run via `rift run main.rf`. Manifest rift.rf is valid RIFT (app:/target:/caps: as let-less key lines are roadmap; v0.1 uses rift.rf as a normal .rf file that is checked).

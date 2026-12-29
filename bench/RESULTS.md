@@ -5,9 +5,10 @@ Best of 5 runs, wall-clock including process start.
 
 | backend | time (ms) | output |
 |---|---:|---|
-| interpreter (`rift run`) | 10993.8 | `531330` |
-| native (RIR -> C -> gcc -O2) | 5.6 | `531330` |
-| WASI under Node (preview1) | 38.0 | `531330` |
+| interpreter (`rift run`) | 10184.4 | `531330` |
+| native (RIR -> C -> gcc -O2) | 5.7 | `531330` |
+| native release (`rift build --release`, -O3, no metering) | 1.0 | `531330` |
+| WASI under Node (preview1) | 37.2 | `531330` |
 
 Overflow program traps identically on the interpreter: `ERROR E152 integer overflow (at overflow::main)`
 (cross-backend tests assert the native/WASI trap lines match byte-for-byte).
@@ -25,9 +26,9 @@ token-cost proxy (approx tokens = chars / 4).
 
 | metric | best wall time (ms) |
 |---|---:|
-| edit -> NDJSON diagnosis (`patch --verify --agent`, bad edit) | 73.4 |
-| `rift run examples/hello.rf` (startup+run) | 72.6 |
-| `rift sandbox examples/hello.rf` (startup+run) | 72.8 |
+| edit -> NDJSON diagnosis (`patch --verify --agent`, bad edit) | 70.9 |
+| `rift run examples/hello.rf` (startup+run) | 62.1 |
+| `rift sandbox examples/hello.rf` (startup+run) | 73.3 |
 
 ## Agent eval (tooling differential, v3)
 

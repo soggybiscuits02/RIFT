@@ -258,9 +258,14 @@ class _State:
 class _SymExec:
     """Symbolic execution of one @verify fn into obligations."""
 
-    def __init__(self, decl, bv):
+    def __init__(self, decl, bv, total_mode=False):
         self.decl = decl
         self.bv = bv
+        # total_mode (@total panic-freedom): plain user calls return a
+        # fresh unconstrained value instead of counting unsupported, so
+        # recursive fns can still get overflow/div obligations for
+        # their own argument expressions. @verify keeps old behaviour.
+        self.total_mode = total_mode
         self.declares = []
         self.entry_asserts = []     # len >= 0, narrow ranges, old equalities
         self.req_asserts = []
@@ -390,10 +395,17 @@ class _SymExec:
                 goal = f"(= {hi} {_lit(0, True)})"
             fix = "guard against 64-bit overflow (see E152)"
         else:
-            goal = f"(and (>= {result} {I64_MIN}) (<= {result} {I64_MAX}))"
-            fix = "guard against i64 overflow (see E152)"
+            if signed:
+                goal = f"(and (>= {result} {I64_MIN}) (<= {result} {I64_MAX}))"
+                fix = "guard against i64 overflow (see E152)"
+            elif op == "-":
+                goal = f"(>= {result} 0)"
+                fix = "guard against u64 underflow (see E152)"
+            else:
+                goal = f"(and (>= {result} 0) (<= {result} {U64_MASK}))"
+                fix = "guard against u64 overflow (see E152)"
         self._obligation("overflow", expr, goal, path,
-                         f"arithmetic '{op}' may overflow i64", {"ins": fix})
+                         f"arithmetic '{op}' may overflow", {"ins": fix})
 
     def tx(self, expr, st, path):
         """Translate a scalar expr -> (smt, is_bool, signed)."""
@@ -536,6 +548,10 @@ class _SymExec:
     def _tx_call(self, expr, st, path):
         callee = expr.a
         if callee is None or callee.kind != "field":
+            if self.total_mode and callee is not None and callee.kind == "var":
+                for a in expr.items or []:
+                    self.tx(a, st, path)
+                return self.fresh("call"), False, False
             raise _Unsupported("call")
         method = callee.value
         if method == "len":
@@ -724,11 +740,15 @@ class _SymExec:
         if t_flow == "ret" and then_ret:
             st.pending.append((cond,) + tuple(then_ret))
             self._wrap_pending(else_st, f"(not {cond})")
+            # statements after the if only run on the else path:
+            # thread that condition into their obligation paths.
+            path.append(f"(not {cond})")
             self._adopt(st, else_st)
             return "fall"
         if e_flow == "ret" and else_ret:
             st.pending.append((f"(not {cond})",) + tuple(else_ret))
             self._wrap_pending(then_st, cond)
+            path.append(cond)
             self._adopt(st, then_st)
             return "fall"
         # both fall through: merge states with ite on differing values
@@ -815,9 +835,9 @@ def _expr_text(expr):
         return expr.kind
 
 
-def run_symexec(decl, bv):
+def run_symexec(decl, bv, total_mode=False):
     """Build obligations for one fn. Returns the populated _SymExec."""
-    sx = _SymExec(decl, bv)
+    sx = _SymExec(decl, bv, total_mode=total_mode)
     st = _State()
     st._ret = None
     st._poisoned = False
@@ -1048,6 +1068,375 @@ def emit_for_fn(prog, qname):
             "decl": decl, "sx": sx, "bv": bv}
 
 
+
+# --------------------------------------------------------------- @total
+def _total_dec(attr):
+    """Measure name from @total(dec n), @total(dec=n) or @total(n)."""
+    args = list(getattr(attr, "args", []) or [])
+    if "dec" in args:
+        i = args.index("dec") + 1
+        while i < len(args) and args[i] == "=":
+            i += 1
+        return args[i] if i < len(args) else None
+    if len(args) == 1:
+        return args[0]
+    return None
+
+
+def _walk_nodes(obj):
+    if isinstance(obj, (list, tuple)):
+        for x in obj:
+            yield from _walk_nodes(x)
+    elif isinstance(obj, dict):
+        for x in obj.values():
+            yield from _walk_nodes(x)
+    elif hasattr(obj, "__dict__"):
+        yield obj
+        for x in vars(obj).values():
+            yield from _walk_nodes(x)
+
+
+def _call_name(expr):
+    callee = getattr(expr, "a", None)
+    if callee is not None and getattr(callee, "kind", "") == "var":
+        return callee.value
+    return None
+
+
+def _self_calls(obj, name):
+    return [n for n in _walk_nodes(obj)
+            if getattr(n, "kind", "") == "call" and _call_name(n) == name]
+
+
+def _assigned_names(obj):
+    names = set()
+    for n in _walk_nodes(obj):
+        if getattr(n, "kind", "") == "let":
+            names.add(n.name)
+        elif getattr(n, "kind", "") == "assign" and getattr(n, "target", None) is not None \
+                and n.target.kind == "var":
+            names.add(n.target.value)
+        elif getattr(n, "kind", "") == "for":
+            names.add(n.var)
+    return names
+
+
+def _in_mutual_cycle(prog, decl):
+    graph = {}
+    for sig in prog.fns.values():
+        d = sig.decl
+        if d is None:
+            continue
+        graph[d.name] = {_call_name(n) for n in _walk_nodes(d.body)
+                         if getattr(n, "kind", "") == "call" and _call_name(n)}
+    start = decl.name
+    # direct self-edges are fine; mutual = a path start -> ... -> start
+    # through at least one other function.
+    seen = set()
+    stack = [c for c in graph.get(start, ()) if c != start]
+    while stack:
+        cur = stack.pop()
+        if cur in seen:
+            continue
+        seen.add(cur)
+        for nxt in graph.get(cur, ()):
+            if nxt == start:
+                return True
+            if nxt != cur:
+                stack.append(nxt)
+    return False
+
+
+def _ascending_bound(cond, dec_name, after_expr):
+    """`i < n` / `n > i` with body `i = i + k` (k>0): bound expr or None."""
+    if cond is None or getattr(cond, "kind", "") != "binop":
+        return None
+    bound = None
+    if cond.value in ("<", "<=") and getattr(cond.a, "kind", "") == "var" \
+            and cond.a.value == dec_name:
+        bound = cond.b
+    elif cond.value in (">", ">=") and getattr(cond.b, "kind", "") == "var" \
+            and cond.b.value == dec_name:
+        bound = cond.a
+    if bound is None or after_expr is None or after_expr.kind != "binop" \
+            or after_expr.value != "+":
+        return None
+    for side, other in ((after_expr.a, after_expr.b), (after_expr.b, after_expr.a)):
+        if side.kind == "var" and side.value == dec_name \
+                and other.kind == "int" and int(other.value) > 0:
+            return bound
+    return None
+
+
+def check_total_termination(prog, decl, dec_name):
+    """Prove @total termination: every direct self-call strictly
+    decreases `dec_name` (>= 0 preserved), and every while loop either
+    decreases it or increases a counter toward a fixed bound.
+    Mutual recursion and calls/loops the walker cannot model are
+    counted unsupported (never silently proved)."""
+    out = {"obligations": [], "unsupported": 0, "issues": [], "queries": [],
+           "status": "skipped"}
+    sx = _SymExec(decl, False)
+    st = _State()
+    st._ret = None
+    st._poisoned = False
+    for p in decl.params:
+        sx.declare_param(p)
+        meta = sx.param_meta[p.name]
+        if meta["kind"] == "int":
+            st.scalar[p.name] = (p.name, False, meta["signed"])
+        elif meta["kind"] == "bool":
+            st.scalar[p.name] = (p.name, True, False)
+        elif meta["kind"] == "len":
+            ln = f"len__{p.name}"
+            sx.declares.append(f"(declare-const {ln} Int)")
+            sx.entry_asserts.append(f"(>= {ln} 0)")
+            gid = sx.new_group(st, ln)
+            st.group_of[p.name] = gid
+    dec_meta = sx.param_meta.get(dec_name)
+    dec_index = next((i for i, p in enumerate(decl.params) if p.name == dec_name), None)
+    if dec_meta is None or dec_meta["kind"] not in ("int", "len"):
+        # a local counter (mut i = 0; while i < n: i = i + 1) is a valid
+        # loop measure; recursion measures must be parameters (the
+        # after-value comes from the call argument).
+        is_local = dec_index is None and any(
+            getattr(n, "kind", "") == "let" and getattr(n, "name", "") == dec_name
+            for n in _walk_nodes(decl.body))
+        if is_local:
+            dec_meta = {"kind": "local", "signed": False}
+        else:
+            out["issues"].append(
+                f"E220: @total dec '{dec_name}' must name an int/list parameter "
+                f"or a local counter variable")
+            out["status"] = "failed"
+            return out
+    for r in decl.reqs:
+        try:
+            v, isb, _sg = sx.tx(r, st, [])
+            if not isb:
+                raise _Unsupported("req non-bool")
+            sx.req_asserts.append(v)
+        except _Unsupported:
+            out["unsupported"] += 1
+    if _in_mutual_cycle(prog, decl):
+        out["unsupported"] += 1
+        out["issues"].append(
+            "E221: @total does not support mutual recursion (direct self-calls only)")
+
+    def measure(state):
+        if dec_meta["kind"] == "len":
+            gid = state.group_of.get(dec_name)
+            if gid is None:
+                raise _Unsupported(f"no len for {dec_name}")
+            return state.group_len[gid]
+        hit = state.scalar.get(dec_name)
+        if hit is None:
+            raise _Unsupported(f"untracked measure {dec_name}")
+        return hit[0]
+
+    def solve_goal(goal, line, msg, path):
+        text = _query_text(sx, sx.entry_asserts + sx.req_asserts + list(path),
+                           f"(not {goal})")
+        out["queries"].append(text)
+        status, model = solve_query(text)
+        entry = {"kind": "termination", "line": line, "msg": msg, "status": status}
+        if status == "refuted":
+            entry["counterexample"] = _counterexample(model, sx, False)
+        out["obligations"].append(entry)
+
+    def check_call(call, state, path):
+        if dec_index is None:
+            # local measure: the recursive after-value cannot be read
+            # from the call arguments without a parameter measure.
+            out["unsupported"] += 1
+            return
+        if dec_index >= len(call.items or []):
+            out["unsupported"] += 1
+            return
+        arg = call.items[dec_index]
+        try:
+            before = measure(state)
+            if dec_meta["kind"] == "len":
+                after = sx.tx_len(arg, state, path)
+            else:
+                after = sx.tx(arg, state, path)[0]
+        except _Unsupported:
+            out["unsupported"] += 1
+            return
+        goal = f"(and (>= {before} 0) (>= {after} 0) (< {after} {before}))"
+        solve_goal(goal, call.span.line if call.span else 0,
+                   f"@total: recursive call must strictly decrease dec {dec_name} "
+                   f"and keep it >= 0", path)
+
+    def poison(state, names):
+        for nm in names:
+            state.scalar.pop(nm, None)
+            state.group_of.pop(nm, None)
+
+    def _block_returns(stmts):
+        for s in stmts or []:
+            if s.kind == "ret":
+                return True
+            if s.kind == "if" and s.els and _block_returns(s.then) and _block_returns(s.els):
+                return True
+        return False
+
+    def _adopt_into(state, src):
+        state.scalar = dict(src.scalar)
+        state.group_of = dict(src.group_of)
+        state.group_len = dict(src.group_len)
+        state.group_ver = dict(src.group_ver)
+
+    def walk(stmts, state, path):
+        for stmt in stmts or []:
+            k = stmt.kind
+            if k == "let":
+                try:
+                    sx._assign_value(stmt.name, stmt.expr, state, path)
+                except _Unsupported:
+                    out["unsupported"] += 1
+                    poison(state, {stmt.name})
+            elif k == "assign" and stmt.target is not None and stmt.target.kind == "var":
+                try:
+                    sx._assign_value(stmt.target.value, stmt.expr, state, path)
+                except _Unsupported:
+                    out["unsupported"] += 1
+                    poison(state, {stmt.target.value})
+            elif k in ("ret", "expr", "assert"):
+                for c in _self_calls(stmt.expr, decl.name):
+                    check_call(c, state, path)
+            elif k == "if":
+                try:
+                    cond, isb, _sg = sx.tx(stmt.cond, state, path)
+                    if not isb:
+                        raise _Unsupported("if non-bool")
+                except _Unsupported:
+                    out["unsupported"] += 1
+                    continue
+                then_st, else_st = state.copy(), state.copy()
+                walk(stmt.then, then_st, path + [cond])
+                walk(stmt.els, else_st, path + [f"(not {cond})"])
+                then_ret = _block_returns(stmt.then)
+                else_ret = _block_returns(stmt.els) if stmt.els else False
+                if then_ret and else_ret:
+                    return
+                if then_ret:
+                    _adopt_into(state, else_st)
+                    path = path + [f"(not {cond})"]
+                    continue
+                if else_ret:
+                    _adopt_into(state, then_st)
+                    path = path + [cond]
+                    continue
+                for nm in list(state.scalar):
+                    if then_st.scalar.get(nm) != else_st.scalar.get(nm):
+                        state.scalar.pop(nm, None)
+                for nm in list(state.group_of):
+                    if then_st.group_of.get(nm) != else_st.group_of.get(nm):
+                        state.group_of.pop(nm, None)
+            elif k == "while":
+                _check_loop(stmt, state, path)
+            elif k in ("for", "match", "with"):
+                if _self_calls(stmt, decl.name):
+                    out["unsupported"] += 1
+                poison(state, _assigned_names(stmt))
+            else:
+                if _self_calls(stmt, decl.name):
+                    out["unsupported"] += 1
+
+    def _check_loop(stmt, state, path):
+        if _self_calls(stmt.then, decl.name):
+            out["unsupported"] += 1
+            poison(state, _assigned_names(stmt.then))
+            return
+        try:
+            cond, isb, _sg = sx.tx(stmt.cond, state, path)
+            if not isb:
+                raise _Unsupported("while non-bool")
+            before = measure(state)
+        except _Unsupported:
+            out["unsupported"] += 1
+            poison(state, _assigned_names(stmt.then))
+            return
+        lst = state.copy()
+        after_expr = None
+        assigned_dec = False
+        ok = True
+        for s in stmt.then or []:
+            if s.kind == "assign" and s.target is not None and s.target.kind == "var":
+                try:
+                    sx._assign_value(s.target.value, s.expr, lst, path + [cond])
+                except _Unsupported:
+                    out["unsupported"] += 1
+                    ok = False
+                    break
+                if s.target.value == dec_name:
+                    assigned_dec = True
+                    after_expr = s.expr
+            elif s.kind == "let":
+                try:
+                    sx._assign_value(s.name, s.expr, lst, path + [cond])
+                except _Unsupported:
+                    out["unsupported"] += 1
+                    ok = False
+                    break
+            elif dec_name in _assigned_names(s):
+                out["unsupported"] += 1
+                ok = False
+                break
+        if ok:
+            try:
+                after = measure(lst)
+            except _Unsupported:
+                out["unsupported"] += 1
+                ok = False
+        if ok:
+            bound_expr = _ascending_bound(stmt.cond, dec_name, after_expr) \
+                if dec_meta["kind"] in ("int", "local") else None
+            line = stmt.span.line if stmt.span else 0
+            if bound_expr is not None:
+                try:
+                    bound = sx.tx(bound_expr, state, path)[0]
+                    goal = (f"(and (> {after} {before}) (>= (- {bound} {after}) 0) "
+                            f"(< (- {bound} {after}) (- {bound} {before})))")
+                    solve_goal(goal, line,
+                               f"@total: loop counter {dec_name} must increase "
+                               f"toward its bound every iteration", path + [cond])
+                except _Unsupported:
+                    out["unsupported"] += 1
+            elif dec_meta["kind"] in ("int", "local") and not assigned_dec:
+                out["unsupported"] += 1
+            else:
+                goal = f"(and (>= {before} 0) (>= {after} 0) (< {after} {before}))"
+                solve_goal(goal, line,
+                           f"@total: while loop must strictly decrease dec "
+                           f"{dec_name} every iteration", path + [cond])
+        poison(state, _assigned_names(stmt.then))
+
+    walk(decl.body, st, [])
+    kinds = {o["status"] for o in out["obligations"]}
+    if out["issues"]:
+        out["status"] = "failed"
+    elif "refuted" in kinds:
+        out["status"] = "refuted"
+    elif "solver-missing" in kinds:
+        out["status"] = "solver-missing"
+    elif "unknown" in kinds:
+        out["status"] = "unknown"
+    elif out["unsupported"]:
+        out["status"] = "unsupported"
+    else:
+        out["status"] = "proved"
+    return out
+
+def proven_results(prog):
+    """Tier-2 results for @verify/@total fns, or [] when no solver is
+    available (callers then simply get no proof-driven elision)."""
+    if not solver_available():
+        return []
+    return prove_program(prog, only_marked=True)
+
+
 def prove_program(prog, only_marked=True):
     results = []
     for qname, sig in sorted(prog.fns.items()):
@@ -1060,24 +1449,35 @@ def prove_program(prog, only_marked=True):
         if only_marked and not (is_verify or is_total):
             continue
         issues = []
+        term_info = None
         if is_total:
-            dec_args = attrs["total"].args
-            if "dec" not in dec_args and not dec_args:
+            dec_name = _total_dec(attrs["total"])
+            if not dec_name:
                 issues.append("E220: @total without decreasing variant (dec ...)")
+            else:
+                term_info = check_total_termination(prog, decl, dec_name)
+                issues.extend(term_info["issues"])
         entry = {"symbol": qname, "status": "skipped", "obligations": 0,
                  "unsupported": 0, "has_goal": False, "issues": issues,
-                 "smt": "", "detail": [], "mode": "int"}
-        if is_verify:
-            bv = "bv" in attrs["verify"].args
-            sx = run_symexec(decl, bv)
+                 "smt": "", "detail": [], "mode": "int",
+                 "total": term_info["status"] if term_info else "skipped",
+                 "term_obligations": len(term_info["obligations"]) if term_info else 0}
+        if is_verify or is_total:
+            bv = bool(is_verify and "bv" in attrs["verify"].args)
+            sx = run_symexec(decl, bv, total_mode=bool(is_total))
             entry["mode"] = "bv" if bv else "int"
             entry["smt"] = _script_text(sx)
-            entry["unsupported"] = sx.unsupported
+            if term_info and term_info["queries"]:
+                entry["smt"] += "\n;; @total termination\n" + "\n".join(term_info["queries"])
+            unsupported = sx.unsupported + (term_info["unsupported"] if term_info else 0)
+            entry["unsupported"] = unsupported
             entry["has_goal"] = any(o["kind"] == "ens" for o in sx.obligations)
             detail = _solve_obligations(sx, bv)
+            if term_info:
+                detail = list(term_info["obligations"]) + detail
             entry["detail"] = detail
             entry["obligations"] = len(detail)
-            entry["status"] = _aggregate(detail, sx.unsupported)
+            entry["status"] = _aggregate(detail, unsupported)
             if issues:
                 entry["status"] = "failed"
         elif issues:

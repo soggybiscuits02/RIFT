@@ -115,7 +115,13 @@ re-slicing after a failed patch.
 9. **Tier-2 zero-config.** `prove` must work via `import z3` when no
    solver binary is on PATH. Unknown → `E232`, never silence;
    `sat` → `E230` with counterexample (`<param>_len` for lists).
-10. **Contracts.** Interp enforces `req`/`ens`/`old()` authoritatively;
+10. **`--release` is a deliberate parity exception.** Release native
+    builds skip fuel/depth metering and turn tail-recursive scalar
+    fns into loops (TCO); Tier-2-proved fns also skip overflow/div
+    checks. Everything else — and all arithmetic traps in unproved
+    code — stays bit-identical. Never extend elision beyond
+    `proven`/`total_fns` sets computed from real solver results.
+11. **Contracts.** Interp enforces `req`/`ens`/`old()` authoritatively;
     native lowering (E171/E172) covers straight-line contract exprs
     on regular fns. Expanding native coverage requires parity tests;
     `async` + branching contract exprs stay interp-enforced until then.
@@ -132,6 +138,7 @@ re-slicing after a failed patch.
 | E171/E172 | Contract violations (req/ens) |
 | E180s | `@derive` |
 | E201/E210 | Missing effect / secret flow |
+| E220/E221 | `@total` missing variant / termination refuted |
 | E230/E232 | Tier-2 counterexample / unknown |
 | E300 | Codegen unsupported |
 | E901–E905 | Runtime: fuel, memory, capability denied, FFI-requires-native, mock miss |

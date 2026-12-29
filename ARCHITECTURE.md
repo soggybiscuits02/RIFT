@@ -149,8 +149,10 @@ and edit-to-diagnosis latency via `rift patch --verify --agent`
    length/slice axioms + `@verify(bv)` QF_BV overflow obligations,
    `E230` counterexamples, `E232` timeouts, `old()` snapshots);
    remaining: full functional translation (loop invariants,
-   interprocedural summaries, array contents), `@total` variant
-   proofs.
+   interprocedural summaries, array contents). `@total(dec x)`
+   termination landing: direct self-calls must decrease the measure,
+   whiles decrease it or raise a counter to a fixed bound (`E221`
+   counterexamples); mutual recursion is unsupported, loudly.
 4. Threaded native `par` — **landed** (`--threaded`, native only):
    cgen extracts each par branch's block range into its own C
    function run on a pthread (`pthread_create`/`pthread_join`),

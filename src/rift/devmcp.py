@@ -44,15 +44,23 @@ def dev_tools():
              "verify": {"type": "boolean", "default": True, "description": "Legacy: true->verify_mode=check"},
              "verify_mode": {"type": "string", "enum": ["check", "test", "prove", "none"], "default": "check"},
              "include_slice": {"type": "boolean", "default": False},
+             "auto_fix": {"type": "boolean", "default": False, "description": "Apply safe checker fixes (E201 effect tags) to the replacement before verifying; write only if the fixed text checks clean"},
              "expect_hash": {**s, "description": "Optional stale-edit guard (E090 on mismatch)"},
              "target": s},
              "required": ["symbol", "replacement"]}},
         {"name": "rift_check",
-         "description": "Parse + Tier-0 check; returns NDJSON-shaped diagnostics. With include_slice=true and symbol set, failures include that symbol's slice.",
+         "description": "Parse + Tier-0 check; returns NDJSON-shaped diagnostics. With auto_fix=true, applies safe checker fixes (E201 effect tags) + fmt, writes, and re-checks (applied count + remaining diagnostics in the result). With include_slice=true and symbol set, failures include that symbol's slice.",
          "inputSchema": {"type": "object", "properties": {
              "target": s, "symbol": s,
+             "auto_fix": {"type": "boolean", "default": False},
              "include_slice": {"type": "boolean", "default": False}},
              "required": []}},
+        {"name": "rift_mutate",
+         "description": "Mutation-test one symbol: generates operator/int-literal mutants of its AST, runs the program tests/props (plus the fn's own contracts as oracle) against each, and returns only surviving mutants (boundaries tests miss).",
+         "inputSchema": {"type": "object", "properties": {
+             "symbol": s, "target": s,
+             "max_mutants": {"type": "integer", "default": 20}},
+             "required": ["symbol"]}},
         {"name": "rift_test",
          "description": "Run test/prop/verify suites; returns summary + failures (with schedules for races).",
          "inputSchema": {"type": "object", "properties": {
@@ -137,6 +145,7 @@ class DevMcp:
             "rift_slice": self._slice,
             "rift_patch": self._patch,
             "rift_check": self._check,
+            "rift_mutate": self._mutate,
             "rift_test": self._test,
         }.get(name)
         if handler is None:
@@ -176,6 +185,7 @@ class DevMcp:
             return {"ok": False, "error": f"bad verify_mode '{mode}'"}
         include_slice = bool(args.get("include_slice"))
         verify = mode != "none"
+        auto_fixed = 0
 
         def fail(payload):
             if include_slice:
@@ -219,6 +229,20 @@ class DevMcp:
                      "loc": f"{item.file}:{e.span.line}:{e.span.col}"}]})
             _prog, _chk = prepare_program({item.module: fast})
             vdiags = _chk.check_program()
+            if vdiags and args.get("auto_fix"):
+                from .cli import apply_safe_fixes
+                fixed_src, nfix = apply_safe_fixes(updated, vdiags)
+                if nfix:
+                    try:
+                        ffast = parse_source(fixed_src, item.module, item.file)
+                        _fp, _fc = prepare_program({item.module: ffast})
+                        fdiags = _fc.check_program()
+                    except (LexError, ParseError) as e:
+                        fdiags = [e]
+                    if not fdiags:
+                        updated = fixed_src
+                        auto_fixed = nfix
+                        vdiags = []
             if vdiags:
                 buf = io.StringIO()
                 with contextlib.redirect_stdout(buf):
@@ -229,6 +253,8 @@ class DevMcp:
             with open(item.abspath, "w", encoding="utf-8") as fh:
                 fh.write(updated)
         result = {"ok": True, "patched": symbol, "hash": new_hash, "diagnostics": []}
+        if auto_fixed:
+            result["auto_fixed"] = auto_fixed
         if mode == "test":
             t = self._test({"target": target, "filter": args.get("filter")})
             result["applied"] = True
@@ -258,7 +284,8 @@ class DevMcp:
                 detail = []
                 for ob in entry.get("detail", []):
                     if ob["status"] == "refuted":
-                        d = {"id": "E230", "kind": ob["kind"], "line": ob.get("line"),
+                        d = {"id": "E221" if ob.get("kind") == "termination" else "E230",
+                             "kind": ob["kind"], "line": ob.get("line"),
                              "msg": ob["msg"],
                              "counterexample": ob.get("counterexample") or {}}
                         if ob.get("fix"):
@@ -275,6 +302,8 @@ class DevMcp:
 
 
     def _check(self, args):
+        if args.get("auto_fix"):
+            return self._check_auto_fix(args)
         from .cli import load_program
         from .lexer import LexError
         from .parser import ParseError
@@ -305,6 +334,52 @@ class DevMcp:
         if diags and args.get("include_slice") and args.get("symbol"):
             self._maybe_slice(payload, args.get("symbol"), target)
         return payload
+
+    def _check_auto_fix(self, args):
+        from .cli import (apply_safe_fixes, discover_files, _group_diags_by_file)
+        from .cli import load_program
+        target = self._target(args)
+        try:
+            prog, checker, files, root, diags, filemap = load_program(target)
+        except Exception as e:
+            return {"ok": False, "diagnostics": [{"id": "E000", "msg": str(e)}]}
+        by_file = _group_diags_by_file(diags, filemap)
+        applied, changed = 0, []
+        for display, module, abspath, src in files:
+            if abspath is None:
+                continue
+            new_src, n = apply_safe_fixes(src, by_file.get(display, []))
+            if new_src != src:
+                applied += n if n else 1
+                changed.append(display)
+                with open(abspath, "w", encoding="utf-8") as fh:
+                    fh.write(new_src)
+        try:
+            _p, _c, _f, _r, rdiags, rmap = load_program(target)
+        except Exception as e:
+            return {"ok": False, "auto_fixed": applied, "files": changed,
+                    "diagnostics": [{"id": "E000", "msg": str(e)}]}
+        out = []
+        for d in rdiags:
+            try:
+                out.append(d.to_agent(rmap.get(d.sym.split("::")[0], "") if rmap else ""))
+            except Exception:
+                out.append({"id": d.id, "msg": d.msg})
+        payload = {"ok": not rdiags, "auto_fixed": applied,
+                   "files": changed, "diagnostics": out}
+        if rdiags and args.get("include_slice") and args.get("symbol"):
+            self._maybe_slice(payload, args.get("symbol"), target)
+        return payload
+
+    def _mutate(self, args):
+        from .mutate import run_mutation
+        try:
+            return run_mutation(self._target(args), args.get("symbol"),
+                                max_mutants=args.get("max_mutants") or 20)
+        except KeyError as e:
+            return {"ok": False, "id": "E091", "msg": str(e).strip("'")}
+        except ValueError as e:
+            return {"ok": False, "id": "E000", "msg": str(e)}
 
     def _test(self, args):
         from .cli import cmd_test

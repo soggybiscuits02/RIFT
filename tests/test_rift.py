@@ -1090,7 +1090,8 @@ test "add works":
                              "method": "tools/list"})["result"]["tools"]
                 self.assertEqual([t["name"] for t in tools],
                                  ["rift_map", "rift_impact", "rift_slice",
-                                  "rift_patch", "rift_check", "rift_test"])
+                                  "rift_patch", "rift_check", "rift_mutate",
+                                  "rift_test"])
                 r = call("rift_map", {}, 3)
                 self.assertIn("fn add(a: u64, b: u64)", r["content"][0]["text"])
                 r = call("rift_slice", {"symbol": "add"}, 4)
@@ -1769,6 +1770,193 @@ class TestGoldenOracle(unittest.TestCase):
         spec.loader.exec_module(mod)
         with open(mod.GOLDEN_PATH, encoding="utf-8") as fh:
             self.assertEqual(fh.read(), mod.render())
+
+
+class TestTotalTermination(unittest.TestCase):
+    """@total(dec x): Tier-2 termination obligations (E221)."""
+
+    def test_countdown_proved(self):
+        _solver_or_skip(self)
+        e = _prove_entry("""\
+@total(dec n)
+fn countdown(n: u64) -> u64:
+  if n == 0:
+    ret 0
+  ret countdown(n - 1)
+""", "::countdown")
+        self.assertEqual(e["total"], "proved", e["detail"])
+        self.assertEqual(e["status"], "proved", e["detail"])
+
+    def test_growing_recursion_refuted(self):
+        _solver_or_skip(self)
+        e = _prove_entry("""\
+@total(dec n)
+fn grow(n: u64) -> u64:
+  if n == 0:
+    ret 0
+  ret grow(n + 1)
+""", "::grow")
+        self.assertEqual(e["total"], "refuted", e["detail"])
+        term = [o for o in e["detail"] if o["kind"] == "termination"]
+        self.assertTrue(term and term[0]["status"] == "refuted")
+        self.assertIn("n", term[0].get("counterexample", {}))
+
+    def test_missing_dec_e220(self):
+        e = _prove_entry("""\
+@total
+fn f(n: u64) -> u64:
+  ret n
+""", "::f")
+        self.assertTrue(any("E220" in i for i in e["issues"]), e["issues"])
+        self.assertEqual(e["status"], "failed")
+
+    def test_ascending_counter_loop_proved(self):
+        _solver_or_skip(self)
+        e = _prove_entry("""\
+@total(dec i)
+fn count(n: u64) -> u64:
+  mut i: u64 = 0
+  mut s: u64 = 0
+  while i < n:
+    i = i + 1
+    s = s + 1
+  ret s
+""", "::count")
+        self.assertEqual(e["total"], "proved", e["detail"])
+
+    def test_no_progress_loop_not_proved(self):
+        _solver_or_skip(self)
+        e = _prove_entry("""\
+@total(dec i)
+fn spin(n: u64) -> u64:
+  mut i: u64 = 0
+  while i < n:
+    i = i
+  ret i
+""", "::spin")
+        self.assertNotEqual(e["total"], "proved", e["detail"])
+
+
+class TestMutate(unittest.TestCase):
+    """rift mutate: surviving mutants expose untested boundaries."""
+
+    SRC = """\
+fn grade(x: i64) -> str:
+  if x >= 50:
+    ret "pass"
+  ret "fail"
+
+test "grade at boundary passes":
+  assert grade(50) == "pass"
+"""
+
+    def test_surviving_boundary_mutant_reported(self):
+        from rift.mutate import run_mutation
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "app.rf")
+            with open(path, "w") as fh:
+                fh.write(self.SRC)
+            r = run_mutation(path, "grade", max_mutants=20)
+        self.assertEqual(r["symbol"], "app::grade")
+        ops = [(s["orig"], s["mut"]) for s in r["survived"]]
+        # 50 -> 49 survives: no test pins the fail side of the boundary.
+        self.assertIn(("50", "49"), ops)
+        # >= -> > is killed by the boundary test itself.
+        self.assertNotIn((">=", ">"), ops)
+        self.assertGreater(r["killed"], 0)
+
+    def test_weak_suite_all_boundary_mutants_survive(self):
+        from rift.mutate import run_mutation
+        src = self.SRC.replace('assert grade(50) == "pass"',
+                               'assert grade(75) == "pass"')
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "app.rf")
+            with open(path, "w") as fh:
+                fh.write(src)
+            r = run_mutation(path, "grade", max_mutants=20)
+        self.assertFalse(r["ok"])
+        self.assertTrue(any(s["op"] == ">=->>" for s in r["survived"]), r["survived"])
+
+
+class TestToolsExport(unittest.TestCase):
+    """rift tools --format=...: @tool fns for OpenAI/Anthropic SDKs."""
+
+    SRC = """\
+@tool
+pub fn add(a: i64, b: i64) -> i64:
+  ret a + b
+"""
+
+    def _tools(self, fmt):
+        import io as _io
+        import contextlib as _ctx
+        from rift.cli import cmd_tools
+        import types as _t
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "app.rf")
+            with open(path, "w") as fh:
+                fh.write(self.SRC)
+            ns = _t.SimpleNamespace(target=path, format=fmt, agent=False)
+            buf = _io.StringIO()
+            with _ctx.redirect_stdout(buf):
+                rc = cmd_tools(ns)
+            self.assertEqual(rc, 0)
+            return json.loads(buf.getvalue())
+
+    def test_openai_format(self):
+        out = self._tools("openai")
+        self.assertEqual(out[0]["type"], "function")
+        fn = out[0]["function"]
+        self.assertEqual(fn["name"], "add")
+        self.assertEqual(set(fn["parameters"]["properties"]), {"a", "b"})
+
+    def test_anthropic_format(self):
+        out = self._tools("anthropic")
+        self.assertEqual(out[0]["name"], "add")
+        self.assertIn("input_schema", out[0])
+
+    def test_mcp_format_default(self):
+        out = self._tools("mcp")
+        self.assertEqual(out["tools"][0]["name"], "add")
+
+
+class TestCheckFix(unittest.TestCase):
+    """rift check --fix: safe E201 insertions applied, then re-checked."""
+
+    def test_fix_applies_effect_tag(self):
+        from rift.cli import main as rift_cli_main
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "app.rf")
+            with open(path, "w") as fh:
+                fh.write('fn main():\n  print("hi")\n')
+            rc = rift_cli_main(["check", "--agent", "--fix", path])
+            self.assertEqual(rc, 0)
+            with open(path) as fh:
+                self.assertIn("fn main() !IO:", fh.read())
+
+    def test_fix_dry_run_does_not_write(self):
+        from rift.cli import main as rift_cli_main
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "app.rf")
+            original = 'fn main():\n  print("hi")\n'
+            with open(path, "w") as fh:
+                fh.write(original)
+            rc = rift_cli_main(["check", "--agent", "--fix", "--dry-run", path])
+            self.assertEqual(rc, 1)  # diag remains (not written)
+            with open(path) as fh:
+                self.assertEqual(fh.read(), original)
+
+
+class TestShebang(unittest.TestCase):
+    def test_fmt_preserves_shebang(self):
+        from rift.fmt import format_source
+        src = "#!/usr/bin/env rift run\nfn main() !IO:\n  print(1)\n"
+        out = format_source(src)
+        self.assertTrue(out.startswith("#!/usr/bin/env rift run\n"), out)
+
+    def test_shebang_program_runs(self):
+        _p, _c, diags = compile_src('#!/usr/bin/env rift run\nfn main() !IO:\n  print(7)\n')
+        self.assertEqual([d.id for d in diags], [])
 
 
 if __name__ == "__main__":

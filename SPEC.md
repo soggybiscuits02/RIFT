@@ -217,7 +217,7 @@ extern fn db_open(path: str, out: Ptr) -> i32 !Unsafe
 |---|---|---|---|
 | 0 | `rift check` | HM inference + interval/length lattice + effect/taint flow + `~T`/`own` rules | linear, no solver |
 | 1 | `rift test` | `prop` fuzzing from signatures + req filtering + delta-shrinking; `verify` bounded exploration over seeded trajectories; contract enforcement at every call boundary | bounded iterations |
-| 2 | `rift check --prove` | `@verify` (QF_LIA) / `@verify(bv)` (QF_BV, exact 64-bit) -> SMT-LIB2 via z3/bitwuzla/cvc5 binary or the `z3` Python package; `@total(dec …)` termination variant required (`E220`) | opt-in only |
+| 2 | `rift check --prove` | `@verify` (QF_LIA) / `@verify(bv)` (QF_BV, exact 64-bit) -> SMT-LIB2 via z3/bitwuzla/cvc5 binary or the `z3` Python package; `@total(dec x)` = termination (direct self-calls decrease `x`, whiles decrease `x` or raise a counter to its bound; `E221`) + panic-freedom on the modelled subset | opt-in only |
 
 Contracts are enforced at runtime on every call boundary when
 contracts are enabled (`run`/`test`/`mcp`): violated `req` is `E171`,
@@ -246,8 +246,8 @@ downgrade the fn status instead of being dropped.
 Codes: `E001–E099` lex/parse/stale-hash (`E090`), `E100–E199`
 type/refinement/ownership (`E112` bounds, `E121` immutable assign, `E168` `old()` misuse,
 `E140` borrow escape, `E141` use-after-move), `E200–E299`
-effect/taint/contract (`E201`, `E210`, `E220`, `E230` SMT
-counterexample, `E232` SMT unknown), `E900–E999` runtime
+effect/taint/contract (`E201`, `E210`, `E220` missing `@total` variant,
+`E221` termination refuted, `E230` SMT counterexample, `E232` SMT unknown), `E900–E999` runtime
 sandbox (`E901` fuel, `E902` mem, `E903` cap-denied, `E904` io-fail,
 `E905` mock-miss).
 
@@ -261,7 +261,10 @@ bindings; prop failures carry the shrunk minimal counterexample.
 One binary: `rift init|check|run|build|test|sandbox|fmt|map|slice|
 patch|record|replay|mcp|spec|eval|migrate|import-py|import-ts`.
 
-- `check [--prove] [--emit-smt]` — Tier-0 (+Tier-2 obligations).
+- `check [--prove] [--emit-smt] [--fix] [--dry-run]` — Tier-0 (+Tier-2
+  obligations). `--fix` applies only checker-guaranteed insertions
+  (`E201` effect tags) plus canonical fmt, writes, and re-checks;
+  unfixable diagnostics still fail loudly.
 - `run|record|replay|sandbox [--fuel=N] [--mem=BYTES] [--allow=fs:PATH] [--allow=net:HOST] [--seed=N] [--native] [--threaded] [--link-obj=FILE]... [--link=LIB]...`
   `--threaded` lowers `par` to real pthreads (native only, implies
   `--native` on `run`); combined with `--wasm`, `--trace`, `record`,
@@ -271,9 +274,20 @@ patch|record|replay|mcp|spec|eval|migrate|import-py|import-ts`.
 - `bindgen <header.h> [-o OUT]` — generate `extern fn` declarations
   from simple C prototypes (unsupported constructs → TODO comments).
 - `build [--release] [--wasm] [-o OUT] [--threaded] [--link-obj=FILE]... [--link=LIB]...`
-  — self-contained executable zipapp (native) or RIR component JSON
-  (`--wasm`). `--link-obj`/`--link` wire native objects/libraries
-  into `extern fn` calls (native only).
+  — native binary (`--wasm`: WASI module). `--release` is an opt-in
+  production profile: `-O3`, no fuel/depth metering (`E901`/`E163`
+  do not fire), tail-recursive scalar fns lowered to loops (TCO).
+  Tier-2-proved `@verify`/`@total` fns additionally skip overflow /
+  div-zero checks in native code (proofs make them unreachable);
+  unproved release code keeps every arithmetic trap. `--link-obj`/
+  `--link` wire native objects/libraries into `extern fn` calls
+  (native only).
+- `tools [--format=mcp|openai|anthropic|jsonschema]` — export `@tool`
+  fns as MCP tools or OpenAI/Anthropic tool schemas.
+- `mutate [symbol] [target] [--max-mutants=N]` — AST mutation testing:
+  operator/literal mutants of a symbol run against the test/prop
+  suites (plus the fn's own contracts as oracle); only surviving
+  mutants are reported.
 - `fmt [--check] [--stdout]` — canonical, idempotent.
 - `map` — ~signature skeleton. `slice <sym>` — self-contained buffer
   (target + transitive types + callee signatures). `patch <sym>

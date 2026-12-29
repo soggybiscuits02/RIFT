@@ -105,7 +105,9 @@ pip install .              # or install the `rift` console script
    (`E112` unproven bounds, `E201` missing effect, `E210` secret
    leak), Tier-1 shrinking prop-fuzz + bounded `verify`, Tier-2
    opt-in SMT for `@verify` (QF_LIA lengths/slices, `@verify(bv)`
-   exact 64-bit overflow proofs, `E230` counterexamples);
+   exact 64-bit overflow proofs, `E230` counterexamples) and
+   `@total(dec x)` termination proofs (`E221`); proved fns skip
+   redundant runtime checks in native code;
    `req`/`ens`/`old()` contracts are enforced identically on every
    backend, including threaded workers. No `'a`
    lifetimes: Perceus
@@ -121,7 +123,7 @@ pip install .              # or install the `rift` console script
 | Agent token economics | **Leads**: canonical form, `map`/`slice`/`patch`, NDJSON fixes — none of the three ship these |
 | Agent execution harness | **Leads**: `@tool` MCP, fuel/mem sandbox, `.rlog` replay built in |
 | Verification | Tier-0/1 working today; Tier-2 SMT opt-in (linear subset). Rattle's full proofs and Blood's model checker remain ahead on assurance depth |
-| Systems speed | Native (RIR -> C -> gcc) and WASI (zig cc) backends with locked cross-backend semantics and scalar-specialized codegen; bench/fib.rf best-of-5 incl. startup (2026-12-29 sandbox): interpreter 10993.8ms, native 5.6ms, WASI/Node 38.0ms (raw C ≈2ms). Rust/Blood still lead on raw native speed — see [bench/RESULTS.md](bench/RESULTS.md) |
+| Systems speed | Native (RIR -> C -> gcc) and WASI (zig cc) backends with locked cross-backend semantics, scalar-specialized codegen, and a `--release` profile (-O3, no metering, tail-call optimization); bench/fib.rf best-of-5 incl. startup (2026-12-29 sandbox): interpreter 10184.4ms, native 5.7ms, native `--release` 1.0ms (process-start floor), WASI/Node 37.2ms — see [bench/RESULTS.md](bench/RESULTS.md) |
 | Feedback latency | ~3ms check / ~2ms test measured; content cache hits on unchanged items |
 
 See SPEC.md §10 for the explicit v0.1 limitations list.
@@ -129,7 +131,7 @@ See SPEC.md §10 for the explicit v0.1 limitations list.
 ## CLI
 
 `rift init check run build test sandbox fmt map impact slice patch
-bindgen record replay mcp dev-mcp daemon spec eval migrate
+bindgen tools mutate record replay mcp dev-mcp daemon spec eval migrate
 import-py import-ts` — run
 `./rift spec --compact` for the agent-cheat-sheet, or
 `./rift <cmd> --help`.
@@ -137,14 +139,14 @@ import-py import-ts` — run
 ## Development
 
 ```sh
-python3 -m unittest discover -s tests   # 125 tests, ~10s
+python3 -m unittest discover -s tests   # 143 tests, ~12s
 python3 tests/export_golden.py --check  # golden oracle freshness (Track-2)
 python3 bench/bench.py                  # regenerate bench/RESULTS.md
 ```
 
 Layout: `src/rift/` (lexer, parser, checker, RIR, interpreter,
-runtime, store, fuzz, prove, mcp, devmcp, bindgen, ast_projection,
-cli), `examples/`, `tests/` (+ `tests/golden/` oracle), `bench/`.
+runtime, store, fuzz, prove, mcp, devmcp, bindgen, mutate,
+ast_projection, cli), `examples/`, `tests/` (+ `tests/golden/` oracle), `bench/`.
 Guide for coding agents working in this repo: [AGENTS.md](AGENTS.md).
 The Rust crate mapping and roadmap are in
 [ARCHITECTURE.md](ARCHITECTURE.md) / [RUST_PORT.md](RUST_PORT.md).
