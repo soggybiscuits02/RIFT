@@ -103,6 +103,7 @@ class FnDef:
     span: Span = ZERO
     kind: str = "fn"                     # fn | test | prop | verify
     title: str = ""                      # original test/prop/verify name
+    is_async: bool = False               # async fn -> Task[T] at call sites
 
 
 @dataclass

@@ -164,13 +164,16 @@ class Parser:
             return self.parse_enum_def(pub, attrs)
         if t.kind == "KwFn":
             return self.parse_fn_def(pub, attrs, "fn")
+        if t.kind == "Ident" and t.value == "async" and self.peek(1).kind == "KwFn":
+            self.next()
+            return self.parse_fn_def(pub, attrs, "fn", is_async=True)
         if t.kind in ("KwTest", "KwProp") or self.at_ident("verify"):
             kind = "test" if t.kind == "KwTest" else "prop" if t.kind == "KwProp" else "verify"
             return self.parse_test_def(pub, attrs, kind)
         raise ParseError("E011", f"expected top-level item, found {t.kind}", t.span)
 
     # -- fn / test -----------------------------------------------------
-    def parse_fn_def(self, pub, attrs, kind):
+    def parse_fn_def(self, pub, attrs, kind, is_async=False):
         sp = self.expect("KwFn").span
         name = self.expect("Ident", what="function name").value
         generics = []
@@ -203,7 +206,7 @@ class Parser:
         return FnDef(name=name, pub=pub, params=params, generics=generics,
                      ret=ret, effects=effects, effect_span_end=eff_end,
                      reqs=reqs, enss=enss, body=body, attrs=attrs,
-                     span=sp, kind=kind)
+                     span=sp, kind=kind, is_async=is_async)
 
     def parse_fn_body(self):
         """Block after ':' — leading req/ens lines are contracts."""
@@ -641,6 +644,10 @@ class Parser:
             self.next()
             inner = self.parse_unary()
             return Expr("unop", t.span, "!", a=inner)
+        if t.kind == "KwAwait":
+            self.next()
+            inner = self.parse_unary()
+            return Expr("await", t.span, None, a=inner)
         if t.kind == "Ident" and t.value == "not":
             self.next()
             inner = self.parse_unary()

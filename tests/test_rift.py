@@ -854,5 +854,200 @@ verify "shared list increments compose":
             self.assertIn("E170", r2.stderr)
 
 
+class TestAsync(unittest.TestCase):
+    """Stackless async: async fn -> Task[T] (RIR state machine +
+    poll), statement-position await in async fns, taskawait drive
+    loops elsewhere, .poll() -> T? (None while suspended)."""
+
+    LEAF = """\
+async fn leaf(x: u64) -> u64:
+  ret x + 1
+
+async fn relay(t: Task[u64]) -> u64:
+  let v = await t
+  ret v * 10
+"""
+
+    def test_await_basic(self):
+        src = self.LEAF + """\
+fn total() -> u64:
+  mut t = leaf(41)
+  ret await t
+"""
+        machine, _p, _f = machine_for(src)
+        self.assertEqual(machine.call("main::total", []), 42)
+
+    def test_poll_pending_then_ready(self):
+        src = self.LEAF + """\
+fn enc(b: bool) -> u64:
+  if b:
+    ret 1
+  ret 0
+
+fn total() -> u64:
+  mut t = relay(leaf(5))
+  let was_pending = t.poll() == None
+  let v = await t
+  let done_now = t.poll() == v
+  ret enc(was_pending) * 100 + enc(done_now) * 10 + v
+"""
+        machine, _p, _f = machine_for(src)
+        self.assertEqual(machine.call("main::total", []), 170)
+
+    def test_relay_chain_and_reawait(self):
+        src = self.LEAF + """\
+async fn twice(t: Task[u64]) -> u64:
+  let a = await t
+  let b = await t
+  ret a + b
+
+fn total() -> u64:
+  mut a = relay(relay(leaf(1)))
+  mut b = twice(leaf(5))
+  let x = await a
+  let y = await b
+  ret x + y
+"""
+        machine, _p, _f = machine_for(src)
+        self.assertEqual(machine.call("main::total", []), 212)
+
+    def test_await_in_while_async_and_plain_while(self):
+        src = """\
+async fn leaf(x: u64) -> u64:
+  ret x + 1
+
+async fn sum3(t: Task[u64]) -> u64:
+  mut acc = 0
+  mut i = 0
+  while i < 3:
+    let v = await t
+    acc = acc + v
+    i = i + 1
+  ret acc
+
+fn plain(x: u64) -> u64:
+  mut acc = 0
+  mut i = 0
+  while i < 3:
+    acc = acc + x
+    i = i + 1
+  ret acc
+
+fn total() -> u64:
+  mut t = sum3(leaf(10))
+  let a = await t
+  ret a + plain(11)
+"""
+        machine, _p, _f = machine_for(src)
+        self.assertEqual(machine.call("main::total", []), 66)
+
+    def test_await_shape_errors_e167(self):
+        src = """\
+async fn leaf(x: u64) -> u64:
+  ret x + 1
+
+async fn nested(t: Task[u64]) -> u64:
+  ret (await t) + 1
+
+async fn contracted(x: u64) -> u64:
+  req x > 0
+  ret x
+
+fn main() !IO:
+  print(await 42)
+"""
+        _p, _c, diags = compile_src(src)
+        e167 = [d for d in diags if d.id == "E167"]
+        self.assertGreaterEqual(len(e167), 3)
+
+    def test_await_effects_e201(self):
+        src = """\
+async fn writer(p: str) -> u64 !FS:
+  fs.write(p, "x")
+  ret 1
+
+fn total() -> u64:
+  mut t = writer("/tmp/x")
+  ret await t
+"""
+        _p, _c, diags = compile_src(src)
+        self.assertIn("E201", [d.id for d in diags])
+        # creating the task is effect-free; only the await requires !FS
+        self.assertEqual(len([d for d in diags if d.id == "E201"]), 1)
+
+    def test_par_awaited_tasks_run(self):
+        src = self.LEAF + """\
+fn total() -> u64:
+  mut a = leaf(1)
+  mut b = leaf(2)
+  let rs = par [await a, await b]
+  ret rs.sum()
+"""
+        machine, _p, _f = machine_for(src)
+        self.assertEqual(machine.call("main::total", []), 5)
+
+    def test_fmt_async_roundtrip(self):
+        src = self.LEAF + """\
+
+async fn sum3(t: Task[u64]) -> u64:
+  mut acc = 0
+  let v = await t
+  acc = acc + v
+  ret acc
+
+fn main() !IO:
+  mut t = sum3(leaf(41))
+  print(await t)
+"""
+        self.assertEqual(format_source(src, "main"), src)
+
+    def test_verify_async_race_schedule_and_replay(self):
+        src = """\
+async fn leaf(x: u64) -> u64:
+  ret x + 1
+
+async fn tick(m: Mutex[[u64], @lvl(1)]) -> u64:
+  let xs = m.get()
+  mut w = leaf(0)
+  let v = await w
+  if xs.len() > 0:
+    xs[0] = xs[0] + 1
+    ret xs[0]
+  ret 0
+
+fn main() !IO:
+  mut m: Mutex[[u64], @lvl(1)] = Mutex([0])
+  mut a = tick(m)
+  mut b = tick(m)
+  let rs = par [await a, await b]
+  print(rs)
+  print(m.get().sum())
+
+verify "async increments compose":
+  mut m: Mutex[[u64], @lvl(1)] = Mutex([0])
+  mut a = tick(m)
+  mut b = tick(m)
+  let rs = par [await a, await b]
+  assert rs.len() == 2
+  assert m.get().sum() == 2
+"""
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "arace.rf"), "w") as fh:
+                fh.write(src)
+            r = cli(["run", "arace.rf"], cwd=d)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("[1, 2]", r.stdout)
+            r = cli(["test", "arace.rf", "--agent"], cwd=d)
+            self.assertEqual(r.returncode, 1, r.stderr)
+            lines = [json.loads(x) for x in r.stdout.strip().splitlines() if x.strip()]
+            fail = [x for x in lines if x.get("pass") is False][0]
+            self.assertEqual(fail["err"], "E170")
+            self.assertTrue(fail["schedule"])
+            self.assertEqual(fail["trace"], "race.rlog")
+            r2 = cli(["replay", "arace.rf", "--trace", "race.rlog"], cwd=d)
+            self.assertEqual(r2.returncode, 1)
+            self.assertIn("E170", r2.stderr)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -77,6 +77,8 @@ def ty_str(t) -> str:
         return f"vec[{ty_str(t[1])}, {t[2]}]"
     if k == "mutex":
         return f"Mutex[{ty_str(t[1])}, @lvl({t[2]})]"
+    if k == "task":
+        return f"Task[{ty_str(t[1])}]"
     if k == "fn":
         return "fn"
     return str(t)
@@ -226,6 +228,8 @@ class Checker:
         self.cur_effect_end = 0
         self.generic_map: dict = {}
         self.held_locks: list = []          # static @lvl stack (Tier-0)
+        self.cur_is_async = False
+        self._await_stmt_ok = False
         self.mutex_levels: dict = {}        # Mutex() construction span.start -> level
         self._summary_cache: dict = {}
         self._register_builtins()
@@ -278,6 +282,8 @@ class Checker:
             return ("refined", self.resolve(t[1]), t[2], t[3], t[4])
         if t[0] == "mutex":
             return ("mutex", self.resolve(t[1]), t[2])
+        if t[0] == "task":
+            return ("task", self.resolve(t[1]), t[2])
         return t
 
     def diag(self, id_, sym, span, msg, have="", need="", fix_ins=None, fix_at=None):
@@ -308,6 +314,9 @@ class Checker:
                     except ValueError:
                         level = 0
             base = ("mutex", elem, level)
+        elif name == "Task":
+            elem = self.tyref_to_ty(tr.args[0], mod_generic) if tr.args else T_ANY
+            base = ("task", elem, ())
         elif name == "vec":
             elem = self.tyref_to_ty(tr.args[0], mod_generic) if tr.args else T_F64
             n = tr.args[1] if len(tr.args) > 1 and isinstance(tr.args[1], int) else 8
@@ -384,6 +393,9 @@ class Checker:
                           have=f"@lvl({ab[2]})", need=f"@lvl({bb[2]})")
                 return a
             return ("mutex", self.unify(sym, ab[1], bb[1], span), lvl)
+        if ab[0] == "task" and bb[0] == "task":
+            effs = tuple(sorted(set(ab[2]) | set(bb[2])))
+            return ("task", self.unify(sym, ab[1], bb[1], span), effs)
         if ab[0] == "struct" and bb[0] == "struct" and ab[1] == bb[1]:
             return a
         self.diag("E101", sym, span, "type mismatch",
@@ -457,6 +469,18 @@ class Checker:
     def check_fn(self, mod: str, decl: FnDef):
         sym = f"{mod}::{decl.name}"
         self.cur_sym = sym
+        self.cur_is_async = bool(getattr(decl, "is_async", False))
+        self._await_stmt_ok = False
+        if self.cur_is_async and (decl.reqs or decl.enss):
+            self.diag("E167", sym, decl.span,
+                      "contracts (req/ens) on async fn are not supported yet; wrap the async fn in a plain fn",
+                      have="req/ens on async fn", need="plain fn wrapper")
+        for _c in list(decl.reqs) + list(decl.enss):
+            if any(type(_n).__name__ == "Expr" and _n.kind == "await" for _n in _walk(_c)):
+                self.diag("E167", sym, decl.span,
+                          "await is not allowed inside req/ens contracts",
+                          have="await in contract", need="plain contract expression")
+                break
         self.held_locks = []
         self.generic_map = {g: self.fresh() for g, _ in decl.generics}
         self.cur_effect_end = decl.effect_span_end
@@ -596,6 +620,10 @@ class Checker:
     def check_block(self, stmts, env, allowed, sym):
         for _bi, st in enumerate(stmts):
             k = st.kind
+            self._await_stmt_ok = bool(
+                self.cur_is_async and k in ("let", "assign", "ret", "expr", "assert")
+                and getattr(st, "expr", None) is not None
+                and st.expr.kind == "await")
             if k == "let":
                 v = self.check_expr(st.expr, env, allowed)
                 ann = None
@@ -1029,12 +1057,17 @@ class Checker:
                 ty = self.tyref_to_ty(p.ty, self.generic_map) if p.ty else self.fresh()
                 ptypes.append(ty)
                 lenv[p.name] = ValInfo.of(ty, own="~" if p.own == "~" else "arc")
+            _sv_async = self.cur_is_async
+            self.cur_is_async = False
             bv = self.check_expr(expr.body, lenv, allowed)
+            self.cur_is_async = _sv_async
             return ValInfo.of(("fn", tuple(ptypes), bv.ty))
         if k == "match":
             fake = type("S", (), {"kind": "match", "span": expr.span,
                                   "expr": expr.a, "cases": expr.items})()
             return self.check_match(fake, env, allowed, self.cur_sym, want_value=True)
+        if k == "await":
+            return self._check_await(expr, env, allowed)
         if k == "par":
             return self.check_par(expr, env, allowed)
         if k == "call":
@@ -1169,7 +1202,7 @@ class Checker:
                 self.check_expr(a, env, allowed)
             return ValInfo.of(self.fresh())
         for eff in sorted(sig.effects):
-            if eff not in allowed:
+            if eff not in allowed and not getattr(sig.decl, "is_async", False):
                 self.diag("E201", self.cur_sym, sp,
                           f"missing effect !{eff} in function signature",
                           have="pure" if not allowed else ",".join(sorted(allowed)),
@@ -1193,6 +1226,10 @@ class Checker:
                 return ("vec", inst(t[1]), t[2])
             if t[0] == "refined":
                 return ("refined", inst(t[1]), t[2], t[3], t[4])
+            if t[0] == "mutex":
+                return ("mutex", inst(t[1]), t[2])
+            if t[0] == "task":
+                return ("task", inst(t[1]), t[2])
             return t
 
         ret_ty = inst(sig.ret)
@@ -1220,6 +1257,9 @@ class Checker:
             ret_taint = "secret"
         out = ValInfo.of(self.resolve(ret_ty), taint=ret_taint)
         out.own = sig.ret_own
+        if getattr(sig.decl, "is_async", False):
+            out.ty = ("task", out.ty, tuple(sorted(sig.effects)))
+            out.own = "arc"
         return out
 
     def check_method_call(self, expr, env, allowed) -> ValInfo:
@@ -1281,6 +1321,16 @@ class Checker:
                     av = self.check_expr(a, env, allowed)
                     self.unify(self.cur_sym, av.ty, ot[1], span_of(a, sp))
                 return ValInfo.of(T_VOID, taint=taint)
+        if ot[0] == "task" and method == "poll":
+            for a in expr.items:
+                self.check_expr(a, env, allowed)
+            for eff in sorted(ot[2]):
+                if eff not in allowed:
+                    self.diag("E201", self.cur_sym, sp,
+                              f"polling runs !{eff} code; missing effect !{eff} in function signature",
+                              have="pure" if not allowed else ",".join(sorted(allowed)),
+                              need=f"!{eff}", fix_ins=f" !{eff}", fix_at=self.cur_effect_end)
+            return ValInfo.of(("opt", ot[1]), taint=taint)
         if method == "len":
             for a in expr.items:
                 self.check_expr(a, env, allowed)
@@ -1386,6 +1436,9 @@ class Checker:
 
         def scan_expr(e):
             if e is None:
+                return
+            if e.kind == "await":
+                mark_write(root_idx(e.a))
                 return
             if e.kind == "call":
                 dotted = self._dotted(e.a)
@@ -1503,6 +1556,11 @@ class Checker:
                     else:
                         rec(payload, b2)
                 return
+            if k == "await":
+                root = _root_var(e.a)
+                if root in env and root not in bound:
+                    writes.add(root)
+                return
             if k == "call":
                 dotted = self._dotted(e.a)
                 if dotted in MUTATING_CAP_OPS:
@@ -1545,6 +1603,39 @@ class Checker:
         reads -= writes
         reads -= guarded
         return reads, writes, guarded, caps
+
+    def _check_await(self, expr, env, allowed) -> ValInfo:
+        sp = expr.span
+        operand = expr.a
+        if operand is None or operand.kind != "var":
+            self.diag("E167", self.cur_sym, sp,
+                      "await operand must be a task variable (bind the task first)",
+                      have=operand.kind if operand is not None else "none",
+                      need="Task[T] variable", fix_ins="let t = ", fix_at=sp.start)
+            if operand is not None:
+                self.check_expr(operand, env, allowed, consume=False)
+            return ValInfo.of(self.fresh())
+        ov = self.check_expr(operand, env, allowed, consume=False)
+        ot = self.resolve(ov.ty)
+        bt = base_of(ot)
+        if bt[0] != "task":
+            self.diag("E167", self.cur_sym, sp,
+                      f"await of non-task value of type {ty_str(ot)}",
+                      have=ty_str(ot), need="Task[T]")
+            return ValInfo.of(self.fresh(), taint=ov.taint)
+        for eff in sorted(bt[2]):
+            if eff not in allowed:
+                self.diag("E201", self.cur_sym, sp,
+                          f"awaiting runs !{eff} code; missing effect !{eff} in function signature",
+                          have="pure" if not allowed else ",".join(sorted(allowed)),
+                          need=f"!{eff}", fix_ins=f" !{eff}", fix_at=self.cur_effect_end)
+        if self.cur_is_async and not self._await_stmt_ok:
+            self.diag("E167", self.cur_sym, sp,
+                      "await inside an async fn must be a whole statement "
+                      "(let x = await t / x = await t / ret await t / bare await t); "
+                      "hoist it out of the larger expression",
+                      have="nested await", need="statement-position await")
+        return ValInfo.of(bt[1], taint=ov.taint)
 
     def check_par(self, expr, env, allowed) -> ValInfo:
         sp = expr.span

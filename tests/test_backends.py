@@ -275,6 +275,35 @@ fn main() !IO:
 """
         self.assert_all_agree(src, ["[1, 2]", "2"])
 
+    def test_async_agrees_everywhere(self):
+        # async fn -> Task[T]: poll-pending, await-drive and par of
+        # awaited tasks must agree byte-for-byte on all backends.
+        src = """\
+async fn leaf(x: u64) -> u64:
+  ret x + 1
+
+async fn relay(t: Task[u64]) -> u64:
+  let v = await t
+  ret v * 10
+
+fn enc(b: bool) -> u64:
+  if b:
+    ret 1
+  ret 0
+
+fn main() !IO:
+  mut t = relay(leaf(5))
+  let was_pending = t.poll() == None
+  let v = await t
+  let done_now = t.poll() == v
+  print(enc(was_pending) * 100 + enc(done_now) * 10 + v)
+  mut a = leaf(1)
+  mut b = leaf(2)
+  let rs = par [await a, await b]
+  print(rs)
+"""
+        self.assert_all_agree(src, ["170", "[2, 3]"])
+
     def test_fuel_trap_identical(self):
         src = """\
 fn main() !IO:

@@ -123,6 +123,23 @@ named/inline enums, refined aliases.
   event], ...], "trace": "race.rlog"}` in `--agent` NDJSON; the
   exact interleaving is written to `race.rlog` so
   `rift replay <prog> --trace race.rlog` reproduces it.
+- **Async**: `async fn f(...) -> T` is stackless: calling it creates a
+  `Task[T]` without running the body; the body lowers to a poll
+  function with an explicit state slot (`__tstate`: 0 = entry,
+  1..N = await sites), all locals persisted in the task between
+  polls. `task.poll()` advances one poll slice and returns `T?`
+  (`None` while suspended at an `await` whose task is not done).
+  `await t` (operand must be a task *variable*, `E167`) drives the
+  task — and its dependency chain — to completion and yields `T`;
+  inside an `async fn` the await must be a whole statement
+  (`let x = await t`, `x = await t`, `ret await t`, bare `await t`),
+  otherwise `E167`. Creating a task is effect-free; `await`/`poll`
+  require the async fn's effects (`E201`). Contracts on async fns
+  are `E167` in v1. Poll slices are ordinary scheduled execution:
+  under `verify`, `par` branches awaiting different tasks interleave
+  at call/lock/memory/`await` points like any other ops. Tasks are
+  single-driver values: awaiting/polling the same task from two
+  `par` branches is `E151`.
 
 ## 4. Memory model (no `'a` lifetimes, ever)
 
@@ -253,10 +270,12 @@ backend and asserts byte-identical stdout and trap lines.
 3. `@derive(...)` supports `Eq`, `Hash`, `Json`, `Cli` on struct
    types (see §3). `Sql` and other traits, and `@derive` on
    enums/aliases, are rejected with `E180`.
-4. `par`/`Mutex` are lowered (see §3); native execution is
-   sequential-branch-order (deterministic), interleaving exploration
+4. `par`/`Mutex` and stackless `async`/`await` are lowered (see §3);
+   native execution is sequential-branch-order and tasks are driven
+   by explicit polls (deterministic), interleaving exploration
    happens in the interpreter under `verify`. True threaded native
-   `par` and stackless `async`/`await` state machines are roadmap.
+   `par`, await inside larger expressions in async fns, and
+   contracts on async fns are roadmap.
 5. Manifest `rift.rf` is valid RIFT (comments + code); the structured
    `app:`/`target:` manifest form is roadmap.
 6. Imports are resolved by short name (flat modules); `use` lines are

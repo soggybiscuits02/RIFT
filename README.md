@@ -52,6 +52,8 @@ pip install .              # or install the `rift` console script
    lock-order (`E150`) and disjointness (`E151`) proofs at zero solver cost,
    and `verify` explores scheduler interleavings — failures come back with a
    shrunk schedule + `race.rlog` that `rift replay` reproduces deterministically.
+   `async fn` lowers to a stackless poll state machine (`Task[T]`, `.poll()`,
+   statement-position `await`) with identical semantics on every backend.
    `@derive(Eq, Hash, Json, Cli)` collapses
    per-type boilerplate (equality, hashing, JSON/CLI codecs) to one
    line, lowered deterministically from the struct definition.
@@ -93,7 +95,7 @@ replay mcp spec eval migrate import-py import-ts` — run
 ## Development
 
 ```sh
-python3 -m unittest discover -s tests   # 60 tests, ~7s
+python3 -m unittest discover -s tests   # 70 tests, ~7s
 ```
 
 Layout: `src/rift/` (lexer, parser, checker, RIR, interpreter,

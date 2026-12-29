@@ -30,6 +30,7 @@ def _dotted(expr):
 class Lowerer:
     def __init__(self, prog, checker):
         self._cur = None
+        self._async = None
         self.prog = prog
         self.checker = checker
         self.fns: dict = {}          # qname -> RirFn dict
@@ -103,12 +104,165 @@ class Lowerer:
         for mod, f in self.prog.modules.items():
             for it in f.items:
                 if type(it).__name__ == "FnDef":
-                    self.lower_fn(mod, it)
+                    if getattr(it, "is_async", False) and it.kind == "fn":
+                        self.lower_async(mod, it)
+                    else:
+                        self.lower_fn(mod, it)
         # strip compiler counters from output
         for fn in self.fns.values():
             fn.pop("_next_val", None)
             fn.pop("_next_block", None)
         return self.fns
+
+    # ------------------------------------------------------------ async
+    def lower_async(self, mod, decl):
+        """async fn q -> wrapper q (creates Task) + poll fn q__poll.
+
+        The poll fn is the body lowered as a state machine: entry
+        reloads slots from the task and dispatches on __tstate to the
+        body start (0) or an await site (1..N).  Awaits that are not
+        ready suspend back to the driver; `ret` jumps to a done block
+        that records the result on the task.  See _lower_await_site.
+        """
+        sym = f"{mod}::{decl.name}"
+        poll_sym = sym + "__poll"
+        param_names, task_slot, state_slot = self._lower_poll_fn(mod, decl, sym, poll_sym)
+        wfn = self.new_fn(sym, [p.name for p in decl.params])
+        entry = self.new_block(wfn)
+        wfn["entry"] = entry
+        modes = self.checker.slot_modes.get(sym, {})
+        args_regs = []
+        for p in decl.params:
+            mode = modes.get(p.name) or decl_slot_mode(p)
+            slot = self.fresh_slot(wfn, p.name, mode)
+            wfn["param_slots"].append(slot)
+            args_regs.append(self.load_slot(wfn, entry, slot, decl.span))
+        dst = self.fresh_val(wfn)
+        self.emit(wfn, entry, {"op": "tasknew", "dst": dst, "poller": poll_sym,
+                               "slots": list(param_names), "task_slot": task_slot,
+                               "state_slot": state_slot,
+                               "args": args_regs, "span": decl.span})
+        self.set_term(wfn, entry, {"kind": "ret", "val": dst})
+        self.fns[sym] = wfn
+        wfn.pop("_next_val", None)
+        wfn.pop("_next_block", None)
+        return wfn
+
+    def _lower_poll_fn(self, mod, decl, sym, poll_sym):
+        fn = self.new_fn(poll_sym, ["__task"])
+        task_slot = self.fresh_slot(fn, "__task", "arc")
+        fn["param_slots"] = [task_slot]
+        entry = self.new_block(fn)
+        fn["entry"] = entry
+        body_entry = self.new_block(fn)
+        done_bb = self.new_block(fn)
+        result_slot = self.fresh_slot(fn, "__result", "arc")
+        state_slot = self.fresh_slot(fn, "__tstate", "arc")
+        env: dict = {}
+        modes = self.checker.slot_modes.get(sym, {})
+        param_names = []
+        for p in decl.params:
+            slot = self.fresh_slot(fn, p.name, modes.get(p.name) or decl_slot_mode(p))
+            env[p.name] = slot
+            param_names.append(slot)
+        self._async = {"done_bb": done_bb, "result_slot": result_slot,
+                       "state_slot": state_slot, "task_slot": task_slot, "sites": []}
+        self._cur = body_entry
+        body = decl.body
+        if body and body[-1].kind == "match" and decl.kind == "fn":
+            cur = self.lower_stmts(fn, body_entry, body[:-1], env, poll_sym, restore=False)
+            tail = body[-1]
+            merge_bb, res_slot = self.lower_match(fn, cur, tail.expr, tail.cases, env, poll_sym, want_value=True)
+            rv = self.load_slot(fn, merge_bb, res_slot, tail.span)
+            self.store_slot(fn, merge_bb, result_slot, rv, tail.span)
+            self.set_term(fn, merge_bb, {"kind": "jump", "to": done_bb})
+            cur = merge_bb
+        else:
+            cur = self.lower_stmts(fn, body_entry, body, env, poll_sym)
+            if self._cur is not None:
+                cur = self._cur
+        if fn["blocks"][str(cur)]["term"] is None:
+            nv = self.const(fn, cur, None, decl.span)
+            self.store_slot(fn, cur, result_slot, nv, decl.span)
+            self.set_term(fn, cur, {"kind": "jump", "to": done_bb})
+        sites = self._async["sites"]
+        self._async = None
+        # done block: record result on the task, return (driver reads task)
+        treg = self.load_slot(fn, done_bb, task_slot, decl.span)
+        rreg = self.load_slot(fn, done_bb, result_slot, decl.span)
+        self.emit(fn, done_bb, {"op": "taskdone", "obj": treg, "src": rreg,
+                                "span": decl.span})
+        self.set_term(fn, done_bb, {"kind": "ret", "val": self.const(fn, done_bb, None, decl.span)})
+        # entry: reload every slot from the task, then dispatch on state
+        treg0 = self.load_slot(fn, entry, task_slot, decl.span)
+        for slot in list(fn["slots"]):
+            v = self.fresh_val(fn)
+            self.emit(fn, entry, {"op": "taskget", "dst": v, "obj": treg0,
+                                  "name": slot, "span": decl.span})
+            self.store_slot(fn, entry, slot, v, decl.span)
+        sreg = self.load_slot(fn, entry, state_slot, decl.span)
+        cur_test = entry
+        for idx, hot_bb in enumerate(sites):
+            c = self.const(fn, cur_test, idx + 1, decl.span)
+            eq = self.fresh_val(fn)
+            self.emit(fn, cur_test, {"op": "binop", "dst": eq, "bin": "==",
+                                     "a": sreg, "b": c, "span": decl.span})
+            nxt = self.new_block(fn)
+            self.set_term(fn, cur_test, {"kind": "branch", "cond": eq,
+                                         "then": hot_bb, "else": nxt})
+            cur_test = nxt
+        self.set_term(fn, cur_test, {"kind": "jump", "to": body_entry})
+        self.fns[poll_sym] = fn
+        fn.pop("_next_val", None)
+        fn.pop("_next_block", None)
+        return param_names, task_slot, state_slot
+
+    def _lower_await_site(self, fn, cur, expr, env, sym):
+        """Statement-position await inside an async poll fn.
+
+        Cold path (fall-through from body) and hot path (resume via
+        __tstate dispatch) both `taskcheck` the awaited task: ready ->
+        continuation block with the value in a result slot; pending ->
+        suspend block writes back all slots + state, returns to driver.
+        """
+        A = self._async
+        sp = expr.span
+        operand = expr.a
+        site_id = len(A["sites"]) + 1
+        hot_bb = self.new_block(fn)
+        cont_bb = self.new_block(fn)
+        susp_bb = self.new_block(fn)
+        A["sites"].append(hot_bb)
+        res_slot = self.fresh_slot(fn, f"__await{site_id}", "arc")
+
+        def emit_check(blk):
+            treg = self.load_slot(fn, blk, A["task_slot"], sp)
+            if operand is not None and operand.kind == "var" and operand.value in env:
+                oreg = self.load_slot(fn, blk, env[operand.value], sp)
+            else:
+                oreg = self.const(fn, blk, None, sp)
+            dst = self.fresh_val(fn)
+            rdy = self.fresh_val(fn)
+            self.emit(fn, blk, {"op": "taskcheck", "dst": dst, "ready": rdy,
+                                "obj": oreg, "task": treg, "span": sp})
+            self.store_slot(fn, blk, res_slot, dst, sp)
+            self.set_term(fn, blk, {"kind": "branch", "cond": rdy,
+                                    "then": cont_bb, "else": susp_bb})
+            return dst
+
+        emit_check(cur)
+        emit_check(hot_bb)
+        # suspend: persist state + every slot created so far, then return
+        sv = self.const(fn, susp_bb, site_id, sp)
+        self.store_slot(fn, susp_bb, A["state_slot"], sv, sp)
+        treg_s = self.load_slot(fn, susp_bb, A["task_slot"], sp)
+        for slot in list(fn["slots"]):
+            v = self.load_slot(fn, susp_bb, slot, sp)
+            self.emit(fn, susp_bb, {"op": "taskset", "obj": treg_s,
+                                    "name": slot, "src": v, "span": sp})
+        self.set_term(fn, susp_bb, {"kind": "ret", "val": self.const(fn, susp_bb, None, sp)})
+        self._cur = cont_bb
+        return self.load_slot(fn, cont_bb, res_slot, sp)
 
     def lower_fn(self, mod, decl, env_seed=None, symbol=None, is_lambda=False):
         sym = symbol or f"{mod}::{decl.name}"
@@ -240,6 +394,18 @@ class Lowerer:
                                     "min_len": rt[3], "span": st.span})
             return cur
         if k == "ret":
+            if getattr(self, "_async", None):
+                A = self._async
+                if st.expr is None:
+                    v = self.const(fn, cur, None, st.span)
+                else:
+                    v = self.lower_expr(fn, cur, st.expr, env, sym)
+                    if self._cur is not None:
+                        cur = self._cur
+                self.store_slot(fn, cur, A["result_slot"], v, st.span)
+                if fn["blocks"][str(cur)]["term"] is None:
+                    self.set_term(fn, cur, {"kind": "jump", "to": A["done_bb"]})
+                return cur
             if st.expr is None:
                 self.set_term(fn, cur, {"kind": "ret", "val": None})
             else:
@@ -323,6 +489,7 @@ class Lowerer:
         body_bb = self.new_block(fn)
         exit_bb = self.new_block(fn)
         self.set_term(fn, cur, {"kind": "jump", "to": header})
+        self._cur = header
         cond = self.lower_expr(fn, header, st.cond, env, sym)
         if self._cur is not None:
             header = self._cur
@@ -531,6 +698,16 @@ class Lowerer:
         if k == "match":
             merge_bb, res_slot = self.lower_match(fn, cur, expr.a, expr.items, env, sym, want_value=True)
             return self.load_slot(fn, merge_bb, res_slot, sp)
+        if k == "await":
+            if getattr(self, "_async", None):
+                return self._lower_await_site(fn, cur, expr, env, sym)
+            oreg = self.lower_expr(fn, cur, expr.a, env, sym) if expr.a is not None \
+                else self.const(fn, cur, None, sp)
+            if self._cur is not None:
+                cur = self._cur
+            dst = self.fresh_val(fn)
+            self.emit(fn, cur, {"op": "taskawait", "dst": dst, "obj": oreg, "span": sp})
+            return dst
         if k == "par":
             return self.lower_par(fn, cur, expr, env, sym)
         if k == "call":
@@ -663,6 +840,25 @@ class Lowerer:
             self.emit(fn, cur, {"op": "structlit", "dst": dst, "type": name,
                                 "fields": fvals, "span": sp})
             return dst
+        if kind == "method" and name == "poll":
+            obj = self.lower_expr(fn, cur, callee.a, env, sym)
+            if self._cur is not None:
+                cur = self._cur
+            dst = self.fresh_val(fn)
+            rdy = self.fresh_val(fn)
+            self.emit(fn, cur, {"op": "taskpoll", "dst": dst, "ready": rdy,
+                                "obj": obj, "span": sp})
+            slot_r = self.fresh_slot(fn, "__pollres", "arc")
+            join_bb = self.new_block(fn)
+            pend_bb = self.new_block(fn)
+            self.store_slot(fn, cur, slot_r, dst, sp)
+            nv = self.const(fn, pend_bb, None, sp)
+            self.store_slot(fn, pend_bb, slot_r, nv, sp)
+            self.set_term(fn, pend_bb, {"kind": "jump", "to": join_bb})
+            self.set_term(fn, cur, {"kind": "branch", "cond": rdy,
+                                    "then": join_bb, "else": pend_bb})
+            self._cur = join_bb
+            return self.load_slot(fn, join_bb, slot_r, sp)
         if kind == "method" and name in ("lock", "unlock"):
             obj = self.lower_expr(fn, cur, callee.a, env, sym)
             dst = self.fresh_val(fn)
@@ -756,6 +952,24 @@ def _defs_uses(inst):
     if op == "method":
         uses = ([inst.get("obj")] if inst.get("obj") is not None else []) + list(inst.get("args", []))
         return d(inst.get("dst")), uses, uses, uses
+    if op == "tasknew":
+        uses = list(inst.get("args", []))
+        return d(inst.get("dst")), uses, uses, []
+    if op == "taskpoll":
+        return d(inst.get("dst"), inst.get("ready")), d(inst.get("obj")), d(inst.get("obj")), []
+    if op == "taskcheck":
+        uses = d(inst.get("obj"), inst.get("task"))
+        return d(inst.get("dst"), inst.get("ready")), uses, uses, []
+    if op == "taskawait":
+        return d(inst.get("dst")), d(inst.get("obj")), d(inst.get("obj")), []
+    if op == "taskdone":
+        uses = d(inst.get("obj"), inst.get("src"))
+        return [], uses, uses, []
+    if op == "taskget":
+        return d(inst.get("dst")), d(inst.get("obj")), d(inst.get("obj")), []
+    if op == "taskset":
+        uses = d(inst.get("obj"), inst.get("src"))
+        return [], uses, uses, []
     if op == "optprop":
         return d(inst.get("dst")), d(inst.get("src")), [], []
     if op == "forceunwrap":

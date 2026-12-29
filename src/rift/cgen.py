@@ -755,6 +755,9 @@ class CGen:
             params = ", ".join("Val *a%d" % i for i in range(len(fn.get("params", []))))
             out.append(f"static Val *{_sy(qname)}_impl({params});")
             out.append(f"static Val *{_sy(qname)}({params});")
+        _pollers = sorted(q for q in self.fns if q.endswith("__poll"))
+        if _pollers:
+            out.append("\n".join(self._task_helpers(_pollers)))
         for qname, fn in sorted(self.fns.items()):
             out.append(self._wrapper(qname, fn))
             out.append(self._impl(qname, fn))
@@ -772,6 +775,65 @@ class CGen:
             raise CodegenError("E300: native backend does not support: "
                                + "; ".join(sorted(set(self.errors))))
         return src
+
+    def _task_helpers(self, pollers):
+        lines = [
+            "static Val *task_field_or_none(Val *o, const char *f) {",
+            "    if (o && o->tag == T_STRUCT)",
+            "        for (long k = 0; k < o->len; k++)",
+            "            if (!strcmp(o->fnames[k], f)) return o->elems[k];",
+            "    return mk_none();",
+            "}",
+            "static Val *task_slot_get(Val *t, const char *f) {",
+            "    return task_field_or_none(task_field_or_none(t, \"slots\"), f);",
+            "}",
+            "static void task_slot_set(Val *t, const char *f, Val *v, const char *sym) {",
+            "    Val *s = task_field_or_none(t, \"slots\");",
+            "    if (s && s->tag == T_STRUCT) field_set(s, f, v, sym);",
+            "}",
+            "static Val *task_poll_dispatch(Val *t, const char *sym) {",
+            "    Val *p = task_field_or_none(t, \"poller\");",
+            "    const char *n = (p && p->tag == T_STR) ? p->s : \"\";",
+        ]
+        for q in pollers:
+            lines.append(f"    if (!strcmp(n, {_c_str(q)})) return {_sy(q)}(t);")
+        lines += [
+            "    trap_now(\"E300\", \"unknown task poller\", sym);",
+            "    return mk_none();",
+            "}",
+            "static int task_poll_once(Val *t, const char *sym) {",
+            "    Val *d = task_field_or_none(t, \"done\");",
+            "    if (d && d->i) return 1;",
+            "    Val *r = task_field_or_none(t, \"running\");",
+            "    if (r && r->i) return 0;",
+            "    Val *s = task_field_or_none(t, \"slots\");",
+            "    Val *snv = task_field_or_none(t, \"state_slot\");",
+            "    const char *sn = (snv && snv->tag == T_STR) ? snv->s : \"__tstate\";",
+            "    if (s && s->tag == T_STRUCT) field_set(s, sn, task_field_or_none(t, \"state\"), sym);",
+            "    field_set(t, \"running\", mk_int(1), sym);",
+            "    (void)task_poll_dispatch(t, sym);",
+            "    field_set(t, \"running\", mk_int(0), sym);",
+            "    if (s && s->tag == T_STRUCT) field_set(t, \"state\", task_field_or_none(s, sn), sym);",
+            "    d = task_field_or_none(t, \"done\");",
+            "    return (d && d->i) ? 1 : 0;",
+            "}",
+            "static Val *task_await(Val *t, const char *sym) {",
+            "    for (;;) {",
+            "        if (task_poll_once(t, sym)) break;",
+            "        Val *w = t;",
+            "        for (long _k = 0; _k < 4096; _k++) {",
+            "            Val *wd = task_field_or_none(w, \"done\");",
+            "            Val *nxt = (wd && wd->i) ? NULL : task_field_or_none(w, \"waiting\");",
+            "            Val *nd = nxt ? task_field_or_none(nxt, \"done\") : NULL;",
+            "            if (!nxt || nxt->tag != T_STRUCT || nxt == w || (nd && nd->i)) break;",
+            "            w = nxt;",
+            "        }",
+            "        if (w && w->tag == T_STRUCT && w != t) (void)task_poll_once(w, sym);",
+            "    }",
+            "    return task_field_or_none(t, \"result\");",
+            "}",
+        ]
+        return lines
 
     def _wrapper(self, qname, fn):
         params = ", ".join("Val *a%d" % i for i in range(len(fn.get("params", []))))
@@ -976,6 +1038,37 @@ class CGen:
             idx = {"FS": 0, "Net": 1}.get(cap)
             if idx is not None:
                 L.append(f"    mock_pop({idx});")
+        elif op == "tasknew":
+            _names = list(inst.get("slots", [])) + [inst.get("task_slot")]
+            _snames = ", ".join(_c_str(sanitize(nm)) for nm in _names)
+            _svals = ", ".join([f"v{a}" for a in inst.get("args", [])] + ["mk_none()"])
+            _tnames = ", ".join(_c_str(x) for x in
+                                ("poller", "state", "done", "running", "result",
+                                 "waiting", "slots", "state_slot"))
+            L.append(f"    {{ Val *__sv[] = {{{_svals}}}; char *__sn[] = {{{_snames}}};"
+                     f" Val *__slots = mk_struct(\"TaskSlots\", __sn, __sv, {len(_names)});"
+                     f" Val *__tv[] = {{mk_str({_c_str(inst.get('poller'))}), mk_int(0), mk_int(0), mk_int(0), mk_none(), mk_none(), __slots, mk_str({_c_str(sanitize(inst.get('state_slot') or '__tstate'))})}};"
+                     f" char *__tn[] = {{{_tnames}}};"
+                     f" Val *__t = mk_struct(\"Task\", __tn, __tv, 8);"
+                     f" field_set(__slots, {_c_str(sanitize(inst.get('task_slot')))}, __t, {sym});"
+                     f" v{dst} = __t; }}")
+        elif op == "taskget":
+            L.append(f"    v{dst} = task_slot_get(v{inst['obj']}, {_c_str(sanitize(inst.get('name')))});")
+        elif op == "taskset":
+            L.append(f"    task_slot_set(v{inst['obj']}, {_c_str(sanitize(inst.get('name')))}, v{inst['src']}, {sym});")
+        elif op == "taskdone":
+            L.append(f"    {{ Val *__t = v{inst['obj']}; field_set(__t, \"done\", mk_int(1), {sym});"
+                     f" field_set(__t, \"result\", v{inst['src']}, {sym}); field_set(__t, \"waiting\", mk_none(), {sym}); }}")
+        elif op == "taskcheck":
+            L.append(f"    {{ Val *__in = v{inst['obj']}; Val *__out = v{inst['task']};"
+                     f" Val *__d = task_field_or_none(__in, \"done\");"
+                     f" if (__d && __d->i) {{ v{dst} = task_field_or_none(__in, \"result\"); v{inst['ready']} = mk_bool(1); }}"
+                     f" else {{ if (__out && __out->tag == T_STRUCT) field_set(__out, \"waiting\", __in, {sym}); v{dst} = mk_none(); v{inst['ready']} = mk_bool(0); }} }}")
+        elif op == "taskpoll":
+            L.append(f"    v{inst['ready']} = mk_bool(task_poll_once(v{inst['obj']}, {sym}));")
+            L.append(f"    v{dst} = task_field_or_none(v{inst['obj']}, \"result\");")
+        elif op == "taskawait":
+            L.append(f"    v{dst} = task_await(v{inst['obj']}, {sym});")
         elif op == "mutexnew":
             L.append(f"    {{ Val *__vals[] = {{v{inst.get('val')}, mk_bool(0), mk_int({int(inst.get('level', 0))})}};"
                      f" char *__names[] = {{(char*)\"value\", (char*)\"locked\", (char*)\"level\"}};"

@@ -47,6 +47,9 @@ ATTRS:  @tool (pub fn -> MCP tool)  @verify (Tier-2 SMT)  @total(dec x) terminat
         methods a.eq(b) a.hash() a.to_json() a.to_cli() + static Type.from_json(s) Type.from_cli(args); Cli tokens: --field value (None on bad input)
         @dep("std/http@1") single-file scripting directive
 PRECEDENCE: or < and < range(..) < == != < < <= > >= < + - < * / % & ^ < unary < postfix (? ! call index field)
+ASYNC: async fn f(...) -> T call -> Task[T] (body not run); t.poll() -> T? (None while suspended);
+        await t (task var only, E167) drives t + dependency chain to T. In async fn, await must be a
+        whole statement. await/poll need the async fn's effects (E201); creation is effect-free.
 PAR: par [e0, e1, ...] -> [v0, v1, ...] branch order; branches must be disjoint (E151:
         no write races read/write, no shared mutating cap op). Mutex[T, @lvl(N)] via Mutex(v),
         .lock()/.unlock()/.get()/.set(v); acquiring L while holding >=L is E150 lock_order_inversion.
@@ -56,7 +59,7 @@ MEMORY: default T = Perceus ARC (no 'a lifetimes). own T linear zero-RC. ~T seco
 TIERS: 0 rift check (types+effects+interval lattice, <15ms target) | 1 rift test (prop fuzz/shrink, verify)
        2 rift check --prove (@verify -> SMT-LIB2 z3/bitwuzla if installed; @total needs dec variant, E220)
 ERRORS: E001-E099 lex/parse/stale-hash (E090 patch) | E100-E199 type/refine/own (E112 bounds, E140 escape,
-        E150 lock-order, E151 par-disjointness)
+        E150 lock-order, E151 par-disjointness, E167 await-shape)
         E200-E299 effect/taint/contract (E201 effect, E210 secret) | E900-E999 runtime (E901 fuel,
         E902 mem, E903 cap-denied, E904 io-fail, E905 mock-miss)
 CLI: rift init|check|run|build|test|sandbox|fmt|map|slice|patch|record|replay|mcp|spec|eval|migrate|import-py|import-ts

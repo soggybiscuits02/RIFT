@@ -96,6 +96,8 @@ def _expr(e: Expr, ind: int) -> str:
         return "[" + ", ".join(format_expr(x, ind) for x in e.items) + "]"
     if k == "par":
         return "par [" + ", ".join(format_expr(x, ind) for x in e.items) + "]"
+    if k == "await":
+        return "await " + format_expr(e.a, ind, 8)
     if k == "dict":
         return "{" + ", ".join(
             f"{format_expr(a, ind)}: {format_expr(b, ind)}" for a, b in e.items) + "}"
@@ -253,7 +255,8 @@ def format_item(it) -> str:
         eff = ""
         if it.effects:
             eff = " !" + ",".join(it.effects)
-        lines.append(f"{pub}fn {it.name}{generics}{params}{ret}{eff}:")
+        _async = "async " if getattr(it, "is_async", False) else ""
+        lines.append(f"{pub}{_async}fn {it.name}{generics}{params}{ret}{eff}:")
         for r in it.reqs:
             lines.append(f"  req {format_expr(r, 2)}")
         for e in it.enss:

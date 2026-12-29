@@ -27,6 +27,7 @@ DERIVE_METHOD_SUFFIX = {"eq": "eq", "equals": "eq", "hash": "hash",
 
 # RIR ops that are preemption points for the cooperative par scheduler
 _SCHED_OPS = {"call", "callval", "method", "lock", "unlock", "fueltick",
+              "taskpoll", "taskawait", "taskcheck",
               "indexget", "indexset", "fieldget", "fieldset", "len"}
 
 
@@ -198,6 +199,60 @@ class Machine:
             last_ev[tid] = ev[1] if isinstance(ev, tuple) and len(ev) > 1 else ev
             yield ev
             step += 1
+
+    def _poll_task_gen(self, t, sym):
+        """Advance a task by one poll slice (to its next await or done).
+
+        Returns (ready, value).  Scheduling points inside the poll fn
+        propagate to the cooperative scheduler via yield-from.  A
+        reentrant poll of a running task reports pending without
+        advancing it.
+        """
+        if not (isinstance(t, dict) and t.get("__type__") == "Task"):
+            raise RiftTrap("E167", "poll/await of non-task value", sym)
+        if t.get("done"):
+            return True, t.get("result")
+        if t.get("running"):
+            return False, None
+        pfn = self.fns.get(t.get("poller"))
+        if pfn is None:
+            raise RiftTrap("E162", f"missing poll fn {t.get('poller')}", sym)
+        slots = t["slots"]
+        _sn = t.get("state_slot") or "__tstate"
+        slots[_sn] = t.get("state", 0)
+        psym = pfn.get("symbol", t.get("poller"))
+        t["running"] = True
+        try:
+            yield from self._exec_gen(pfn, {}, slots, psym, pfn.get("entry", 0))
+        finally:
+            t["running"] = False
+        t["state"] = slots.get(_sn, t.get("state", 0))
+        if t.get("done"):
+            return True, t.get("result")
+        return False, None
+
+    def _await_task_gen(self, t, sym):
+        """Drive a task to completion (non-async `await`): poll it;
+        while it is suspended on a dependency, poll the dependency."""
+        if not (isinstance(t, dict) and t.get("__type__") == "Task"):
+            raise RiftTrap("E167", "await of non-task value", sym)
+        while True:
+            ready, val = yield from self._poll_task_gen(t, sym)
+            if ready:
+                return val
+            # poll the deepest not-done waiter in the dependency chain
+            w = t
+            seen = set()
+            while (isinstance(w, dict) and isinstance(w.get("waiting"), dict)
+                   and w["waiting"].get("__type__") == "Task"
+                   and not w["waiting"].get("done")
+                   and id(w["waiting"]) not in seen):
+                seen.add(id(w))
+                w = w["waiting"]
+            if w is not t:
+                yield from self._poll_task_gen(w, sym)
+            if self._sched_active():
+                yield ("sched", "await")
 
     def _exec_gen(self, fn, regs, slots, sym, start_bid, stop_bids=frozenset()):
         ctx = self.ctx
@@ -373,6 +428,48 @@ class Machine:
                         m["locked"] = False
                         m["owner"] = None
                         regs[inst["dst"]] = None
+                    elif op == "tasknew":
+                        _slots = {}
+                        for _nm, _a in zip(inst.get("slots", []), inst.get("args", [])):
+                            _slots[_nm] = regs.get(_a)
+                        _t = {"__type__": "Task", "poller": inst.get("poller"),
+                              "slots": _slots, "state": 0, "done": False,
+                              "running": False, "result": None, "waiting": None,
+                              "state_slot": inst.get("state_slot") or "__tstate"}
+                        _slots[inst.get("task_slot")] = _t
+                        _slots[_t["state_slot"]] = 0
+                        regs[inst["dst"]] = _t
+                    elif op == "taskpoll":
+                        _rdy, _val = yield from self._poll_task_gen(regs.get(inst["obj"]), sym)
+                        regs[inst["dst"]] = _val
+                        regs[inst["ready"]] = _rdy
+                    elif op == "taskawait":
+                        regs[inst["dst"]] = yield from self._await_task_gen(regs.get(inst["obj"]), sym)
+                    elif op == "taskcheck":
+                        _in = regs.get(inst["obj"])
+                        _out = regs.get(inst["task"])
+                        if isinstance(_in, dict) and _in.get("__type__") == "Task" and _in.get("done"):
+                            regs[inst["dst"]] = _in.get("result")
+                            regs[inst["ready"]] = True
+                        else:
+                            if isinstance(_out, dict) and _out.get("__type__") == "Task":
+                                _out["waiting"] = _in
+                            regs[inst["dst"]] = None
+                            regs[inst["ready"]] = False
+                    elif op == "taskdone":
+                        _t = regs.get(inst["obj"])
+                        if isinstance(_t, dict) and _t.get("__type__") == "Task":
+                            _t["done"] = True
+                            _t["result"] = regs.get(inst["src"])
+                            _t["waiting"] = None
+                    elif op == "taskget":
+                        _t = regs.get(inst["obj"])
+                        _sl = _t.get("slots") if isinstance(_t, dict) else None
+                        regs[inst["dst"]] = _sl.get(inst.get("name")) if isinstance(_sl, dict) else None
+                    elif op == "taskset":
+                        _t = regs.get(inst["obj"])
+                        if isinstance(_t, dict) and isinstance(_t.get("slots"), dict):
+                            _t["slots"][inst.get("name")] = regs.get(inst["src"])
                     elif op == "parbegin":
                         if self._sched_active():
                             yield from self._sched_par(fn, regs, slots, sym, inst)
@@ -510,6 +607,9 @@ class Machine:
         if self.enforce_contracts and self.prog is not None:
             sig = self.prog.fns.get(qname)
             decl = sig.decl if sig else None
+            if decl is not None and getattr(decl, "is_async", False):
+                result = yield from self.execute_gen(fn, args)
+                return result
             if decl is not None and (decl.reqs or decl.enss):
                 env = {pn: v for pn, v in zip(fn.get("params", []), args)}
                 for r in decl.reqs:

@@ -35,7 +35,14 @@ class RiftTrap(Exception):
         return json.dumps(d, separators=(",", ":"), ensure_ascii=False)
 
 
-def fmt_value(v) -> str:
+def fmt_value(v, _depth=0) -> str:
+    # Tasks are cyclic (slots hold a __task self-reference); never
+    # recurse into them, and cap depth for any other cyclic value.
+    if isinstance(v, dict) and v.get("__type__") == "Task":
+        _st = "done" if v.get("done") else f"state={v.get('state', 0)}"
+        return f"Task({_st})"
+    if _depth > 8:
+        return "..."
     if v is None:
         return "None"
     if v is True:
@@ -51,10 +58,10 @@ def fmt_value(v) -> str:
     if isinstance(v, (bytes, bytearray)):
         return v.decode("utf-8", "replace")
     if isinstance(v, list):
-        return "[" + ", ".join(fmt_value(x) for x in v) + "]"
+        return "[" + ", ".join(fmt_value(x, _depth + 1) for x in v) + "]"
     if isinstance(v, dict):
         items = [(k, x) for k, x in v.items() if k != "__type__"]
-        return "{" + ", ".join(f"{k}: {fmt_value(x)}" for k, x in items) + "}"
+        return "{" + ", ".join(f"{k}: {fmt_value(x, _depth + 1)}" for k, x in items) + "}"
     return str(v)
 
 
