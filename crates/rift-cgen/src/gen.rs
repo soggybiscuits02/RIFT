@@ -390,11 +390,22 @@ impl<'a> CGen<'a> {
         all.join("\n")
     }
 
-    pub fn err_check(&self, var: &str, propagate: bool) -> String {
-        if propagate {
-            format!("if ({} && {}->tag == T_ERR) {{ clear_trap(); return mk_none(); }}", var, var)
-        } else {
-            format!("if ({} && {}->tag == T_ERR) return {};", var, var, var)
+    pub fn err_check(&self, var: &str, propagate: bool, presult: bool) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if presult {
+            parts.push(format!(
+                "if ({} && {}->tag == T_ERR && trap_fallible) {{ {} = mk_err_result(trap_code, trap_msg); clear_trap(); }}",
+                var, var, var
+            ));
         }
+        if propagate {
+            parts.push(format!(
+                "if ({} && {}->tag == T_ERR) {{ clear_trap(); return mk_none(); }}",
+                var, var
+            ));
+        } else if !presult {
+            parts.push(format!("if ({} && {}->tag == T_ERR) return {};", var, var, var));
+        }
+        parts.join(" ")
     }
 }

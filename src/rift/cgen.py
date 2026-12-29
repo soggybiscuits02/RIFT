@@ -53,15 +53,16 @@ RUNTIME_C = r"""
 #include <ctype.h>
 #include <unistd.h>
 
-enum { T_NONE, T_INT, T_FLOAT, T_STR, T_BOOL, T_LIST, T_STRUCT, T_ENUM, T_ERR, T_PTR };
+enum { T_NONE, T_INT, T_FLOAT, T_STR, T_BOOL, T_LIST, T_STRUCT, T_ENUM, T_ERR, T_PTR, T_DICT };
 typedef struct Val Val;
 struct Val {
     int tag;
     int64_t i;
     double f;
     const char *s;          /* STR payload / ENUM name / STRUCT type */
-    Val **elems;            /* LIST items / STRUCT field values */
+    Val **elems;            /* LIST items / STRUCT field values / DICT values */
     char **fnames;          /* STRUCT field names */
+    Val **dkeys;            /* DICT keys, parallel to elems */
     long len, cap;
     void *user;             /* PTR payload / threaded Mutex pthread_mutex_t* */
 };
@@ -162,11 +163,87 @@ static void list_push(Val *l, Val *x) {
     }
     l->elems[l->len++] = x;
 }
+static int val_eq(Val *a, Val *b);
+static Val *mk_dict(void) {
+    Val *v = box(T_DICT); v->len = 0; v->cap = 4;
+    v->elems = (Val**)malloc(sizeof(Val*) * 4);
+    v->dkeys = (Val**)malloc(sizeof(Val*) * 4);
+    return v;
+}
+static Val *dict_get(Val *d, Val *k) {
+    if (!d || d->tag != T_DICT) return NULL;
+    for (long i = 0; i < d->len; i++) if (val_eq(d->dkeys[i], k)) return d->elems[i];
+    return NULL;
+}
+static int dict_set(Val *d, Val *k, Val *v) {
+    /* returns 1 if the key already existed */
+    if (!d || d->tag != T_DICT) return 0;
+    for (long i = 0; i < d->len; i++)
+        if (val_eq(d->dkeys[i], k)) { d->elems[i] = v; return 1; }
+    if (d->len >= d->cap) {
+        d->cap = d->cap * 2 + 4;
+        d->elems = (Val**)realloc(d->elems, sizeof(Val*) * (size_t)d->cap);
+        d->dkeys = (Val**)realloc(d->dkeys, sizeof(Val*) * (size_t)d->cap);
+    }
+    d->dkeys[d->len] = k; d->elems[d->len] = v; d->len++;
+    return 0;
+}
+static int dict_del(Val *d, Val *k) {
+    if (!d || d->tag != T_DICT) return 0;
+    for (long i = 0; i < d->len; i++) {
+        if (val_eq(d->dkeys[i], k)) {
+            for (long j = i + 1; j < d->len; j++) { d->dkeys[j - 1] = d->dkeys[j]; d->elems[j - 1] = d->elems[j]; }
+            d->len--;
+            return 1;
+        }
+    }
+    return 0;
+}
+static Val *dict_get_str(Val *d, const char *k) {
+    if (!d || d->tag != T_DICT) return NULL;
+    for (long i = 0; i < d->len; i++)
+        if (d->dkeys[i] && d->dkeys[i]->tag == T_STR && strcmp(d->dkeys[i]->s, k) == 0) return d->elems[i];
+    return NULL;
+}
+static Val *mk_result(int is_ok, Val *v) {
+    Val *r = mk_dict();
+    dict_set(r, mk_str("__type__"), mk_str("Result"));
+    dict_set(r, mk_str("tag"), mk_str(is_ok ? "Ok" : "Err"));
+    dict_set(r, mk_str("value"), v);
+    return r;
+}
+static Val *mk_err_result(const char *code, const char *msg) {
+    Val *e = mk_dict();
+    dict_set(e, mk_str("code"), mk_str(code));
+    dict_set(e, mk_str("msg"), mk_str(msg));
+    return mk_result(0, e);
+}
+static int result_tag(Val *v) {
+    Val *t = dict_get_str(v, "__type__");
+    Val *tg = dict_get_str(v, "tag");
+    if (!t || t->tag != T_STR || strcmp(t->s, "Result") != 0) return -1;
+    if (!tg || tg->tag != T_STR) return -1;
+    if (strcmp(tg->s, "Ok") == 0) return 1;
+    if (strcmp(tg->s, "Err") == 0) return 0;
+    return -1;
+}
+static Val *result_unwrap(Val *v, int *is_err) {
+    *is_err = 0;
+    int t = result_tag(v);
+    if (t == 0) { *is_err = 1; return v; }
+    if (t == 1) { Val *x = dict_get_str(v, "value"); return x ? x : mk_none(); }
+    return v;
+}
 static Val *snap_copy(Val *v) {
     if (!v) return v;
     if (v->tag == T_LIST) {
         Val *r = mk_list(NULL, 0);
         for (long k = 0; k < v->len; k++) list_push(r, v->elems[k]);
+        return r;
+    }
+    if (v->tag == T_DICT) {
+        Val *r = mk_dict();
+        for (long k = 0; k < v->len; k++) dict_set(r, v->dkeys[k], v->elems[k]);
         return r;
     }
     if (v->tag == T_STRUCT) return mk_struct(v->s, v->fnames, v->elems, v->len);
@@ -178,7 +255,7 @@ static int truthy(Val *v) {
     if (v->tag == T_INT || v->tag == T_BOOL) return v->i != 0;
     if (v->tag == T_FLOAT) return v->f != 0.0;
     if (v->tag == T_STR) return v->len > 0;
-    if (v->tag == T_LIST || v->tag == T_STRUCT) return v->len > 0;
+    if (v->tag == T_LIST || v->tag == T_STRUCT || v->tag == T_DICT) return v->len > 0;
     return 1;
 }
 static int is_num(Val *v) { return v && (v->tag == T_INT || v->tag == T_FLOAT || v->tag == T_BOOL); }
@@ -240,9 +317,149 @@ static char *fmt_val(Val *v, char *buf, size_t cap) {
             if (o + 1 < cap) { buf[o++] = '}'; buf[o] = 0; }
             break;
         }
+        case T_DICT: {
+            size_t o = 0; buf[0] = 0;
+            if (cap > 1) { buf[o++] = '{'; buf[o] = 0; }
+            int first = 1;
+            for (long k = 0; k < v->len && o < cap - 2; k++) {
+                Val *kk = v->dkeys[k];
+                if (kk && kk->tag == T_STR && strcmp(kk->s, "__type__") == 0) continue;
+                char tb[256], vb[256];
+                if (!first) { buf[o++] = ','; buf[o++] = ' '; buf[o] = 0; }
+                first = 0;
+                fmt_val(kk, tb, sizeof(tb));
+                fmt_val(v->elems[k], vb, sizeof(vb));
+                int w = snprintf(buf + o, cap - o, "%s: %s", tb, vb);
+                if (w > 0) o += (size_t)w < cap - o ? (size_t)w : cap - o - 1;
+            }
+            if (o + 1 < cap) { buf[o++] = '}'; buf[o] = 0; }
+            break;
+        }
         default: snprintf(buf, cap, "?"); break;
     }
     return buf;
+}
+static void repr_str_into(char *out, size_t cap, const char *s) {
+    size_t o = 0;
+    int hs = strchr(s, '\'') != NULL, hd = strchr(s, '"') != NULL;
+    char q = (hs && !hd) ? '"' : '\'';
+    if (o + 1 < cap) out[o++] = q;
+    for (const unsigned char *p = (const unsigned char*)s; *p && o + 6 < cap; p++) {
+        unsigned char c = *p;
+        if (c == '\\') { out[o++] = '\\'; out[o++] = '\\'; }
+        else if (c == (unsigned char)q) { out[o++] = '\\'; out[o++] = (char)c; }
+        else if (c == '\n') { out[o++] = '\\'; out[o++] = 'n'; }
+        else if (c == '\r') { out[o++] = '\\'; out[o++] = 'r'; }
+        else if (c == '\t') { out[o++] = '\\'; out[o++] = 't'; }
+        else if (c < 0x20 || c == 0x7f) { o += (size_t)snprintf(out + o, cap - o, "\\x%02x", c); }
+        else out[o++] = (char)c;
+    }
+    if (o + 1 < cap) out[o++] = q;
+    out[o] = 0;
+}
+static char *repr_val(Val *v, char *buf, size_t cap) {
+    if (!v) { snprintf(buf, cap, "None"); return buf; }
+    switch (v->tag) {
+        case T_NONE: snprintf(buf, cap, "None"); break;
+        case T_BOOL: snprintf(buf, cap, "%s", v->i ? "True" : "False"); break;
+        case T_INT: snprintf(buf, cap, "%lld", (long long)v->i); break;
+        case T_FLOAT: fmt_float(v->f, buf, cap); break;
+        case T_STR: repr_str_into(buf, cap, v->s); break;
+        case T_ENUM: { char nb[300]; repr_str_into(nb, sizeof(nb), v->s); snprintf(buf, cap, "('__enum__', %s)", nb); break; }
+        case T_LIST: {
+            size_t o = 0; buf[0] = 0;
+            if (cap > 1) { buf[o++] = '['; buf[o] = 0; }
+            for (long k = 0; k < v->len && o < cap - 2; k++) {
+                char tmp[256];
+                if (k) { buf[o++] = ','; buf[o++] = ' '; buf[o] = 0; }
+                repr_val(v->elems[k], tmp, sizeof(tmp));
+                size_t tl = strlen(tmp);
+                if (o + tl >= cap) tl = cap - o - 1;
+                memcpy(buf + o, tmp, tl); o += tl; buf[o] = 0;
+            }
+            if (o + 1 < cap) { buf[o++] = ']'; buf[o] = 0; }
+            break;
+        }
+        case T_DICT: {
+            size_t o = 0; buf[0] = 0;
+            if (cap > 1) { buf[o++] = '{'; buf[o] = 0; }
+            int first = 1;
+            for (long k = 0; k < v->len && o < cap - 2; k++) {
+                char tb[256], vb[256];
+                if (!first) { buf[o++] = ','; buf[o++] = ' '; buf[o] = 0; }
+                first = 0;
+                repr_val(v->dkeys[k], tb, sizeof(tb));
+                repr_val(v->elems[k], vb, sizeof(vb));
+                int w = snprintf(buf + o, cap - o, "%s: %s", tb, vb);
+                if (w > 0) o += (size_t)w < cap - o ? (size_t)w : cap - o - 1;
+            }
+            if (o + 1 < cap) { buf[o++] = '}'; buf[o] = 0; }
+            break;
+        }
+        default: fmt_val(v, buf, cap); break;
+    }
+    return buf;
+}
+static const char *py_type_name_c(Val *v) {
+    if (!v) return "NoneType";
+    switch (v->tag) {
+        case T_NONE: return "NoneType";
+        case T_BOOL: return "bool";
+        case T_INT: return "int";
+        case T_FLOAT: return "float";
+        case T_STR: return "str";
+        case T_LIST: return "list";
+        case T_STRUCT: case T_DICT: return "dict";
+        case T_ENUM: return "tuple";
+        case T_PTR: return "PtrVal";
+        default: return "object";
+    }
+}
+static char *py_str_val(Val *v, char *buf, size_t cap) {
+    /* Python str(v) for hash/json dict keys */
+    if (!v) { snprintf(buf, cap, "None"); return buf; }
+    switch (v->tag) {
+        case T_STR: snprintf(buf, cap, "%s", v->s); break;
+        case T_BOOL: snprintf(buf, cap, "%s", v->i ? "True" : "False"); break;
+        case T_LIST: case T_DICT: case T_ENUM: repr_val(v, buf, cap); break;
+        default: fmt_val(v, buf, cap); break;
+    }
+    return buf;
+}
+static int val_in(Val *cont, Val *item, const char *sym) {
+    if (cont && cont->tag == T_LIST) {
+        for (long k = 0; k < cont->len; k++) if (val_eq(cont->elems[k], item)) return 1;
+        return 0;
+    }
+    if (cont && cont->tag == T_STR) {
+        if (!item || item->tag != T_STR) {
+            char m[128];
+            snprintf(m, sizeof(m), "'in <string>' requires string as left operand, not %s", py_type_name_c(item));
+            trap_now("E153", m, sym);
+        }
+        return item->len == 0 || strstr(cont->s, item->s) != NULL;
+    }
+    if (cont && cont->tag == T_DICT) {
+        if (item && (item->tag == T_DICT || item->tag == T_LIST || item->tag == T_STRUCT)) {
+            char m[128];
+            snprintf(m, sizeof(m), "unhashable type: '%s'", py_type_name_c(item));
+            trap_now("E153", m, sym);
+        }
+        return dict_get(cont, item) != NULL;
+    }
+    if (cont && cont->tag == T_ENUM) {
+        for (long k = 0; cont->s[k]; k++) {
+            Val *ch = mk_strn(cont->s + k, 1);
+            if (val_eq(ch, item)) return 1;
+        }
+        return 0;
+    }
+    {
+        char m[128];
+        snprintf(m, sizeof(m), "argument of type '%s' is not iterable", py_type_name_c(cont));
+        trap_now("E153", m, sym);
+    }
+    return 0;
 }
 static int val_eq(Val *a, Val *b) {
     if (!a || !b) return a == b;
@@ -260,6 +477,13 @@ static int val_eq(Val *a, Val *b) {
         case T_LIST:
             if (a->len != b->len) return 0;
             for (long k = 0; k < a->len; k++) if (!val_eq(a->elems[k], b->elems[k])) return 0;
+            return 1;
+        case T_DICT:
+            if (a->len != b->len) return 0;
+            for (long k = 0; k < a->len; k++) {
+                Val *bv = dict_get(b, a->dkeys[k]);
+                if (!bv || !val_eq(a->elems[k], bv)) return 0;
+            }
             return 1;
         case T_STRUCT:
             if (a->len != b->len) return 0;
@@ -315,6 +539,24 @@ static void hash_val(uint64_t *h, Val *v) {
             for (long k = 0; k < v->len; k++) { hash_strn(h, v->fnames[k], 0); hash_val(h, v->elems[k]); }
             break;
         case T_ENUM: hash_feed(h, 8); hash_strn(h, v->s, 0); break;
+        case T_DICT: {
+            hash_feed(h, 7);
+            Val *tn = dict_get_str(v, "__type__");
+            hash_strn(h, (tn && tn->tag == T_STR) ? tn->s : "dict", 0);
+            long cnt = 0;
+            for (long k = 0; k < v->len; k++)
+                if (!(v->dkeys[k] && v->dkeys[k]->tag == T_STR && strcmp(v->dkeys[k]->s, "__type__") == 0)) cnt++;
+            hash_u64(h, (uint64_t)cnt);
+            for (long k = 0; k < v->len; k++) {
+                Val *kk = v->dkeys[k];
+                if (kk && kk->tag == T_STR && strcmp(kk->s, "__type__") == 0) continue;
+                char kb[512];
+                py_str_val(kk, kb, sizeof(kb));
+                hash_strn(h, kb, (long long)strlen(kb));
+                hash_val(h, v->elems[k]);
+            }
+            break;
+        }
         default: hash_feed(h, 5); break;
     }
 }
@@ -392,13 +634,23 @@ static Val *negate(Val *a, const char *sym) {
 }
 static long long len_of(Val *v, const char *sym) {
     if (!v) trap_now("E153", "len of None", sym);
-    if (v->tag == T_LIST || v->tag == T_STRUCT) return v->len;
+    if (v->tag == T_LIST || v->tag == T_STRUCT || v->tag == T_DICT) return v->len;
     if (v->tag == T_STR) return v->len;
     if (v->tag == T_ENUM) return (long long)strlen(v->s);
     trap_now("E153", "len() argument has no length", sym);
     return 0;
 }
-static Val *index_get(Val *arr, Val *idxv, const char *sym) {
+static Val *index_get(Val *arr, Val *idxv, const char *sym, int elided) {
+    if (arr && arr->tag == T_DICT) {
+        Val *r = dict_get(arr, idxv);
+        if (r) return r;
+        if (elided) return mk_none();
+        char kb[512], m[640];
+        repr_val(idxv, kb, sizeof(kb));
+        snprintf(m, sizeof(m), "key not found: %s", kb);
+        trap_now("E150", m, sym);
+        return NULL;
+    }
     if (!idxv || idxv->tag != T_INT) trap_now("E150", "index is not an integer", sym);
     long long i = (long long)idxv->i;
     if (arr && arr->tag == T_LIST) {
@@ -419,6 +671,10 @@ static Val *index_get(Val *arr, Val *idxv, const char *sym) {
     return NULL;
 }
 static Val *field_get(Val *o, const char *f, const char *sym) {
+    if (o && o->tag == T_DICT) {
+        Val *r = dict_get_str(o, f);
+        if (r) return r;
+    }
     if (o && o->tag == T_STRUCT) {
         for (long k = 0; k < o->len; k++)
             if (strcmp(o->fnames[k], f) == 0) return o->elems[k];
@@ -430,6 +686,7 @@ static Val *field_get(Val *o, const char *f, const char *sym) {
     return NULL;
 }
 static void field_set(Val *o, const char *f, Val *val, const char *sym) {
+    if (o && o->tag == T_DICT) { dict_set(o, mk_str(f), val); return; }
     if (!o || o->tag != T_STRUCT) trap_now("E151", "field set on non-struct", sym);
     for (long k = 0; k < o->len; k++)
         if (strcmp(o->fnames[k], f) == 0) { o->elems[k] = val; return; }
@@ -492,23 +749,22 @@ static Val *json_parse_value(JParse *j) {
     char c = *j->p;
     if (c == '{') {
         j->p++;
-        Val **vals = NULL; char **names = NULL; long len = 0, cap = 0;
+        Val *d = mk_dict();
         jws(j);
-        if (*j->p == '}') { j->p++; return mk_struct("dict", names, vals, 0); }
+        if (*j->p == '}') { j->p++; return d; }
         while (1) {
             jws(j);
             Val *k = json_parse_string(j);
             jws(j);
             if (*j->p == ':') j->p++; else j->failed = 1;
             Val *v = json_parse_value(j);
-            if (len >= cap) { cap = cap * 2 + 4; names = (char**)realloc(names, sizeof(char*) * (size_t)cap); vals = (Val**)realloc(vals, sizeof(Val*) * (size_t)cap); }
-            names[len] = (char*)k->s; vals[len] = v; len++;
+            dict_set(d, k, v);
             jws(j);
             if (*j->p == ',') { j->p++; continue; }
             if (*j->p == '}') { j->p++; break; }
             j->failed = 1; break;
         }
-        return mk_struct("dict", names, vals, len);
+        return d;
     }
     if (c == '[') {
         j->p++;
@@ -661,6 +917,27 @@ static void json_encode_into(Val *v, char **outp, size_t *lenp, size_t *capp) {
         (*outp)[(*lenp)++] = '}'; (*outp)[*lenp] = 0;
         return;
     }
+    if (v && v->tag == T_DICT) {
+        if (*lenp + 2 >= *capp) { *capp = (*capp) * 2 + 64; *outp = (char*)realloc(*outp, *capp); }
+        (*outp)[(*lenp)++] = '{'; (*outp)[*lenp] = 0;
+        int first = 1;
+        for (long k = 0; k < v->len; k++) {
+            Val *kk = v->dkeys[k];
+            if (kk && kk->tag == T_STR && strcmp(kk->s, "__type__") == 0) continue;
+            if (!first) { (*outp)[(*lenp)++] = ','; (*outp)[*lenp] = 0; }
+            first = 0;
+            char kb[512], ne[600];
+            py_str_val(kk, kb, sizeof(kb));
+            json_escape_into(ne, sizeof(ne), kb);
+            char pb[700]; snprintf(pb, sizeof(pb), "\"%s\":", ne);
+            size_t pl = strlen(pb);
+            if (*lenp + pl + 1 >= *capp) { *capp = (*lenp + pl + 64) * 2; *outp = (char*)realloc(*outp, *capp); }
+            memcpy(*outp + *lenp, pb, pl); *lenp += pl; (*outp)[*lenp] = 0;
+            json_encode_into(v->elems[k], outp, lenp, capp);
+        }
+        (*outp)[(*lenp)++] = '}'; (*outp)[*lenp] = 0;
+        return;
+    }
     piece = "null";
     size_t pl = strlen(piece);
     if (*lenp + pl + 1 >= *capp) { *capp = (*lenp + pl + 64) * 2; *outp = (char*)realloc(*outp, *capp); }
@@ -688,6 +965,7 @@ static char trap_buf[512];
 static Val *mock_lookup(int idx, const char *key) {
     if (mock_depth2[idx] <= 0) return NULL;
     Val *m = mock_stack[idx][mock_depth2[idx] - 1];
+    if (m && m->tag == T_DICT) return dict_get_str(m, key);
     if (!m || m->tag != T_STRUCT) return NULL;
     for (long k = 0; k < m->len; k++)
         if (!strcmp(m->fnames[k], key)) return m->elems[k];
@@ -1201,7 +1479,7 @@ class CGen:
                         changed = True
                 elif op == "call":
                     callee = inst.get("callee") or ""
-                    if callee not in eligible or inst.get("propagate"):
+                    if callee not in eligible or inst.get("propagate") or inst.get("presult"):
                         return None
                     csig = self.prog.fns.get(callee)
                     if csig is None:
@@ -1676,10 +1954,15 @@ class CGen:
         L.append("    }")
         return L
 
-    def _err_check(self, var, propagate):
+    def _err_check(self, var, propagate, presult=False):
+        parts = []
+        if presult:
+            parts.append(f"if ({var} && {var}->tag == T_ERR && trap_fallible) {{ {var} = mk_err_result(trap_code, trap_msg); clear_trap(); }}")
         if propagate:
-            return (f"if ({var} && {var}->tag == T_ERR) {{ clear_trap(); return mk_none(); }}")
-        return f"if ({var} && {var}->tag == T_ERR) return {var};"
+            parts.append(f"if ({var} && {var}->tag == T_ERR) {{ clear_trap(); return mk_none(); }}")
+        elif not presult:
+            parts.append(f"if ({var} && {var}->tag == T_ERR) return {var};")
+        return " ".join(parts)
 
     def _inst(self, qname, inst, sizes):
         op = inst.get("op")
@@ -1733,15 +2016,8 @@ class CGen:
             L.append(f"    {{ Val *__items[] = {arr}; v{dst} = mk_list(__items, {len(elems)}); }}")
         elif op == "dictlit":
             pairs = inst.get("pairs", [])
-            consts = getattr(self, "_consts", {})
-            if all(isinstance(consts.get(kk), str) for kk, _vv in pairs):
-                arr = "{" + ", ".join(f"v{vv}" for _kk, vv in pairs) + "}"
-                narr = "{" + ", ".join(f"(char*){_c_str(consts[kk])}" for kk, _vv in pairs) + "}"
-                L.append(f"    {{ Val *__fvals[] = {arr}; char *__fnames[] = {narr};"
-                         f" v{dst} = mk_struct(\"dict\", __fnames, __fvals, {len(pairs)}); }}")
-            else:
-                self.errors.append(f"dictlit with dynamic keys in {qname}")
-                L.append(f"    v{dst} = mk_none();")
+            sets = "".join(f" dict_set(v{dst}, v{kk}, v{vv});" for kk, vv in pairs)
+            L.append(f"    {{ v{dst} = mk_dict();{sets} }}")
         elif op == "structlit":
             fields = inst.get("fields", [])
             arr = "{" + ", ".join(f"v{v}" for _n, v in fields) + "}"
@@ -1749,12 +2025,13 @@ class CGen:
             L.append(f"    {{ Val *__fvals[] = {arr}; char *__fnames[] = {narr}; "
                      f"v{dst} = mk_struct({_c_str(inst.get('type',''))}, __fnames, __fvals, {len(fields)}); }}")
         elif op == "indexget":
-            L.append(f"    v{dst} = index_get(v{inst['arr']}, v{inst['idx']}, {sym});")
+            L.append(f"    v{dst} = index_get(v{inst['arr']}, v{inst['idx']}, {sym}, {1 if inst.get('elided') else 0});")
         elif op == "indexset":
             L.append(f"    {{ Val *__a = v{inst['arr']}; Val *__i = v{inst['idx']};"
-                     f" if (!__a || __a->tag != T_LIST || !__i || __i->tag != T_INT || __i->i < 0 || __i->i >= __a->len)"
+                     f" if (__a && __a->tag == T_DICT) dict_set(__a, __i, v{inst['val']});"
+                     f" else if (!__a || __a->tag != T_LIST || !__i || __i->tag != T_INT || __i->i < 0 || __i->i >= __a->len)"
                      f" trap_now(\"E150\", \"index out of bounds\", {sym});"
-                     f" __a->elems[__i->i] = v{inst['val']}; }}")
+                     f" else __a->elems[__i->i] = v{inst['val']}; }}")
         elif op == "fieldget":
             L.append(f"    v{dst} = field_get(v{inst['obj']}, {_c_str(inst.get('field',''))}, {sym});")
         elif op == "fieldset":
@@ -1788,6 +2065,8 @@ class CGen:
                 L.append(f"    v{dst} = mk_bool(truthy({a}) && truthy({bb}));")
             elif b == "or":
                 L.append(f"    v{dst} = mk_bool(truthy({a}) || truthy({bb}));")
+            elif b == "in":
+                L.append(f"    v{dst} = mk_bool(val_in({bb}, {a}, {sym}));")
             else:
                 self.errors.append(f"binop '{b}' in {qname}")
                 L.append(f"    v{dst} = mk_none();")
@@ -1820,8 +2099,7 @@ class CGen:
                 L.append(f"    if (({src}->tag == T_STR || {src}->tag == T_LIST) && {src}->len < {inst['min_len']})"
                          f" trap_now(\"E112\", \"refined type violated at runtime\", {sym});")
         elif op == "resultunwrap":
-            self.errors.append(f"resultunwrap in {qname}")
-            L.append(f"    v{dst} = mk_none();")
+            L.append(f"    {{ int __e = 0; v{dst} = result_unwrap(v{inst['src']}, &__e); if (__e) return v{dst}; }}")
         elif op == "closure":
             self.errors.append(f"closure/lambda in {qname}")
             L.append(f"    v{dst} = mk_none();")
@@ -1919,12 +2197,13 @@ class CGen:
         callee = inst.get("callee") or ""
         args = [f"v{a}" for a in inst.get("args", [])]
         prop = bool(inst.get("propagate"))
+        pres = bool(inst.get("presult"))
         typeargs = inst.get("typeargs") or []
         # builtin?
         short = callee[5:] if callee.startswith("std::") else callee
         if callee in self.fns:
             L = [f"    v{dst} = {_sy(callee)}({', '.join(args)});",
-                 f"    {self._err_check(f'v{dst}', prop)}"]
+                 f"    {self._err_check(f'v{dst}', prop, pres)}"]
             return L
         if short == "print":
             a0 = args[0] if args else "mk_none()"
@@ -1941,7 +2220,7 @@ class CGen:
         if short == "fs.read":
             a0 = args[0] if args else "mk_none()"
             L = [f"    v{dst} = fs_read({a0}->s, {sym});",
-                 f"    {self._err_check(f'v{dst}', prop)}"]
+                 f"    {self._err_check(f'v{dst}', prop, pres)}"]
             return L
         if short == "fs.write":
             L = []
@@ -1949,7 +2228,7 @@ class CGen:
             L.append(f"    else {{ FILE *__f = fopen({args[0]}->s, \"w\");"
                      f" if (!__f) {{ v{dst} = trap_fallible_ret(\"E904\", \"!FS write failed\", {sym}); }}"
                      f" else {{ char __b[4096]; fmt_val({args[1]}, __b, sizeof(__b)); fputs(__b, __f); fclose(__f); v{dst} = mk_none(); }} }}")
-            L.append(f"    {self._err_check(f'v{dst}', prop)}")
+            L.append(f"    {self._err_check(f'v{dst}', prop, pres)}")
             return L
         if short == "fs.exists":
             return [f"    v{dst} = mk_bool(access({args[0]}->s, 0) == 0 || fopen({args[0]}->s, \"r\") != NULL);"]
@@ -1957,7 +2236,7 @@ class CGen:
             a0 = args[0] if args else "mk_none()"
             return [f"    if (mock_depth2[1] > 0) {{ v{dst} = mock_str_result(mock_lookup(1, {a0}->s), \"Net\", {a0}->s, {sym}); }}"
                     f"    else {{ v{dst} = trap_fallible_ret(\"E903\", \"capability !Net denied (native backend)\", {sym}); }}",
-                    f"    {self._err_check(f'v{dst}', prop)}"]
+                    f"    {self._err_check(f'v{dst}', prop, pres)}"]
         if short == "clock.now":
             return [f"    v{dst} = mk_int((int64_t)time(NULL));"]
         if short == "rand.int":
@@ -1982,14 +2261,18 @@ class CGen:
             a0 = args[0] if args else "mk_none()"
             tname = typeargs[0] if typeargs else ""
             L = [f"    v{dst} = json_decode({a0}->s, {_c_str(tname)}, {sym});",
-                 f"    {self._err_check(f'v{dst}', prop)}"]
+                 f"    {self._err_check(f'v{dst}', prop, pres)}"]
             return L
         # unresolved callee: maybe a user fn under a short name
         shortname = callee.rsplit("::", 1)[-1].rsplit(".", 1)[-1]
         for q in self.fns:
             if q.endswith("::" + shortname):
                 return [f"    v{dst} = {_sy(q)}({', '.join(args)});",
-                        f"    {self._err_check(f'v{dst}', prop)}"]
+                        f"    {self._err_check(f'v{dst}', prop, pres)}"]
+        if short in ("Ok", "Err"):
+            a0 = args[0] if args else "mk_none()"
+            return [f"    v{dst} = mk_result({1 if short == 'Ok' else 0}, {a0});",
+                    f"    {self._err_check(f'v{dst}', prop, pres)}"]
         self.errors.append(f"call to '{callee}' in {qname}")
         return [f"    v{dst} = mk_none();"]
 
@@ -2012,21 +2295,20 @@ class CGen:
                     f" if ({obj}->tag == T_STR) v{dst} = mk_strn({obj}->s + __lo, __hi - __lo);"
                     f" else v{dst} = mk_list({obj}->elems + __lo, __hi - __lo); }}"]
         if method == "contains":
-            return [f"    {{ int __f = 0; if ({obj}->tag == T_LIST) for (long k = 0; k < {obj}->len; k++) if (val_eq({obj}->elems[k], {args[0]})) __f = 1;"
-                    f" if ({obj}->tag == T_STR) __f = strstr({obj}->s, {args[0]}->s) != NULL;"
-                    f" v{dst} = mk_bool(__f); }}"]
+            a0 = args[0] if args else "mk_none()"
+            return [f"    v{dst} = mk_bool(val_in({obj}, {a0}, {sym}));"]
         if method == "sum":
             return [f"    {{ Val *__t = mk_int(0); for (long k = 0; k < {obj}->len; k++) __t = arith(\"+\", __t, {obj}->elems[k], {sym}); v{dst} = __t; }}"]
         if method == "iter":
             return [f"    v{dst} = mk_list({obj}->elems, {obj}->len);"]
         if method == "keys":
-            return [f"    {{ Val *__l = mk_list(NULL, 0); for (long k = 0; k < {obj}->len; k++) list_push(__l, mk_str({obj}->fnames[k])); v{dst} = __l; }}"]
+            return [f"    {{ Val *__l = mk_list(NULL, 0); if ({obj} && {obj}->tag == T_DICT) {{ for (long k = 0; k < {obj}->len; k++) list_push(__l, {obj}->dkeys[k]); }} else if ({obj} && {obj}->tag == T_STRUCT) {{ for (long k = 0; k < {obj}->len; k++) list_push(__l, mk_str({obj}->fnames[k])); }} v{dst} = __l; }}"]
         if method == "values":
             return [f"    v{dst} = mk_list({obj}->elems, {obj}->len);"]
         if method == "get":
             if not args:
                 return [f"    v{dst} = field_get({obj}, \"value\", {sym});"]
-            return [f"    v{dst} = mk_none();"]
+            return [f"    {{ Val *__r = NULL; if ({obj} && {obj}->tag == T_DICT) __r = dict_get({obj}, {args[0]}); else if ({obj} && {obj}->tag == T_STRUCT && {args[0]}->tag == T_STR) {{ for (long k = 0; k < {obj}->len; k++) if (!strcmp({obj}->fnames[k], {args[0]}->s)) {{ __r = {obj}->elems[k]; break; }} }} v{dst} = __r ? __r : mk_none(); }}"]
         if method == "set":
             return [f"    field_set({obj}, \"value\", {args[0]}, {sym}); v{dst} = mk_none();"]
         if method == "join":
@@ -2047,6 +2329,22 @@ class CGen:
                     f" while (1) {{ const char *__hit = strstr(__cur, __sep);"
                     f" if (!__hit) {{ list_push(__l, mk_strn(__cur, strlen(__cur))); break; }}"
                     f" list_push(__l, mk_strn(__cur, (size_t)(__hit - __cur))); __cur = __hit + strlen(__sep); }} v{dst} = __l; }} }}"]
+        if method == "insert":
+            a0 = args[0] if args else "mk_none()"
+            a1 = args[1] if len(args) > 1 else "mk_bool(1)"
+            return [f"    {{ int __ex = 0; if ({obj} && {obj}->tag == T_DICT) __ex = dict_set({obj}, {a0}, {a1}); else trap_now(\"E153\", \"insert on non-dict\", {sym}); v{dst} = mk_bool(!__ex); }}"]
+        if method == "remove":
+            a0 = args[0] if args else "mk_none()"
+            return [f"    {{ int __ex = 0; if ({obj} && {obj}->tag == T_DICT) __ex = dict_del({obj}, {a0}); else trap_now(\"E153\", \"remove on non-dict\", {sym}); v{dst} = mk_bool(__ex); }}"]
+        if method in ("is_ok", "is_err", "unwrap_or"):
+            a0 = args[0] if args else "mk_none()"
+            if method == "is_ok":
+                tail = f"v{dst} = mk_bool(__t == 1);"
+            elif method == "is_err":
+                tail = f"v{dst} = mk_bool(__t == 0);"
+            else:
+                tail = f"{{ Val *__v = dict_get_str({obj}, \"value\"); v{dst} = (__t == 1 && __v) ? __v : {a0}; }}"
+            return [f"    {{ int __t = result_tag({obj}); if (__t < 0) trap_now(\"E153\", \"{method} on non-Result\", {sym}); {tail} }}"]
         _derive_suffix = {"eq": "eq", "equals": "eq", "hash": "hash",
                           "to_json": "to_json", "to_cli": "to_cli"}.get(method)
         if _derive_suffix:

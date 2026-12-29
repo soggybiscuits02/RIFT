@@ -66,8 +66,9 @@ body. `ens` binds `res` (the result) and `old(x)` (pre-call value).
 ## 3. Types
 
 Primitives: `u8 u16 u32 u64 i8 i16 i32 i64 f32 f64 bool str bytes void`.
-Composites: `[T]`, `T?`, `~[T]`, `own T`, `vec[T, N]`, named structs,
-named/inline enums, refined aliases.
+Composites: `[T]`, `T?`, `~[T]`, `own T`, `vec[T, N]`, `Map[K, V]`,
+`Set[T]`, `Result[T, E]`, named structs, named/inline enums, refined
+aliases.
 
 - **Boundary signatures are explicit**: every parameter needs a type
   (`E120` otherwise). Bodies use HM-lite local inference with
@@ -82,6 +83,19 @@ named/inline enums, refined aliases.
 - Structs are nominal; construction is positional `Item("a", 1.0)`.
   Enum values are bare variants; `Some(x)`/`None` are the `T?` values
   (runtime: raw value / `None`).
+- **Maps, sets, results**: `Map[K, V]` literals use `{k: v, ...}`
+  (`{}` is an empty map), `Set[T]` literals use `{a, b, ...}`; indexing
+  a map by a missing key traps `E150` (`key not found: <repr>`), and
+  map methods are `get` (returns `V?`), `keys`, `values`, `contains`,
+  `insert` (true iff the key is new), `remove` (true iff removed);
+  set methods are `contains`, `insert`, `remove`, `keys`. Sets are
+  maps to `true` at runtime. `Result[T, E]` values are built with
+  `Ok(x)` / `Err(e)` (unless user fns of those names exist); methods
+  `is_ok`, `is_err`, `unwrap_or(d)`. The prefix `try e` (E184 unless
+  `e` and the enclosing return type are both `Result[_, E]` with
+  matching `E`) unwraps an `Ok` payload, returns an `Err` unchanged,
+  and converts a fallible trap raised inside `e` into a synthetic
+  `Err({code, msg})` value; `?` on a `Result` is `E185` (use `try`).
 - **Derives**: `@derive(Eq, Hash, Json, Cli)` on a struct type lowers
   (AST-to-AST, in `prepare_program`) to generated functions
   `Type__eq` / `Type__hash` / `Type__to_json` / `Type__from_json` /
@@ -382,7 +396,9 @@ backend and asserts byte-identical stdout and trap lines.
    modules via the same C (`rift build --wasm`, zig cc
    `wasm32-wasi`). The native/WASI subset is explicit: constructs
    outside it fail codegen with `E300` instead of silently changing
-   semantics. Cranelift/LLVM remain roadmap for the Rust port.
+   semantics. The native subset covers maps/sets (including dynamic
+   keys), `Result`, and `try`; closures/`callval` remain `E300`.
+   Cranelift/LLVM remain roadmap for the Rust port.
 2. **Tier-2 SMT** covers the modelled subset above; full functional
    translation (loops with invariants, interprocedural summaries,
    array contents beyond lengths) is roadmap.

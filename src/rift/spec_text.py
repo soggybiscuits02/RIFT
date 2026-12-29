@@ -9,6 +9,7 @@ IMPORTS: use std/{fs, json}   use std/net/http   (tree groups, one line)
 TYPES:  u8 u16 u32 u64 i8 i16 i32 i64 f32 f64 bool str bytes void
         [T] list   T? optional   ~[T] second-class view   own T linear
         vec[f32, 8] SIMD   enum[Admin, Member] inline   Port refined (below)
+        Map[K,V]/Set[T] dict+set literals, Result[T,E] Ok/Err + try (E184/E185)
 STRUCT: type User: <newline indented fields `name: Type`>   (canonical block form)
         or inline: type Item: { name: str, price: f64 }
 REFINED: type Port: u16 where 1..=65535      type NonEmpty: str where _.len() > 0

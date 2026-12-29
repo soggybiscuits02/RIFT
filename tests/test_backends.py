@@ -227,6 +227,95 @@ fn main() !IO,FS:
             '{"id":1,"name":"ada","role":"Admin"}',
         ])
 
+    def test_map_set_agree_everywhere(self):
+        src = """\
+fn main() !IO:
+  mut m: Map[str, i64] = {"a": 1, "b": 2}
+  let k: str = "c"
+  m.insert(k, 3)
+  m[k] = 3
+  let nums: Map[i64, str] = {10: "x", 20: "y"}
+  print(m)
+  print(nums)
+  print(m["a"] + m[k])
+  print(m.get("zz"))
+  print(m.contains("b"))
+  print(m.keys())
+  print(m.values())
+  print(m.remove("a"))
+  print(m.remove("a"))
+  print(m)
+  mut s: Set[i64] = {1, 2, 3}
+  print(s)
+  print(s.contains(2))
+  print(s.insert(2))
+  print(s.insert(4))
+  print(s.keys())
+  print(s.remove(1))
+  print(s)
+  print(hash(m))
+"""
+        self.assert_all_agree(src, [
+            "{a: 1, b: 2, c: 3}", "{10: x, 20: y}", "4", "None", "true",
+            "[a, b, c]", "[1, 2, 3]", "true", "false", "{b: 2, c: 3}",
+            "{1: true, 2: true, 3: true}", "true", "false", "true",
+            "[1, 2, 3, 4]", "true", "{2: true, 3: true, 4: true}",
+            "3807400437052947028",
+        ])
+
+    def test_result_try_agree_everywhere(self):
+        src = """\
+use std/{fs, json}
+
+fn read_or(path: str) -> Result[str, str] !FS:
+  let raw: str = fs.read(path)
+  ret Ok(raw)
+
+fn try_read(path: str) -> Result[str, str] !FS:
+  let raw: str = try read_or(path)
+  ret Ok(raw)
+
+fn parse_or(s: str) -> Result[i64, str]:
+  let v: i64 = json.decode(s)
+  ret Ok(v)
+
+fn try_parse(s: str) -> Result[i64, str]:
+  let v: i64 = try parse_or(s)
+  ret Ok(v)
+
+fn main() !IO,FS:
+  print(try_read("/nonexistent-xyz-123.txt"))
+  with FS.mock({"/a.txt": "hello"}):
+    print(try_read("/a.txt"))
+  let bad = try_parse("not json")
+  print(bad.is_err())
+  print(bad.unwrap_or(3))
+  print(try_parse("41"))
+  let ok_r = Ok(7)
+  print(ok_r)
+  print(ok_r.is_ok())
+  print(ok_r.unwrap_or(0))
+  let e: Result[i64, str] = Err("x")
+  print(e.is_err())
+  print(e.unwrap_or(9))
+"""
+        self.assert_all_agree(src, [
+            "{tag: Err, value: {code: E904, msg: !FS read: file not found: /nonexistent-xyz-123.txt}}",
+            "{tag: Ok, value: hello}", "true", "3",
+            "{tag: Ok, value: 41}", "{tag: Ok, value: 7}", "true", "7",
+            "true", "9",
+        ])
+
+    def test_missing_key_traps_everywhere(self):
+        src = """\
+fn main() !IO:
+  let m: Map[str, i64] = {"a": 1}
+  print(m["zz"])
+"""
+        res = self.assert_all_agree(src)
+        for name, (_l, err, _rc) in res.items():
+            self.assertTrue(err.startswith("ERROR E150 key not found: 'zz'"), f"{name}: {err}")
+
     def test_derive_agrees_everywhere(self):
         # @derive(Eq, Hash, Json, Cli): generated functions must produce
         # byte-identical results (incl. the exact hash) on all backends.
