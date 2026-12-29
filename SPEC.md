@@ -20,7 +20,8 @@ so under *v0.1 limitations*.
 - **20 hard keywords** (cannot be identifiers):
   `fn let mut type enum if else for in match ret use pub test prop req ens with as await`
 - **Contextual keywords** (act as keywords only in their slot):
-  `where own verify old` (+ parser-contextual `while`, `assert`).
+  `where own verify old extern async par` (+ parser-contextual
+  `while`, `assert`).
 - Sigils: `?` propagate/optional, `!` effect or force-unwrap, `@`
   attribute/capability, `~` borrow view, `..`/`..=` ranges.
 - No semicolons. Blocks open with `:` + newline + indent; they close
