@@ -118,7 +118,7 @@ def serve_stdio(prog, call_fn, instream=None, outstream=None, tools=None,
             send({"jsonrpc": "2.0", "id": rid, "result": {
                 "protocolVersion": "2024-11-05",
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": server_name, "version": "0.1.0"}}})
+                "serverInfo": {"name": server_name, "version": "0.3.0"}}})
         elif method == "ping":
             send({"jsonrpc": "2.0", "id": rid, "result": {}})
         elif method == "tools/list":
