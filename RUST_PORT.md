@@ -9,7 +9,7 @@ sub-millisecond latency on multi-file projects, so agent loops stop
 paying interpreter startup (~80-200ms per CLI call today; ~1-15ms
 warm via the Python daemon) altogether.
 
-Status: **M0–M3 implemented**. Std-only Rust workspace in `crates/`
+Status: **M0–M3 + M4a implemented**. Std-only Rust workspace in `crates/`
 (zero external crates: BLAKE2b and JSON are in-tree, byte-identical
 to the Python oracle). `rift-core` covers lexer/parser/fmt/Tier-0
 checker/store/derive/loader with golden-corpus + differential-probe
@@ -19,9 +19,11 @@ daemon per §5.3. `bench/agent_eval.py` daemon track passes on
 `riftd` with identical pass/tokens/turns (select via env
 `RIFT_DAEMON_BIN`). A toolchain is installable in the dev sandbox
 via `scripts/install-rust.sh` (rustc/cargo 1.88.0; falls back to
-npm-assembled components when rustup is unreachable). M4 (RIR
-lowering + interpreter + cgen parity, §6) is deferred: Python
-remains the backend oracle.
+npm-assembled components when rustup is unreachable). `crates/rift-rir` (M4a) covers RIR lowering + Perceus/Fuel passes
+with byte-identical RIR JSON vs Python (differential probe: golden
+corpus + examples + feature snippets). Remaining M4: interpreter
+(M4b) and cgen emitter (M4c) — Python remains the backend oracle
+for execution.
 
 ## 1. Principles
 
