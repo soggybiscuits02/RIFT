@@ -252,6 +252,12 @@ class DevMcp:
                 return fail({"ok": False, "patched": symbol, "diagnostics": diags})
             with open(item.abspath, "w", encoding="utf-8") as fh:
                 fh.write(updated)
+            if auto_fixed:
+                # auto_fix changed the written text beyond the
+                # spliced replacement; re-index so the cached
+                # store reflects the post-fix signatures instead
+                # of serving the pre-fix in-memory splice.
+                store.index_file(item.module, item.file, item.abspath, updated)
         result = {"ok": True, "patched": symbol, "hash": new_hash, "diagnostics": []}
         if auto_fixed:
             result["auto_fixed"] = auto_fixed

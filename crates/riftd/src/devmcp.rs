@@ -655,7 +655,47 @@ impl DevMcp {
                 let mut entry = arc.write().unwrap();
                 let _ = self.ensure_fresh(&mut entry, &key);
                 let snap = entry.store.snapshot();
-                let _ = entry.store.patch(&symbol, &replacement, expect_hash.as_deref(), false);
+                // Simulate the Python daemon's in-memory patch,
+                // including its auto_fix re-index of the post-fix
+                // text (the file itself is written by the proxy).
+                if let Some(item) = entry.store.resolve(&symbol).cloned() {
+                    if entry
+                        .store
+                        .patch(&symbol, &replacement, expect_hash.as_deref(), false)
+                        .is_ok()
+                    {
+                        if arg_truthy(args, "auto_fix") {
+                            if let Some(updated) =
+                                entry.store.files.get(&item.abspath).cloned()
+                            {
+                                if let Ok(vdiags) =
+                                    check_single(&updated, &item.module, &item.file)
+                                {
+                                    if !vdiags.is_empty() {
+                                        let (fixed_src, nfix) =
+                                            apply_safe_fixes(&updated, &vdiags);
+                                        if nfix > 0 {
+                                            if let Ok(fd) = check_single(
+                                                &fixed_src,
+                                                &item.module,
+                                                &item.file,
+                                            ) {
+                                                if fd.is_empty() {
+                                                    let _ = entry.store.index_file(
+                                                        &item.module,
+                                                        &item.file,
+                                                        &item.abspath,
+                                                        &fixed_src,
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 snap
             };
             let result = self.proxy_call("rift_patch", args);
@@ -789,6 +829,19 @@ impl DevMcp {
                     }
                     std::fs::write(&item.abspath, &updated_src)
                         .map_err(|e| CallErr::Msg(format!("{}", e)))?;
+                    if auto_fixed > 0 {
+                        // Keep the cached store in sync with the
+                        // post-fix text (the in-memory splice still
+                        // holds the unfixed replacement). fixed_src
+                        // already parsed clean, so index_file's lex
+                        // cannot fail here.
+                        let _ = store.index_file(
+                            &item.module,
+                            &item.file,
+                            &item.abspath,
+                            &updated_src,
+                        );
+                    }
                     Ok(Phase::Applied {
                         new_hash,
                         auto_fixed,
