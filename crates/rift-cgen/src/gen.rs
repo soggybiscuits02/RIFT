@@ -61,15 +61,46 @@ impl<'a> CGen<'a> {
         };
         let mut out: Vec<String> = vec![runtime, self.structs_c.clone()];
         self.compute_scalar();
+        let caps_map: HashMap<String, Vec<String>> = {
+            let mut caps: HashMap<String, Vec<String>> = HashMap::new();
+            for (_q, fn_) in self.fns.iter() {
+                for (_bid, blk) in &fn_.blocks {
+                    for inst in &blk.insts {
+                        if matches!(ig(inst, "op"), Some(Json::Str(s)) if s == "closure") {
+                            if let Some(Json::Str(fname)) = ig(inst, "fn") {
+                                let keys: Vec<String> = match ig(inst, "captures") {
+                                    Some(Json::Object(p)) => {
+                                        p.iter().map(|(k, _)| k.clone()).collect()
+                                    }
+                                    _ => Vec::new(),
+                                };
+                                caps.insert(fname.clone(), keys);
+                            }
+                        }
+                    }
+                }
+            }
+            caps
+        };
+        self.lambda_caps = caps_map;
+        let mut lam_names: Vec<String> = self.lambda_caps.keys().cloned().collect();
+        lam_names.sort();
+        self.lambda_ids = lam_names
+            .iter()
+            .enumerate()
+            .map(|(i, q)| (q.clone(), i as i64))
+            .collect();
         // forward declarations
         let mut sorted_names: Vec<String> = self.fns.iter().map(|(k, _)| k.clone()).collect();
         sorted_names.sort();
         for qname in &sorted_names {
             let fn_ = self.fn_get(qname).unwrap();
-            let params: Vec<String> = (0..fn_.params.len())
-                .map(|i| format!("Val *a{}", i))
-                .collect();
-            let params = params.join(", ");
+            let mut plist: Vec<String> = Vec::new();
+            if self.lambda_caps.contains_key(qname) {
+                plist.push("Val *__cl".to_string());
+            }
+            plist.extend((0..fn_.params.len()).map(|i| format!("Val *a{}", i)));
+            let params = plist.join(", ");
             out.push(format!("static Val *{}_impl({});", sy(qname), params));
             out.push(format!("static Val *{}({});", sy(qname), params));
             if let Some(meta) = self.scalar.get(qname) {
@@ -89,6 +120,9 @@ impl<'a> CGen<'a> {
                     cps
                 ));
             }
+        }
+        if !self.lambda_ids.is_empty() {
+            out.push("static Val *closure_call(Val *, Val **, long, const char *);".to_string());
         }
         let pollers: Vec<String> = {
             let mut v: Vec<String> = self
@@ -112,6 +146,9 @@ impl<'a> CGen<'a> {
                 out.push(src);
             }
             out.push(self.impl_(qname, &fn_));
+        }
+        if !self.lambda_ids.is_empty() {
+            out.push(self.closure_dispatch());
         }
         out.push("int main(void) {".to_string());
         out.push("    init_limits();".to_string());
@@ -205,11 +242,44 @@ impl<'a> CGen<'a> {
         self.release || self.total_fns.contains(qname)
     }
 
+    fn closure_dispatch(&self) -> String {
+        let mut lines: Vec<String> = vec![
+            "static Val *closure_call(Val *__cl, Val **__args, long __n, const char *__sym) {".to_string(),
+            "    if (!__cl || __cl->tag != T_CLOSURE) { char fb[61]; fmt_val(__cl, fb, sizeof(fb)); char m[160]; snprintf(m, sizeof(m), \"value is not callable: %s\", fb); trap_now(\"E162\", m, __sym); }".to_string(),
+            "    switch (__cl->i) {".to_string(),
+        ];
+        let mut entries: Vec<(&String, &i64)> = self.lambda_ids.iter().collect();
+        entries.sort_by_key(|(_, id)| **id);
+        for (qname, lid) in entries {
+            let fn_ = self.fn_get(qname).unwrap();
+            let mut cargs: Vec<String> = vec!["__cl".to_string()];
+            cargs.extend((0..fn_.params.len()).map(|i| format!("__args[{}]", i)));
+            lines.push(format!(
+                "        case {}: return {}({});",
+                lid,
+                sy(qname),
+                cargs.join(", ")
+            ));
+        }
+        lines.push("        default: { char m[160]; snprintf(m, sizeof(m), \"missing closure fn %s\", __cl->s ? __cl->s : \"\"); trap_now(\"E162\", m, __sym); }".to_string());
+        lines.push("    }".to_string());
+        lines.push("    return mk_none();".to_string());
+        lines.push("}".to_string());
+        lines.join("\n")
+    }
+
     fn wrapper(&self, qname: &str, fn_: &RirFn) -> String {
-        let params: Vec<String> = (0..fn_.params.len())
-            .map(|i| format!("Val *a{}", i))
-            .collect();
-        let arglist: Vec<String> = (0..fn_.params.len()).map(|i| format!("a{}", i)).collect();
+        let is_lambda = self.lambda_caps.contains_key(qname);
+        let mut params: Vec<String> = Vec::new();
+        if is_lambda {
+            params.push("Val *__cl".to_string());
+        }
+        params.extend((0..fn_.params.len()).map(|i| format!("Val *a{}", i)));
+        let mut arglist: Vec<String> = Vec::new();
+        if is_lambda {
+            arglist.push("__cl".to_string());
+        }
+        arglist.extend((0..fn_.params.len()).map(|i| format!("a{}", i)));
         if self.release {
             return [
                 format!("static Val *{}({}) {{", sy(qname), params.join(", ")),
@@ -285,6 +355,14 @@ impl<'a> CGen<'a> {
             .collect();
         let mut regs: HashSet<i64> = HashSet::new();
         let mut slots: HashSet<String> = fn_.slots.iter().cloned().collect();
+        if let Some(caps) = self.lambda_caps.get(qname).cloned() {
+            let ps: HashSet<String> = fn_.param_slots.iter().cloned().collect();
+            for c in &caps {
+                if !ps.contains(c) {
+                    slots.insert(c.clone());
+                }
+            }
+        }
         for (_bid, blk) in &fn_.blocks {
             for inst in &blk.insts {
                 if let Some(d) = ii_opt(inst, "dst") {
@@ -300,9 +378,11 @@ impl<'a> CGen<'a> {
             let _ = &slots;
         }
         let mut lines: Vec<String> = Vec::new();
-        let params: Vec<String> = (0..fn_.params.len())
-            .map(|i| format!("Val *a{}", i))
-            .collect();
+        let mut params: Vec<String> = Vec::new();
+        if self.lambda_caps.contains_key(qname) {
+            params.push("Val *__cl".to_string());
+        }
+        params.extend((0..fn_.params.len()).map(|i| format!("Val *a{}", i)));
         lines.push(format!(
             "static Val *{}_impl({}) {{",
             sy(qname),
@@ -320,6 +400,18 @@ impl<'a> CGen<'a> {
         }
         for (i, slot) in fn_.param_slots.iter().enumerate() {
             lines.push(format!("    slot_{} = a{};", sanitize(slot), i));
+        }
+        if let Some(caps) = self.lambda_caps.get(qname).cloned() {
+            let ps: HashSet<String> = fn_.param_slots.iter().cloned().collect();
+            for c in &caps {
+                if !ps.contains(c) {
+                    lines.push(format!(
+                        "    slot_{} = closure_get_str(__cl, {});",
+                        sanitize(c),
+                        c_str(c)
+                    ));
+                }
+            }
         }
         self.consts = HashMap::new();
         for (_bid, blk) in &fn_.blocks {

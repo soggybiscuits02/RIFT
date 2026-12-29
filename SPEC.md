@@ -397,7 +397,8 @@ backend and asserts byte-identical stdout and trap lines.
    `wasm32-wasi`). The native/WASI subset is explicit: constructs
    outside it fail codegen with `E300` instead of silently changing
    semantics. The native subset covers maps/sets (including dynamic
-   keys), `Result`, and `try`; closures/`callval` remain `E300`.
+   keys), `Result`, `try`, and closures (including `callval`,
+   `map`/`filter` callbacks, and `Mutex.with_lock`).
    Cranelift/LLVM remain roadmap for the Rust port.
 2. **Tier-2 SMT** covers the modelled subset above; full functional
    translation (loops with invariants, interprocedural summaries,
