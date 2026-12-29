@@ -103,7 +103,7 @@ replay mcp spec eval migrate import-py import-ts` — run
 ## Development
 
 ```sh
-python3 -m unittest discover -s tests   # 109 tests, ~8s
+python3 -m unittest discover -s tests   # 115 tests, ~8s
 ```
 
 Layout: `src/rift/` (lexer, parser, checker, RIR, interpreter,

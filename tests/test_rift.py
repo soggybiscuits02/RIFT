@@ -1709,5 +1709,52 @@ class TestExternFFI(unittest.TestCase):
                                  "E095", cmd)
 
 
+class TestBindgen(unittest.TestCase):
+    """rift bindgen: C prototypes -> extern fn decls; unsupported
+    constructs become TODO comments, never guessed signatures."""
+
+    SAMPLE = """
+typedef struct sqlite3 sqlite3;
+typedef unsigned long long myflags;
+double cos(double x);
+char *strdup(const char *s);
+int sqlite3_open(const char *filename, sqlite3 **ppDb);
+int sqlite3_exec(sqlite3 *db, const char *sql, int (*cb)(void*,int,char**,char**), void *arg, char **errmsg);
+const char *sqlite3_errmsg(sqlite3 *db);
+myflags get_flags(void);
+int printf_like(const char *fmt, ...);
+int point_sum(struct Point p);
+void cleanup(void *ptr);
+unsigned char *raw_bytes(const unsigned char *in, size_t len);
+"""
+
+    def test_mapping_and_todos(self):
+        from rift.bindgen import bindgen_header
+        out = bindgen_header(self.SAMPLE, "sample.h")
+        self.assertIn("extern fn cos(x: f64) -> f64 !Unsafe", out)
+        self.assertIn("extern fn strdup(s: str) -> str !Unsafe", out)
+        self.assertIn("extern fn sqlite3_open(filename: str, ppDb: Ptr) -> i32 !Unsafe", out)
+        self.assertIn("extern fn sqlite3_errmsg(db: Ptr) -> str !Unsafe", out)
+        self.assertIn("extern fn get_flags() -> u64 !Unsafe", out)
+        self.assertIn("extern fn cleanup(ptr: Ptr) !Unsafe", out)
+        self.assertIn("extern fn raw_bytes(in_: Ptr, len: u64) -> Ptr !Unsafe", out)
+        # unsupported: fn-pointer param, varargs, struct-by-value
+        self.assertIn("sqlite3_exec skipped", out)
+        self.assertIn("printf_like skipped", out)
+        self.assertIn("point_sum skipped", out)
+        # and the generated bindings pass Tier-0 cleanly
+        _p, _c, diags = compile_src(out)
+        self.assertEqual([d.id for d in diags], [])
+
+    def test_cli_bindgen(self):
+        with tempfile.TemporaryDirectory() as td:
+            hpath = os.path.join(td, "x.h")
+            with open(hpath, "w") as fh:
+                fh.write("double cos(double x);\n")
+            p = cli(["bindgen", hpath], cwd=td)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertIn("extern fn cos(x: f64) -> f64 !Unsafe", p.stdout)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

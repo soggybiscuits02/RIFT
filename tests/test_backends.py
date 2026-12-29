@@ -494,5 +494,175 @@ void *null_ptr(void) { return NULL; }
             self.assertEqual(lines, expected)
 
 
+class TestThreadedTraps(unittest.TestCase):
+    """Traps inside --threaded par workers record into the branch arg
+    header and re-trap deterministically at join (branch order):
+    identical ERROR line, prior stdout flushed, rc=1 — never a lost
+    trap or abort() from a worker thread."""
+
+    def _build_threaded(self, src):
+        from rift.cgen import compile_c, generate_c
+        f = parse_source(src, "prog", "prog.rf")
+        prog, chk = prepare_program({"prog": f})
+        diags = chk.check_program()
+        if diags:
+            raise AssertionError(f"check errors: {[d.id for d in diags]}")
+        fns = lower_program(prog, chk)
+        csrc = generate_c(prog, fns, "prog::main", threaded=True)
+        td = tempfile.mkdtemp(prefix="rift-thrtrap-")
+        out = os.path.join(td, "prog")
+        compile_c(csrc, out, "native", threaded=True)
+        os.chmod(out, 0o755)
+        return out
+
+    @unittest.skipUnless(HAS_GCC, "gcc required")
+    def test_divzero_in_worker_propagates(self):
+        src = ("fn boom() -> i64:\n"
+               "  mut z: i64 = 0\n"
+               "  ret 10 / z\n\n"
+               "fn ok() -> i64:\n"
+               "  ret 7\n\n"
+               "fn main() !IO:\n"
+               '  print("before")\n'
+               "  let rs = par [ok(), boom()]\n"
+               "  print(rs)\n"
+               '  print("after")\n')
+        path = self._build_threaded(src)
+        try:
+            lines, err, rc = run_native(path)
+        finally:
+            shutil.rmtree(os.path.dirname(path), ignore_errors=True)
+        self.assertEqual(lines, ["before"])
+        self.assertEqual(rc, 1)
+        self.assertIn("ERROR E152 division by zero (at prog::boom)", err)
+
+    @unittest.skipUnless(HAS_GCC, "gcc required")
+    def test_fuel_exhaustion_in_worker_propagates(self):
+        src = ("fn spin() -> i64:\n"
+               "  mut i: i64 = 0\n"
+               "  while i >= 0:\n"
+               "    i = i + 1\n"
+               "  ret i\n\n"
+               "fn main() !IO:\n"
+               '  print("start")\n'
+               "  let rs = par [spin()]\n"
+               "  print(rs)\n")
+        path = self._build_threaded(src)
+        try:
+            lines, err, rc = run_native(path, env={"RIFT_FUEL": "2000"})
+        finally:
+            shutil.rmtree(os.path.dirname(path), ignore_errors=True)
+        self.assertEqual(lines, ["start"])
+        self.assertEqual(rc, 1)
+        self.assertIn("ERROR E901 fuel exhausted (at prog::spin)", err)
+
+    @unittest.skipUnless(HAS_GCC, "gcc required")
+    def test_mem_limit_in_worker_propagates(self):
+        src = ("type Item:\n"
+               "  a: i64\n"
+               "  b: i64\n\n"
+               "fn grow() -> i64:\n"
+               "  mut s: i64 = 0\n"
+               "  mut i: i64 = 0\n"
+               "  while i < 10000000:\n"
+               "    let it = Item(i, i + 1)\n"
+               "    s = s + it.a\n"
+               "    i = i + 1\n"
+               "  ret s\n\n"
+               "fn main() !IO:\n"
+               '  print("start")\n'
+               "  let rs = par [grow()]\n"
+               "  print(rs)\n")
+        path = self._build_threaded(src)
+        try:
+            lines, err, rc = run_native(path, env={"RIFT_MEM": "100000"})
+        finally:
+            shutil.rmtree(os.path.dirname(path), ignore_errors=True)
+        self.assertEqual(lines, ["start"])
+        self.assertEqual(rc, 1)
+        self.assertIn("ERROR E902 memory limit exceeded (at prog::grow)", err)
+
+
+class TestBindgenSqlite(unittest.TestCase):
+    """Live end-to-end: bindgen-generated bindings over a C shim
+    wrapping the real libsqlite3 (handle-returning API, since FFI v1
+    has no out-params)."""
+
+    SHIM_H = """
+void *sq_open_memory(void);
+int sq_exec(void *db, const char *sql);
+long long sq_query_count(void *db, const char *sql);
+void sq_close(void *db);
+"""
+
+    SHIM_C = r"""
+typedef struct sqlite3 sqlite3;
+typedef struct sqlite3_stmt sqlite3_stmt;
+int sqlite3_open(const char *filename, sqlite3 **ppDb);
+int sqlite3_exec(sqlite3 *db, const char *sql, int (*cb)(void*,int,char**,char**), void *arg, char **errmsg);
+int sqlite3_prepare_v2(sqlite3 *db, const char *zSql, int nByte, sqlite3_stmt **ppStmt, const char **pzTail);
+int sqlite3_step(sqlite3_stmt *stmt);
+long long sqlite3_column_int64(sqlite3_stmt *stmt, int iCol);
+int sqlite3_finalize(sqlite3_stmt *stmt);
+int sqlite3_close(sqlite3 *db);
+void *sq_open_memory(void) { sqlite3 *db = 0; sqlite3_open(":memory:", &db); return db; }
+int sq_exec(void *db, const char *sql) { return sqlite3_exec((sqlite3*)db, sql, 0, 0, 0); }
+long long sq_query_count(void *db, const char *sql) {
+    sqlite3_stmt *st = 0;
+    if (sqlite3_prepare_v2((sqlite3*)db, sql, -1, &st, 0) != 0) return -1;
+    long long v = -1;
+    if (sqlite3_step(st) == 100) v = sqlite3_column_int64(st, 0);
+    sqlite3_finalize(st);
+    return v;
+}
+void sq_close(void *db) { sqlite3_close((sqlite3*)db); }
+"""
+
+    def _find_sqlite(self):
+        import glob as _g
+        for pat in ("/usr/lib/*/libsqlite3.so.0", "/lib/*/libsqlite3.so.0",
+                    "/usr/lib/libsqlite3.so.0", "/lib/libsqlite3.so.0"):
+            hits = _g.glob(pat)
+            if hits:
+                return hits[0]
+        return None
+
+    @unittest.skipUnless(HAS_GCC, "gcc required")
+    def test_bindgen_sqlite_live(self):
+        lib = self._find_sqlite()
+        if not lib:
+            self.skipTest("libsqlite3.so.0 not found")
+        from rift.bindgen import bindgen_header
+        from rift.cgen import compile_c, generate_c
+        with tempfile.TemporaryDirectory() as td:
+            cpath = os.path.join(td, "shim.c")
+            opath = os.path.join(td, "shim.o")
+            with open(cpath, "w") as fh:
+                fh.write(self.SHIM_C)
+            p = subprocess.run(["gcc", "-c", "-O2", cpath, "-o", opath],
+                               capture_output=True, text=True, timeout=60)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            src = bindgen_header(self.SHIM_H, "shim.h") + (
+                "\nfn main() !IO,Unsafe:\n"
+                "  let db = sq_open_memory()\n"
+                '  print(sq_exec(db, "CREATE TABLE t (id INTEGER)"))\n'
+                '  print(sq_exec(db, "INSERT INTO t VALUES (10), (20), (30)"))\n'
+                '  print(sq_query_count(db, "SELECT COUNT(*) FROM t"))\n'
+                '  print(sq_query_count(db, "SELECT SUM(id) FROM t"))\n'
+                "  sq_close(db)\n")
+            f = parse_source(src, "prog", "prog.rf")
+            prog, chk = prepare_program({"prog": f})
+            diags = chk.check_program()
+            self.assertEqual([d.id for d in diags], [])
+            fns = lower_program(prog, chk)
+            csrc = generate_c(prog, fns, "prog::main")
+            out = os.path.join(td, "prog")
+            compile_c(csrc, out, "native", link_args=(opath, lib))
+            os.chmod(out, 0o755)
+            lines, err, rc = run_native(out)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(lines, ["0", "0", "3", "60"])
+
+
 if __name__ == "__main__":
     unittest.main()

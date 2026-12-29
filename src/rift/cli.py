@@ -420,7 +420,12 @@ def _e095(agent, msg):
 def _link_args(args):
     out = list(getattr(args, "link_obj", None) or [])
     for lib in (getattr(args, "link", None) or []):
-        out.append(lib if str(lib).startswith("-") else "-l" + str(lib))
+        lib = str(lib)
+        if lib.startswith("-") or lib.startswith("/") or \
+                lib.endswith((".so", ".a", ".o")) or "/" in lib:
+            out.append(lib)
+        else:
+            out.append("-l" + lib)
     return out
 
 
@@ -797,6 +802,27 @@ def cmd_patch(args):
     return 0
 
 
+def cmd_bindgen(args):
+    agent = agent_on(args)
+    path = args.header
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            text = fh.read()
+    except OSError as e:
+        eprint(f"error: bindgen: cannot read {path}: {e}")
+        return 1
+    from .bindgen import bindgen_header
+    out = bindgen_header(text, os.path.basename(path))
+    dest = getattr(args, "out", None)
+    if dest:
+        with open(dest, "w", encoding="utf-8") as fh:
+            fh.write(out)
+        print(f"wrote {dest} (rift bindgen)")
+    else:
+        sys.stdout.write(out)
+    return 0
+
+
 def cmd_build(args):
     agent = agent_on(args)
     loaded = _load_or_report(args.target, agent)
@@ -1054,6 +1080,9 @@ def build_parser():
     sp.add_argument("--verify", action="store_true",
                     help="Tier-0 check the patched program before writing (NDJSON diag + exit 1, file untouched, on error)")
     sp.set_defaults(fn=cmd_patch)
+    sp = sub.add_parser("bindgen", parents=[common])
+    sp.add_argument("header"); sp.add_argument("-o", "--out")
+    sp.set_defaults(fn=cmd_bindgen)
     sp = sub.add_parser("mcp", parents=[common]); sp.add_argument("target", nargs="?"); sp.add_argument("--schema", action="store_true"); sp.set_defaults(fn=cmd_mcp)
     sp = sub.add_parser("dev-mcp", parents=[common]); sp.add_argument("target", nargs="?"); sp.set_defaults(fn=cmd_dev_mcp)
     sp = sub.add_parser("daemon", parents=[common]); sp.add_argument("socket"); sp.add_argument("target", nargs="?"); sp.set_defaults(fn=cmd_daemon)

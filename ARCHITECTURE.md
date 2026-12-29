@@ -125,6 +125,17 @@ and edit-to-diagnosis latency via `rift patch --verify --agent`
 1. Native codegen v2: RIR → Cranelift (JIT for `run`/`test`,
    object for `build`) in the Rust port. The v0.1 C backend
    (gcc native + zig WASI, `cgen.py`) is the working reference.
+   Interim throughput work in `cgen.py`: `Val` structs bump-allocate
+   from a per-thread arena (generated code never frees `Val`s;
+   memory accounting stays logical), measured 2026-12-29 on this
+   sandbox (best-of-5, bench/fib.rf): native 369.5→240.8ms across
+   machines/runs is NOT the claim — same-machine arena-vs-calloc was
+   ~1.4x, and WASI improved 2411.9→344.5ms in the regenerated table
+   (wasi-libc calloc dominated). The remaining gap to raw C scalar
+   code (~2ms for fib22x30 -O2 on this sandbox) is `Val` boxing +
+   dispatch; closing it needs scalar-signature specialization in
+   cgen (unboxed i64/f64 regs across call boundaries), tracked here
+   rather than half-shipped.
 2. Rust port crate-by-crate per the table above (the Python
    implementation is the reference semantics + test oracle).
 3. SMT: Tier-2 landed for the modelled subset (`@verify` QF_LIA
@@ -141,6 +152,9 @@ and edit-to-diagnosis latency via `rift patch --verify --agent`
    becomes a real `pthread_mutex_t`. Sequential remains the default
    everywhere (deterministic `.rlog` replay); `--threaded` combined
    with `--wasm`/`--trace`/`record`/`replay` fails loudly (`E095`).
+   Worker traps (`E901`/`E902`/`E152`/…) record into the branch arg
+   header (`tp_on_worker_trap` hook in `trap_now`, `pthread_exit`)
+   and re-trap deterministically at join in branch order.
    (`par`/`Mutex[@lvl]` lower with Tier-0 E150/E151 checks and
    interpreter interleaving exploration; stackless `async` lowers
    to poll state machines; `@derive` lowers AST-to-AST in

@@ -66,6 +66,8 @@ struct Val {
     void *user;             /* PTR payload / threaded Mutex pthread_mutex_t* */
 };
 
+typedef struct RiftChunk { struct RiftChunk *next; size_t used, cap; } RiftChunk;
+
 /* Per-thread runtime state (threaded mode: _Thread_local; default:
    single-threaded globals, same storage). Each par branch runs against
    its own child state; fuel is split so the total budget is preserved,
@@ -76,12 +78,24 @@ static _Thread_local long long mem_limit = -1;
 static _Thread_local int call_depth = 0;
 static _Thread_local const char *trap_code = "", *trap_msg = "", *trap_sym = "";
 static _Thread_local int trap_fallible = 0;
+static _Thread_local RiftChunk *rift_chunk = NULL;
+static _Thread_local int tp_is_worker = 0;
+static _Thread_local const char *tp_code = "", *tp_msg = "", *tp_sym = "";
+static _Thread_local void *tp_hdr = NULL;
+static void (*tp_on_worker_trap)(void) = NULL;
 
 static void die_trap(void) {
     fprintf(stderr, "ERROR %s %s (at %s)\n", trap_code, trap_msg, trap_sym);
     exit(1);
 }
 static Val *trap_now(const char *code, const char *msg, const char *sym) {
+    if (tp_is_worker && tp_on_worker_trap) {
+        /* threaded par worker: record into the branch arg header and
+           exit the thread; the parent re-traps deterministically at
+           join (first trapping branch, in branch order, wins). */
+        tp_code = code; tp_msg = msg; tp_sym = sym;
+        tp_on_worker_trap();   /* never returns */
+    }
     trap_code = code; trap_msg = msg; trap_sym = sym; trap_fallible = 0;
     die_trap();
     return NULL;
@@ -94,7 +108,29 @@ static Val *trap_fallible_ret(const char *code, const char *msg, const char *sym
 }
 static void clear_trap(void) { trap_fallible = 0; trap_code = ""; trap_msg = ""; trap_sym = ""; }
 
-static Val *box(int tag) { Val *v = (Val*)calloc(1, sizeof(Val)); v->tag = tag; return v; }
+/* Val structs are never freed by generated code (memory accounting
+   is the logical mem_used counter; lists/structs payloads are freed
+   separately), so box() bump-allocates zeroed Vals from a growable
+   arena instead of one calloc per value. Threaded builds give every
+   worker thread its own arena (rift_chunk is _Thread_local there).
+   Arena memory is reclaimed by the OS at process exit. */
+static void *rift_arena_alloc(size_t n) {
+    n = (n + 15) & ~(size_t)15;
+    RiftChunk *ch = rift_chunk;
+    if (!ch || ch->used + n > ch->cap) {
+        size_t cap = (size_t)1 << 20;
+        if (n > cap) cap = n;
+        ch = (RiftChunk*)malloc(sizeof(RiftChunk) + cap);
+        if (!ch) trap_now("E902", "memory limit exceeded", "std::alloc");
+        ch->next = rift_chunk; ch->used = 0; ch->cap = cap;
+        rift_chunk = ch;
+    }
+    void *p = (char*)(ch + 1) + ch->used;
+    ch->used += n;
+    memset(p, 0, n);
+    return p;
+}
+static Val *box(int tag) { Val *v = (Val*)rift_arena_alloc(sizeof(Val)); v->tag = tag; return v; }
 static Val *mk_none(void) { return box(T_NONE); }
 static Val *mk_int(int64_t x) { Val *v = box(T_INT); v->i = x; return v; }
 static Val *mk_float(double x) { Val *v = box(T_FLOAT); v->f = x; return v; }
@@ -701,6 +737,23 @@ static void init_limits(void) {
 RUNTIME_THREAD_C = r"""
 __RUNTIME_BASE__
 #include <pthread.h>
+/* Branch arg headers: first member of every ParArg struct. A worker
+   that traps records code/msg/sym here and pthread_exits; the parent
+   re-traps at join in branch order. take/consumed/mem_used mirror the
+   normal fuel+memory merge so the trap path merges identically. */
+typedef struct { const char *code, *msg, *sym; long long take, consumed, mem_used; } ParTrapHdr;
+static void rift_on_worker_trap(void) {
+    ParTrapHdr *h = (ParTrapHdr*)tp_hdr;
+    if (h) {
+        h->code = tp_code; h->msg = tp_msg; h->sym = tp_sym;
+        h->consumed = (h->take < 0) ? 0 : (h->take - fuel_remaining);
+        h->mem_used = mem_used;
+    }
+    pthread_exit(NULL);
+}
+__attribute__((constructor)) static void rift_trap_hook(void) {
+    tp_on_worker_trap = rift_on_worker_trap;
+}
 static Val *mutex_new_val(Val *init, long long level, const char *sym) {
     char *names[3] = { "value", "locked", "level" };
     Val *vals[3] = { init, mk_bool(0), mk_int(level) };
@@ -736,13 +789,23 @@ static _Thread_local long long mem_used = 0;
 static _Thread_local long long mem_limit = -1;
 static _Thread_local int call_depth = 0;
 static _Thread_local const char *trap_code = "", *trap_msg = "", *trap_sym = "";
-static _Thread_local int trap_fallible = 0;"""
+static _Thread_local int trap_fallible = 0;
+static _Thread_local RiftChunk *rift_chunk = NULL;
+static _Thread_local int tp_is_worker = 0;
+static _Thread_local const char *tp_code = "", *tp_msg = "", *tp_sym = "";
+static _Thread_local void *tp_hdr = NULL;
+static void (*tp_on_worker_trap)(void) = NULL;"""
 _PLAIN_GLOBALS = """static long long fuel_remaining = -1;
 static long long mem_used = 0;
 static long long mem_limit = -1;
 static int call_depth = 0;
 static const char *trap_code = "", *trap_msg = "", *trap_sym = "";
-static int trap_fallible = 0;"""
+static int trap_fallible = 0;
+static RiftChunk *rift_chunk = NULL;
+static int tp_is_worker = 0;
+static const char *tp_code = "", *tp_msg = "", *tp_sym = "";
+static void *tp_hdr = NULL;
+static void (*tp_on_worker_trap)(void) = NULL;"""
 
 
 def _c_str(s: str) -> str:
@@ -1091,14 +1154,15 @@ class CGen:
                 regs_ref.add(term["cond"])
         reg_ins = sorted(regs_ref - regs_def)
         slot_list = sorted(slot_names)
-        fields = [f"Val **f_slot_{sanitize(s)};" for s in slot_list]
+        fields = ["ParTrapHdr hdr;"]
+        fields += [f"Val **f_slot_{sanitize(s)};" for s in slot_list]
         fields += [f"Val *f_v{r};" for r in reg_ins]
-        fields.append("long long take; long long mem_limit; int depth;"
-                      " long long consumed; long long mem_used;")
+        fields.append("long long mem_limit; int depth;")
         L = [f"typedef struct {{ {' '.join(fields)} }} {argtype};",
              f"static void *{fnname}(void *arg) {{",
              f"    {argtype} *A = ({argtype}*)arg;",
-             "    fuel_remaining = A->take;",
+             "    tp_is_worker = 1; tp_hdr = &A->hdr;",
+             "    fuel_remaining = A->hdr.take;",
              "    mem_limit = A->mem_limit;",
              "    mem_used = 0;",
              "    call_depth = A->depth;"]
@@ -1112,8 +1176,8 @@ class CGen:
         def exit_lines():
             out = [f"    *A->f_slot_{sanitize(s)} = slot_{sanitize(s)};"
                    for s in slot_list]
-            out.append("    A->consumed = (A->take < 0) ? 0 : (A->take - fuel_remaining);")
-            out.append("    A->mem_used = mem_used;")
+            out.append("    A->hdr.consumed = (A->hdr.take < 0) ? 0 : (A->hdr.take - fuel_remaining);")
+            out.append("    A->hdr.mem_used = mem_used;")
             out.append("    return NULL;")
             return out
 
@@ -1159,14 +1223,17 @@ class CGen:
                 L.append(f"    A{i}.f_slot_{sanitize(s)} = &slot_{sanitize(s)};")
             for r in m["reg_ins"]:
                 L.append(f"    A{i}.f_v{r} = v{r};")
-            L.append(f"    A{i}.take = fuel_remaining; A{i}.mem_limit = mem_limit;"
-                     f" A{i}.depth = call_depth; A{i}.consumed = 0; A{i}.mem_used = 0;")
+            L.append(f"    A{i}.hdr.code = NULL; A{i}.hdr.take = fuel_remaining;"
+                     f" A{i}.hdr.consumed = 0; A{i}.hdr.mem_used = 0;"
+                     f" A{i}.mem_limit = mem_limit; A{i}.depth = call_depth;")
         for i, m in enumerate(branches):
             L.append(f"    pthread_create(&th{i}, NULL, {m['fnname']}, &A{i});")
         for i, m in enumerate(branches):
             L.append(f"    pthread_join(th{i}, NULL);")
-        cons = " + ".join(f"A{i}.consumed" for i in range(len(branches)))
-        mems = " + ".join(f"A{i}.mem_used" for i in range(len(branches)))
+        for i, m in enumerate(branches):
+            L.append(f"    if (A{i}.hdr.code) trap_now(A{i}.hdr.code, A{i}.hdr.msg, A{i}.hdr.sym);")
+        cons = " + ".join(f"A{i}.hdr.consumed" for i in range(len(branches)))
+        mems = " + ".join(f"A{i}.hdr.mem_used" for i in range(len(branches)))
         L.append(f"    if (fuel_remaining >= 0) {{ fuel_remaining -= ({cons});"
                  f" if (fuel_remaining < 0) trap_now(\"E901\", \"fuel exhausted\", {sym}); }}")
         L.append(f"    mem_used += ({mems});"

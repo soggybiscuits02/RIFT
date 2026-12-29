@@ -203,7 +203,12 @@ extern fn db_open(path: str, out: Ptr) -> i32 !Unsafe
   `None`; `Ptr`/`Ptr?` ↔ `void*` opaque handles (no arithmetic, no
   dereference; `Ptr` traps on `NULL`, `Ptr?` maps `NULL` to `None`).
   Other types (lists, structs, `str?` params, `i64?` returns) are
-  rejected at Tier-0 with `E101`.
+  rejected at Tier-0 with `E101`. `rift bindgen <header.h>` generates
+  declarations from simple C prototypes (function pointers, varargs,
+  and struct-by-value become `# TODO(rift-bindgen)` comments, never
+  guessed signatures); double-pointer out-params (e.g.
+  `sqlite3_open(const char*, sqlite3**)`) need a tiny C shim exposing
+  handle-returning wrappers, which bindgen then binds directly.
 
 ## 6. Verification tiers
 
@@ -262,6 +267,8 @@ patch|record|replay|mcp|spec|eval|migrate|import-py|import-ts`.
   or `replay` it fails loudly with `E095` — threaded execution opts
   out of deterministic replay by design.
 - `test [file] [filter] [--iterations=N]` — `test`/`prop`/`verify`.
+- `bindgen <header.h> [-o OUT]` — generate `extern fn` declarations
+  from simple C prototypes (unsupported constructs → TODO comments).
 - `build [--release] [--wasm] [-o OUT] [--threaded] [--link-obj=FILE]... [--link=LIB]...`
   — self-contained executable zipapp (native) or RIR component JSON
   (`--wasm`). `--link-obj`/`--link` wire native objects/libraries
@@ -312,6 +319,11 @@ patch|record|replay|mcp|spec|eval|migrate|import-py|import-ts`.
   observability (e.g. result ordering) then follows the OS schedule,
   while Tier-0 `E150`/`E151` still guarantee data-race-free,
   lock-order-safe programs, so mutex-guarded results are identical.
+  Traps inside a worker (`E901` fuel, `E902` memory, `E152`
+  arithmetic, …) are recorded in the branch header and re-trapped
+  deterministically at join in branch order: same ERROR line, same
+  exit code, prior stdout flushed — workers never abort the process.
+  (Contract `req`/`ens` enforcement is interpreter-side, as before.)
 - Modules are flat and order-independent: a directory is a namespace,
   files in a directory share a module, visibility is `pub` or private,
   and calls resolve by short name across modules.
