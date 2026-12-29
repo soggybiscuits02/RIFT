@@ -996,7 +996,7 @@ impl DevMcp {
         // stdout lines, then fold them into summary + failures.
         let target = self.target_of(args);
         let filter = arg_filter(args, "filter");
-        let (lines, rc) = self.test_lines(&target, filter.as_deref())?;
+        let (lines, rc) = self.test_lines(&target, filter.as_deref(), matches!(args.get("blame"), Some(Json::Bool(true))))?;
         let mut summary: Option<Json> = None;
         let mut failures: Vec<Json> = Vec::new();
         for ln in &lines {
@@ -1038,7 +1038,7 @@ impl DevMcp {
     /// The `cmd_test` agent lines + return code for a target, with
     /// load/diag failures rendered exactly as `_load_or_report` /
     /// `emit_diags` print them.
-    fn test_lines(&self, target: &str, filter: Option<&str>) -> CResult<(Vec<String>, i32)> {
+    fn test_lines(&self, target: &str, filter: Option<&str>, blame: bool) -> CResult<(Vec<String>, i32)> {
         let mut loaded = match load_program(target) {
             Ok(l) => l,
             Err(LoadError::Failure(f)) => {
@@ -1074,6 +1074,7 @@ impl DevMcp {
             200,
             &cwd,
             true,
+            blame,
         );
         let rc = if outcome.passed == outcome.total { 0 } else { 1 };
         Ok((outcome.lines, rc))

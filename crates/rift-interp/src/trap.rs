@@ -57,6 +57,16 @@ impl RiftTrap {
         self.detail.iter().find(|(k, _)| k == key).map(|(_, v)| v)
     }
 
+    /// Attach the causal blame slice (`blame` detail key). Idempotent:
+    /// first attachment wins, so the innermost failing frame's slice is
+    /// the one that ships. Zero-print debugging: no `detail` change
+    /// unless blame was captured.
+    pub fn attach_blame(&mut self, blame: Json) {
+        if self.detail.iter().all(|(k, _)| k != "blame") {
+            self.detail.push(("blame".to_string(), blame));
+        }
+    }
+
     pub fn detail_kind_is_req(&self) -> bool {
         matches!(self.detail_get("kind"), Some(Json::Str(s)) if s == "req")
     }

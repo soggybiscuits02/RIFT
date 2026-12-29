@@ -254,6 +254,7 @@ pub struct PropOutcome {
     pub iterations: i128,
     pub skipped: i128,
     pub error: Option<String>,
+    pub blame: Option<Json>,
     pub counterexample: Vec<String>,
     pub bindings: Json,
 }
@@ -298,6 +299,7 @@ pub fn run_prop<'a>(
                     iterations: it + 1,
                     skipped,
                     error: Some(format!("{}: {}", trap.code, trap.msg)),
+                    blame: trap.detail_get("blame").cloned(),
                     counterexample: counter.iter().map(fmt_value).collect(),
                     bindings: trap
                         .detail_get("bindings")
@@ -312,6 +314,7 @@ pub fn run_prop<'a>(
         iterations,
         skipped,
         error: None,
+        blame: None,
         counterexample: Vec::new(),
         bindings: Json::Object(Vec::new()),
     }
@@ -375,6 +378,7 @@ pub struct VerifyOutcome {
     pub states: i128,
     pub seed: Option<i128>,
     pub error: Option<String>,
+    pub blame: Option<Json>,
     pub bindings: Json,
     pub schedule: Option<Vec<(i64, Json)>>,
     pub choices: Option<Vec<i64>>,
@@ -466,6 +470,7 @@ pub fn run_verify<'a>(make_machine: &dyn Fn(i64) -> Machine<'a>, qname: &str) ->
                     states: explored,
                     seed: Some(s as i128),
                     error: Some(format!("{}: {}", trap.code, trap.msg)),
+                    blame: trap.detail_get("blame").cloned(),
                     bindings,
                     schedule: None,
                     choices: None,
@@ -491,6 +496,7 @@ pub fn run_verify<'a>(make_machine: &dyn Fn(i64) -> Machine<'a>, qname: &str) ->
                     states: explored,
                     seed: Some(s as i128),
                     error: Some(format!("{}: {}", trap.code, trap.msg)),
+                    blame: trap.detail_get("blame").cloned(),
                     bindings,
                     schedule: Some(schedule),
                     choices: Some(short),
@@ -503,6 +509,7 @@ pub fn run_verify<'a>(make_machine: &dyn Fn(i64) -> Machine<'a>, qname: &str) ->
         states: explored,
         seed: None,
         error: None,
+        blame: None,
         bindings: Json::Object(Vec::new()),
         schedule: None,
         choices: None,

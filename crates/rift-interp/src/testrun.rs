@@ -54,6 +54,7 @@ pub fn cmd_test_agent(
     iterations: i128,
     cwd: &str,
     agent: bool,
+    blame: bool,
 ) -> TestOutcome {
     let fuel = fuel_opt.filter(|f| *f != 0).unwrap_or(10_000_000);
     let iterations = if iterations == 0 { 200 } else { iterations };
@@ -102,6 +103,7 @@ pub fn cmd_test_agent(
         ctx.fuel = Some(fuel);
         ctx.seed = seed as i128;
         ctx.deterministic = true;
+        ctx.blame = blame;
         ctx.fs_root = Some(cwd.to_string());
         ctx.net_allowed = false;
         Machine::new(Some(prog), fns.clone(), ctx, true)
@@ -127,7 +129,7 @@ pub fn cmd_test_agent(
                 let mut machine = make(0, &fns);
                 if let Err(t) = machine.call(&case.qname, Vec::new()) {
                     failure = Some(format!("{}: {}", t.code, t.msg));
-                    failures.push(Json::Object(vec![
+                    let mut entry: Vec<(String, Json)> = vec![
                         js("test", Json::Str(case.qname.clone())),
                         js("kind", Json::Str(case.kind.clone())),
                         js("pass", Json::Bool(false)),
@@ -137,7 +139,11 @@ pub fn cmd_test_agent(
                             "bindings",
                             t.detail_get("bindings").cloned().unwrap_or(Json::Object(Vec::new())),
                         ),
-                    ]));
+                    ];
+                    if let Some(b) = t.detail_get("blame") {
+                        entry.push(js("blame", b.clone()));
+                    }
+                    failures.push(Json::Object(entry));
                 }
             }
             "prop" => {
@@ -155,7 +161,7 @@ pub fn cmd_test_agent(
                     let failmsg = res.error.clone().unwrap_or_else(|| "prop failed".to_string());
                     extra = format!("counterexample: {}", res.counterexample.join(", "));
                     failure = Some(failmsg.clone());
-                    failures.push(Json::Object(vec![
+                    let mut entry: Vec<(String, Json)> = vec![
                         js("test", Json::Str(case.qname.clone())),
                         js("kind", Json::Str("prop".to_string())),
                         js("pass", Json::Bool(false)),
@@ -166,7 +172,11 @@ pub fn cmd_test_agent(
                                 res.counterexample.iter().map(|s| Json::Str(s.clone())).collect(),
                             ),
                         ),
-                    ]));
+                    ];
+                    if let Some(b) = &res.blame {
+                        entry.push(js("blame", b.clone()));
+                    }
+                    failures.push(Json::Object(entry));
                 }
             }
             "verify" => {
@@ -217,6 +227,9 @@ pub fn cmd_test_agent(
                         extra.push_str(
                             "; interleaving written to race.rlog (rift replay <prog> --trace race.rlog)",
                         );
+                    }
+                    if let Some(b) = &res.blame {
+                        entry.push(js("blame", b.clone()));
                     }
                     failures.push(Json::Object(entry));
                 }
