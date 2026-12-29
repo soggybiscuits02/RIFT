@@ -136,6 +136,8 @@ pub struct CGen<'a> {
     pub structs_c: String,
     pub scalar: HashMap<String, ScalarMeta>,
     pub consts: HashMap<i64, Json>,
+    pub lambda_caps: HashMap<String, Vec<String>>,
+    pub lambda_ids: HashMap<String, i64>,
 }
 
 impl<'a> CGen<'a> {
@@ -163,6 +165,8 @@ impl<'a> CGen<'a> {
             structs_c: String::new(),
             scalar: HashMap::new(),
             consts: HashMap::new(),
+            lambda_caps: HashMap::new(),
+            lambda_ids: HashMap::new(),
         };
         cg.structs_c = cg.struct_tables();
         cg

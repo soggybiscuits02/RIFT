@@ -13,7 +13,7 @@
 #include <ctype.h>
 #include <unistd.h>
 
-enum { T_NONE, T_INT, T_FLOAT, T_STR, T_BOOL, T_LIST, T_STRUCT, T_ENUM, T_ERR, T_PTR, T_DICT };
+enum { T_NONE, T_INT, T_FLOAT, T_STR, T_BOOL, T_LIST, T_STRUCT, T_ENUM, T_ERR, T_PTR, T_DICT, T_CLOSURE };
 typedef struct Val Val;
 struct Val {
     int tag;
@@ -194,6 +194,18 @@ static Val *result_unwrap(Val *v, int *is_err) {
     if (t == 1) { Val *x = dict_get_str(v, "value"); return x ? x : mk_none(); }
     return v;
 }
+static Val *mk_closure(long id, const char *qname, char **names, Val **vals, long n) {
+    Val *v = box(T_CLOSURE); v->i = id; v->s = qname; v->len = n; v->cap = n;
+    v->fnames = (char**)malloc(sizeof(char*) * (size_t)(n > 0 ? n : 1));
+    v->elems = (Val**)malloc(sizeof(Val*) * (size_t)(n > 0 ? n : 1));
+    for (long k = 0; k < n; k++) { v->fnames[k] = names[k]; v->elems[k] = vals[k]; }
+    return v;
+}
+static Val *closure_get_str(Val *c, const char *name) {
+    if (!c || c->tag != T_CLOSURE) return NULL;
+    for (long k = 0; k < c->len; k++) if (strcmp(c->fnames[k], name) == 0) return c->elems[k];
+    return NULL;
+}
 static Val *snap_copy(Val *v) {
     if (!v) return v;
     if (v->tag == T_LIST) {
@@ -201,6 +213,7 @@ static Val *snap_copy(Val *v) {
         for (long k = 0; k < v->len; k++) list_push(r, v->elems[k]);
         return r;
     }
+    if (v->tag == T_CLOSURE) return mk_closure(v->i, v->s, v->fnames, v->elems, v->len);
     if (v->tag == T_DICT) {
         Val *r = mk_dict();
         for (long k = 0; k < v->len; k++) dict_set(r, v->dkeys[k], v->elems[k]);
@@ -228,6 +241,8 @@ static void fmt_float(double x, char *buf, size_t n) {
 }
 
 static char *fmt_val(Val *v, char *buf, size_t cap);
+static char *repr_val(Val *v, char *buf, size_t cap);
+static void repr_str_into(char *out, size_t cap, const char *s);
 static void json_escape_into(char *out, size_t cap, const char *s) {
     size_t o = 0;
     for (const char *p = s; *p && o + 2 < cap; p++) {
@@ -275,6 +290,24 @@ static char *fmt_val(Val *v, char *buf, size_t cap) {
                 if (w > 0) o += (size_t)w < cap - o ? (size_t)w : cap - o - 1;
             }
             if (o + 1 < cap) { buf[o++] = '}'; buf[o] = 0; }
+            break;
+        }
+        case T_CLOSURE: {
+            char qb[300];
+            repr_str_into(qb, sizeof(qb), v->s ? v->s : "");
+            int w = snprintf(buf, cap, "('__closure__', %s, {", qb);
+            size_t o = w > 0 ? (size_t)w : 0;
+            int first = 1;
+            for (long k = 0; k < v->len && o < cap - 2; k++) {
+                char kb[256], vb[256];
+                if (!first) { buf[o++] = ','; buf[o++] = ' '; buf[o] = 0; }
+                first = 0;
+                repr_str_into(kb, sizeof(kb), v->fnames[k]);
+                repr_val(v->elems[k], vb, sizeof(vb));
+                int w2 = snprintf(buf + o, cap - o, "%s: %s", kb, vb);
+                if (w2 > 0) o += (size_t)w2 < cap - o ? (size_t)w2 : cap - o - 1;
+            }
+            if (o + 2 < cap) { buf[o++] = '}'; buf[o++] = ')'; buf[o] = 0; }
             break;
         }
         case T_DICT: {
@@ -340,6 +373,24 @@ static char *repr_val(Val *v, char *buf, size_t cap) {
             if (o + 1 < cap) { buf[o++] = ']'; buf[o] = 0; }
             break;
         }
+        case T_CLOSURE: {
+            char qb[300];
+            repr_str_into(qb, sizeof(qb), v->s ? v->s : "");
+            int w = snprintf(buf, cap, "('__closure__', %s, {", qb);
+            size_t o = w > 0 ? (size_t)w : 0;
+            int first = 1;
+            for (long k = 0; k < v->len && o < cap - 2; k++) {
+                char kb[256], vb[256];
+                if (!first) { buf[o++] = ','; buf[o++] = ' '; buf[o] = 0; }
+                first = 0;
+                repr_str_into(kb, sizeof(kb), v->fnames[k]);
+                repr_val(v->elems[k], vb, sizeof(vb));
+                int w2 = snprintf(buf + o, cap - o, "%s: %s", kb, vb);
+                if (w2 > 0) o += (size_t)w2 < cap - o ? (size_t)w2 : cap - o - 1;
+            }
+            if (o + 2 < cap) { buf[o++] = '}'; buf[o++] = ')'; buf[o] = 0; }
+            break;
+        }
         case T_DICT: {
             size_t o = 0; buf[0] = 0;
             if (cap > 1) { buf[o++] = '{'; buf[o] = 0; }
@@ -370,7 +421,7 @@ static const char *py_type_name_c(Val *v) {
         case T_STR: return "str";
         case T_LIST: return "list";
         case T_STRUCT: case T_DICT: return "dict";
-        case T_ENUM: return "tuple";
+        case T_ENUM: case T_CLOSURE: return "tuple";
         case T_PTR: return "PtrVal";
         default: return "object";
     }
@@ -400,7 +451,7 @@ static int val_in(Val *cont, Val *item, const char *sym) {
         return item->len == 0 || strstr(cont->s, item->s) != NULL;
     }
     if (cont && cont->tag == T_DICT) {
-        if (item && (item->tag == T_DICT || item->tag == T_LIST || item->tag == T_STRUCT)) {
+        if (item && (item->tag == T_DICT || item->tag == T_LIST || item->tag == T_STRUCT || item->tag == T_CLOSURE)) {
             char m[128];
             snprintf(m, sizeof(m), "unhashable type: '%s'", py_type_name_c(item));
             trap_now("E153", m, sym);
@@ -408,11 +459,16 @@ static int val_in(Val *cont, Val *item, const char *sym) {
         return dict_get(cont, item) != NULL;
     }
     if (cont && cont->tag == T_ENUM) {
-        for (long k = 0; cont->s[k]; k++) {
-            Val *ch = mk_strn(cont->s + k, 1);
-            if (val_eq(ch, item)) return 1;
-        }
+        if (val_eq(mk_str("__enum__"), item)) return 1;
+        if (cont->s && val_eq(mk_str(cont->s), item)) return 1;
         return 0;
+    }
+    if (cont && cont->tag == T_CLOSURE) {
+        if (val_eq(mk_str("__closure__"), item)) return 1;
+        if (cont->s && val_eq(mk_str(cont->s), item)) return 1;
+        Val *d = mk_dict();
+        for (long k = 0; k < cont->len; k++) dict_set(d, mk_str(cont->fnames[k]), cont->elems[k]);
+        return val_eq(d, item) != 0;
     }
     {
         char m[128];
@@ -438,6 +494,16 @@ static int val_eq(Val *a, Val *b) {
             if (a->len != b->len) return 0;
             for (long k = 0; k < a->len; k++) if (!val_eq(a->elems[k], b->elems[k])) return 0;
             return 1;
+        case T_CLOSURE: {
+            if (a->i != b->i || a->len != b->len) return 0;
+            for (long k = 0; k < a->len; k++) {
+                Val *bv = NULL;
+                for (long j = 0; j < b->len; j++)
+                    if (strcmp(a->fnames[k], b->fnames[j]) == 0) { bv = b->elems[j]; break; }
+                if (!bv || !val_eq(a->elems[k], bv)) return 0;
+            }
+            return 1;
+        }
         case T_DICT:
             if (a->len != b->len) return 0;
             for (long k = 0; k < a->len; k++) {
@@ -499,6 +565,14 @@ static void hash_val(uint64_t *h, Val *v) {
             for (long k = 0; k < v->len; k++) { hash_strn(h, v->fnames[k], 0); hash_val(h, v->elems[k]); }
             break;
         case T_ENUM: hash_feed(h, 8); hash_strn(h, v->s, 0); break;
+        case T_CLOSURE: {
+            hash_feed(h, 6); hash_u64(h, 3);
+            hash_feed(h, 4); hash_strn(h, "__closure__", 11);
+            hash_feed(h, 4); hash_strn(h, v->s ? v->s : "", 0);
+            hash_feed(h, 7); hash_strn(h, "dict", 4); hash_u64(h, (uint64_t)v->len);
+            for (long k = 0; k < v->len; k++) { hash_strn(h, v->fnames[k], 0); hash_val(h, v->elems[k]); }
+            break;
+        }
         case T_DICT: {
             hash_feed(h, 7);
             Val *tn = dict_get_str(v, "__type__");
@@ -594,6 +668,7 @@ static Val *negate(Val *a, const char *sym) {
 }
 static long long len_of(Val *v, const char *sym) {
     if (!v) trap_now("E153", "len of None", sym);
+    if (v->tag == T_CLOSURE) return 3;
     if (v->tag == T_LIST || v->tag == T_STRUCT || v->tag == T_DICT) return v->len;
     if (v->tag == T_STR) return v->len;
     if (v->tag == T_ENUM) return (long long)strlen(v->s);

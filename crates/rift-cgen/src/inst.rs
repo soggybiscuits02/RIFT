@@ -350,8 +350,29 @@ impl<'a> CGen<'a> {
                 }
             }
             "closure" => {
-                self.errors.push(format!("closure/lambda in {}", qname));
-                l.push(format!("    v{} = mk_none();", dst));
+                let fname = match ig(inst, "fn") {
+                    Some(Json::Str(s)) => s.clone(),
+                    _ => String::new(),
+                };
+                let pairs: Vec<(String, Json)> = match ig(inst, "captures") {
+                    Some(Json::Object(p)) => p.clone(),
+                    _ => Vec::new(),
+                };
+                let lid = self.lambda_ids.get(&fname).cloned().unwrap_or(0);
+                let names: Vec<String> = pairs.iter().map(|(k, _)| c_str(k)).collect();
+                let vals: Vec<String> = pairs
+                    .iter()
+                    .map(|(_, v)| format!("v{}", v.as_int().map(|i| i as i64).unwrap_or(0)))
+                    .collect();
+                l.push(format!(
+                    "    {{ char *__cn[] = {{{}}}; Val *__cv[] = {{{}}}; v{} = mk_closure({}, {}, __cn, __cv, {}); }}",
+                    names.join(", "),
+                    vals.join(", "),
+                    dst,
+                    lid,
+                    c_str(&fname),
+                    pairs.len()
+                ));
             }
             "resultunwrap" => {
                 l.push(format!(
@@ -598,8 +619,22 @@ impl<'a> CGen<'a> {
             }
             "call" => l.extend(self.call(qname, inst, &sym)),
             "callval" => {
-                self.errors.push(format!("call through value in {}", qname));
-                l.push(format!("    v{} = mk_none();", dst));
+                let cargs = reg_list(inst, "args");
+                let arr = cargs.join(", ");
+                let prop = matches!(ig(inst, "propagate"), Some(Json::Bool(true)));
+                let pres = matches!(ig(inst, "presult"), Some(Json::Bool(true)));
+                l.push(format!(
+                    "    {{ Val *__a[] = {{{}}}; v{} = closure_call(v{}, __a, {}, {}); }}",
+                    arr,
+                    dst,
+                    ii(inst, "fn"),
+                    cargs.len(),
+                    sym
+                ));
+                l.push(format!(
+                    "    {}",
+                    self.err_check(&format!("v{}", dst), prop, pres)
+                ));
             }
             "method" => l.extend(self.method(qname, inst, &sym)),
             _ => {
@@ -904,6 +939,26 @@ impl<'a> CGen<'a> {
                 return vec![format!(
                     "    {{ int __t = result_tag({}); if (__t < 0) trap_now(\"E153\", \"{} on non-Result\", {}); {} }}",
                     obj, m, sym, tail
+                )];
+            }
+            "map" | "filter" => {
+                let a0 = args
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "mk_none()".to_string());
+                let elem = format!(
+                    "({} && {}->tag == T_DICT) ? {}->dkeys[k] : ({} && {}->tag == T_STR) ? mk_strn({}->s + k, 1) : {}->elems[k]",
+                    obj, obj, obj, obj, obj, obj, obj
+                );
+                if m == "map" {
+                    return vec![format!(
+                        "    {{ Val *__l = mk_list(NULL, 0); for (long k = 0; k < {}->len; k++) {{ Val *__e = {}; Val *__a1[] = {{ __e }}; Val *__r = closure_call({}, __a1, 1, {}); if (__r && __r->tag == T_ERR) return __r; list_push(__l, __r); }} v{} = __l; }}",
+                        obj, elem, a0, sym, dst
+                    )];
+                }
+                return vec![format!(
+                    "    {{ Val *__l = mk_list(NULL, 0); for (long k = 0; k < {}->len; k++) {{ Val *__e = {}; Val *__a1[] = {{ __e }}; Val *__r = closure_call({}, __a1, 1, {}); if (__r && __r->tag == T_ERR) return __r; if (truthy(__r)) list_push(__l, __e); }} v{} = __l; }}",
+                    obj, elem, a0, sym, dst
                 )];
             }
             _ => {}

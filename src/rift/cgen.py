@@ -53,7 +53,7 @@ RUNTIME_C = r"""
 #include <ctype.h>
 #include <unistd.h>
 
-enum { T_NONE, T_INT, T_FLOAT, T_STR, T_BOOL, T_LIST, T_STRUCT, T_ENUM, T_ERR, T_PTR, T_DICT };
+enum { T_NONE, T_INT, T_FLOAT, T_STR, T_BOOL, T_LIST, T_STRUCT, T_ENUM, T_ERR, T_PTR, T_DICT, T_CLOSURE };
 typedef struct Val Val;
 struct Val {
     int tag;
@@ -234,6 +234,18 @@ static Val *result_unwrap(Val *v, int *is_err) {
     if (t == 1) { Val *x = dict_get_str(v, "value"); return x ? x : mk_none(); }
     return v;
 }
+static Val *mk_closure(long id, const char *qname, char **names, Val **vals, long n) {
+    Val *v = box(T_CLOSURE); v->i = id; v->s = qname; v->len = n; v->cap = n;
+    v->fnames = (char**)malloc(sizeof(char*) * (size_t)(n > 0 ? n : 1));
+    v->elems = (Val**)malloc(sizeof(Val*) * (size_t)(n > 0 ? n : 1));
+    for (long k = 0; k < n; k++) { v->fnames[k] = names[k]; v->elems[k] = vals[k]; }
+    return v;
+}
+static Val *closure_get_str(Val *c, const char *name) {
+    if (!c || c->tag != T_CLOSURE) return NULL;
+    for (long k = 0; k < c->len; k++) if (strcmp(c->fnames[k], name) == 0) return c->elems[k];
+    return NULL;
+}
 static Val *snap_copy(Val *v) {
     if (!v) return v;
     if (v->tag == T_LIST) {
@@ -241,6 +253,7 @@ static Val *snap_copy(Val *v) {
         for (long k = 0; k < v->len; k++) list_push(r, v->elems[k]);
         return r;
     }
+    if (v->tag == T_CLOSURE) return mk_closure(v->i, v->s, v->fnames, v->elems, v->len);
     if (v->tag == T_DICT) {
         Val *r = mk_dict();
         for (long k = 0; k < v->len; k++) dict_set(r, v->dkeys[k], v->elems[k]);
@@ -268,6 +281,8 @@ static void fmt_float(double x, char *buf, size_t n) {
 }
 
 static char *fmt_val(Val *v, char *buf, size_t cap);
+static char *repr_val(Val *v, char *buf, size_t cap);
+static void repr_str_into(char *out, size_t cap, const char *s);
 static void json_escape_into(char *out, size_t cap, const char *s) {
     size_t o = 0;
     for (const char *p = s; *p && o + 2 < cap; p++) {
@@ -315,6 +330,24 @@ static char *fmt_val(Val *v, char *buf, size_t cap) {
                 if (w > 0) o += (size_t)w < cap - o ? (size_t)w : cap - o - 1;
             }
             if (o + 1 < cap) { buf[o++] = '}'; buf[o] = 0; }
+            break;
+        }
+        case T_CLOSURE: {
+            char qb[300];
+            repr_str_into(qb, sizeof(qb), v->s ? v->s : "");
+            int w = snprintf(buf, cap, "('__closure__', %s, {", qb);
+            size_t o = w > 0 ? (size_t)w : 0;
+            int first = 1;
+            for (long k = 0; k < v->len && o < cap - 2; k++) {
+                char kb[256], vb[256];
+                if (!first) { buf[o++] = ','; buf[o++] = ' '; buf[o] = 0; }
+                first = 0;
+                repr_str_into(kb, sizeof(kb), v->fnames[k]);
+                repr_val(v->elems[k], vb, sizeof(vb));
+                int w2 = snprintf(buf + o, cap - o, "%s: %s", kb, vb);
+                if (w2 > 0) o += (size_t)w2 < cap - o ? (size_t)w2 : cap - o - 1;
+            }
+            if (o + 2 < cap) { buf[o++] = '}'; buf[o++] = ')'; buf[o] = 0; }
             break;
         }
         case T_DICT: {
@@ -380,6 +413,24 @@ static char *repr_val(Val *v, char *buf, size_t cap) {
             if (o + 1 < cap) { buf[o++] = ']'; buf[o] = 0; }
             break;
         }
+        case T_CLOSURE: {
+            char qb[300];
+            repr_str_into(qb, sizeof(qb), v->s ? v->s : "");
+            int w = snprintf(buf, cap, "('__closure__', %s, {", qb);
+            size_t o = w > 0 ? (size_t)w : 0;
+            int first = 1;
+            for (long k = 0; k < v->len && o < cap - 2; k++) {
+                char kb[256], vb[256];
+                if (!first) { buf[o++] = ','; buf[o++] = ' '; buf[o] = 0; }
+                first = 0;
+                repr_str_into(kb, sizeof(kb), v->fnames[k]);
+                repr_val(v->elems[k], vb, sizeof(vb));
+                int w2 = snprintf(buf + o, cap - o, "%s: %s", kb, vb);
+                if (w2 > 0) o += (size_t)w2 < cap - o ? (size_t)w2 : cap - o - 1;
+            }
+            if (o + 2 < cap) { buf[o++] = '}'; buf[o++] = ')'; buf[o] = 0; }
+            break;
+        }
         case T_DICT: {
             size_t o = 0; buf[0] = 0;
             if (cap > 1) { buf[o++] = '{'; buf[o] = 0; }
@@ -410,7 +461,7 @@ static const char *py_type_name_c(Val *v) {
         case T_STR: return "str";
         case T_LIST: return "list";
         case T_STRUCT: case T_DICT: return "dict";
-        case T_ENUM: return "tuple";
+        case T_ENUM: case T_CLOSURE: return "tuple";
         case T_PTR: return "PtrVal";
         default: return "object";
     }
@@ -440,7 +491,7 @@ static int val_in(Val *cont, Val *item, const char *sym) {
         return item->len == 0 || strstr(cont->s, item->s) != NULL;
     }
     if (cont && cont->tag == T_DICT) {
-        if (item && (item->tag == T_DICT || item->tag == T_LIST || item->tag == T_STRUCT)) {
+        if (item && (item->tag == T_DICT || item->tag == T_LIST || item->tag == T_STRUCT || item->tag == T_CLOSURE)) {
             char m[128];
             snprintf(m, sizeof(m), "unhashable type: '%s'", py_type_name_c(item));
             trap_now("E153", m, sym);
@@ -448,11 +499,16 @@ static int val_in(Val *cont, Val *item, const char *sym) {
         return dict_get(cont, item) != NULL;
     }
     if (cont && cont->tag == T_ENUM) {
-        for (long k = 0; cont->s[k]; k++) {
-            Val *ch = mk_strn(cont->s + k, 1);
-            if (val_eq(ch, item)) return 1;
-        }
+        if (val_eq(mk_str("__enum__"), item)) return 1;
+        if (cont->s && val_eq(mk_str(cont->s), item)) return 1;
         return 0;
+    }
+    if (cont && cont->tag == T_CLOSURE) {
+        if (val_eq(mk_str("__closure__"), item)) return 1;
+        if (cont->s && val_eq(mk_str(cont->s), item)) return 1;
+        Val *d = mk_dict();
+        for (long k = 0; k < cont->len; k++) dict_set(d, mk_str(cont->fnames[k]), cont->elems[k]);
+        return val_eq(d, item) != 0;
     }
     {
         char m[128];
@@ -478,6 +534,16 @@ static int val_eq(Val *a, Val *b) {
             if (a->len != b->len) return 0;
             for (long k = 0; k < a->len; k++) if (!val_eq(a->elems[k], b->elems[k])) return 0;
             return 1;
+        case T_CLOSURE: {
+            if (a->i != b->i || a->len != b->len) return 0;
+            for (long k = 0; k < a->len; k++) {
+                Val *bv = NULL;
+                for (long j = 0; j < b->len; j++)
+                    if (strcmp(a->fnames[k], b->fnames[j]) == 0) { bv = b->elems[j]; break; }
+                if (!bv || !val_eq(a->elems[k], bv)) return 0;
+            }
+            return 1;
+        }
         case T_DICT:
             if (a->len != b->len) return 0;
             for (long k = 0; k < a->len; k++) {
@@ -539,6 +605,14 @@ static void hash_val(uint64_t *h, Val *v) {
             for (long k = 0; k < v->len; k++) { hash_strn(h, v->fnames[k], 0); hash_val(h, v->elems[k]); }
             break;
         case T_ENUM: hash_feed(h, 8); hash_strn(h, v->s, 0); break;
+        case T_CLOSURE: {
+            hash_feed(h, 6); hash_u64(h, 3);
+            hash_feed(h, 4); hash_strn(h, "__closure__", 11);
+            hash_feed(h, 4); hash_strn(h, v->s ? v->s : "", 0);
+            hash_feed(h, 7); hash_strn(h, "dict", 4); hash_u64(h, (uint64_t)v->len);
+            for (long k = 0; k < v->len; k++) { hash_strn(h, v->fnames[k], 0); hash_val(h, v->elems[k]); }
+            break;
+        }
         case T_DICT: {
             hash_feed(h, 7);
             Val *tn = dict_get_str(v, "__type__");
@@ -634,6 +708,7 @@ static Val *negate(Val *a, const char *sym) {
 }
 static long long len_of(Val *v, const char *sym) {
     if (!v) trap_now("E153", "len of None", sym);
+    if (v->tag == T_CLOSURE) return 3;
     if (v->tag == T_LIST || v->tag == T_STRUCT || v->tag == T_DICT) return v->len;
     if (v->tag == T_STR) return v->len;
     if (v->tag == T_ENUM) return (long long)strlen(v->s);
@@ -1189,15 +1264,26 @@ class CGen:
             runtime = RUNTIME_C.replace(_THREAD_GLOBALS, _PLAIN_GLOBALS)
         out = [runtime, self.structs_c]
         self.scalar = self._compute_scalar()
+        self._lambda_caps = {}
+        for _fn in self.fns.values():
+            for _blk in _fn["blocks"].values():
+                for _inst in _blk["insts"]:
+                    if _inst.get("op") == "closure":
+                        self._lambda_caps[_inst["fn"]] = list((_inst.get("captures") or {}).keys())
+        self._lambda_ids = {q: i for i, q in enumerate(sorted(self._lambda_caps))}
         # forward declarations
         for qname, fn in sorted(self.fns.items()):
             params = ", ".join("Val *a%d" % i for i in range(len(fn.get("params", []))))
+            if qname in self._lambda_caps:
+                params = "Val *__cl" + (", " + params if params else "")
             out.append(f"static Val *{_sy(qname)}_impl({params});")
             out.append(f"static Val *{_sy(qname)}({params});")
             if qname in self.scalar:
                 meta = self.scalar[qname]
                 cps = ", ".join(_SCALAR_CTYPE[k] for k in meta["params"]) or "void"
                 out.append(f"static {_SCALAR_CTYPE[meta['ret']]} {_sy(qname)}_s({cps});")
+        if self._lambda_ids:
+            out.append("static Val *closure_call(Val *, Val **, long, const char *);")
         _pollers = sorted(q for q in self.fns if q.endswith("__poll"))
         if _pollers:
             out.append("\n".join(self._task_helpers(_pollers)))
@@ -1206,6 +1292,8 @@ class CGen:
             if qname in self.scalar:
                 out.append(self._scalar_impl(qname, fn, self.scalar[qname]))
             out.append(self._impl(qname, fn))
+        if self._lambda_ids:
+            out.append(self._closure_dispatch())
         out.append("int main(void) {")
         out.append("    init_limits();")
         nargs = len(self.fns[entry_qname].get("params", []))
@@ -1283,9 +1371,30 @@ class CGen:
     def _meter_off(self, qname):
         return self.release or qname in self.total_fns
 
+    def _closure_dispatch(self):
+        lines = [
+            "static Val *closure_call(Val *__cl, Val **__args, long __n, const char *__sym) {",
+            "    if (!__cl || __cl->tag != T_CLOSURE) { char fb[61]; fmt_val(__cl, fb, sizeof(fb)); char m[160]; snprintf(m, sizeof(m), \"value is not callable: %s\", fb); trap_now(\"E162\", m, __sym); }",
+            "    switch (__cl->i) {",
+        ]
+        for qname, lid in sorted(self._lambda_ids.items(), key=lambda kv: kv[1]):
+            fn = self.fns[qname]
+            cargs = ", ".join(["__cl"] + [f"__args[{i}]" for i in range(len(fn.get("params", [])))])
+            lines.append(f"        case {lid}: return {_sy(qname)}({cargs});")
+        lines.append("        default: { char m[160]; snprintf(m, sizeof(m), \"missing closure fn %s\", __cl->s ? __cl->s : \"\"); trap_now(\"E162\", m, __sym); }")
+        lines.append("    }")
+        lines.append("    return mk_none();")
+        lines.append("}")
+        return "\n".join(lines)
+
     def _wrapper(self, qname, fn):
-        params = ", ".join("Val *a%d" % i for i in range(len(fn.get("params", []))))
-        arglist = ", ".join("a%d" % i for i in range(len(fn.get("params", []))))
+        _np = len(fn.get("params", []))
+        if qname in getattr(self, "_lambda_caps", {}):
+            params = ", ".join(["Val *__cl"] + ["Val *a%d" % i for i in range(_np)])
+            arglist = ", ".join(["__cl"] + ["a%d" % i for i in range(_np)])
+        else:
+            params = ", ".join("Val *a%d" % i for i in range(_np))
+            arglist = ", ".join("a%d" % i for i in range(_np))
         if self.release:
             return "\n".join([
                 f"static Val *{_sy(qname)}({params}) {{",
@@ -1717,6 +1826,10 @@ class CGen:
         # collect registers + slots (declare all)
         regs = set()
         slots = set(fn.get("slots", []))
+        _caps = getattr(self, "_lambda_caps", {}).get(qname)
+        if _caps is not None:
+            _ps = set(fn.get("param_slots", []))
+            slots.update(c for c in _caps if c not in _ps)
         for blk in fn["blocks"].values():
             for inst in blk["insts"]:
                 for key in ("dst",):
@@ -1728,7 +1841,11 @@ class CGen:
             if term.get("cond") is not None:
                 regs.add(term["cond"])
         lines = []
-        params = ", ".join("Val *a%d" % i for i in range(len(fn.get("params", []))))
+        if _caps is not None:
+            _plist = ["Val *__cl"] + ["Val *a%d" % i for i in range(len(fn.get("params", [])))]
+            params = ", ".join(_plist)
+        else:
+            params = ", ".join("Val *a%d" % i for i in range(len(fn.get("params", []))))
         lines.append(f"static Val *{_sy(qname)}_impl({params}) {{")
         for slot in sorted(slots):
             lines.append(f"    Val *slot_{sanitize(slot)} = NULL;")
@@ -1736,6 +1853,11 @@ class CGen:
             lines.append(f"    Val *v{r} = NULL;")
         for i, slot in enumerate(fn.get("param_slots", [])):
             lines.append(f"    slot_{sanitize(slot)} = a{i};")
+        if _caps:
+            _ps = set(fn.get("param_slots", []))
+            for _c in _caps:
+                if _c not in _ps:
+                    lines.append(f"    slot_{sanitize(_c)} = closure_get_str(__cl, {_c_str(_c)});")
         self._consts = {}
         for blk in fn["blocks"].values():
             for inst in blk["insts"]:
@@ -2101,8 +2223,11 @@ class CGen:
         elif op == "resultunwrap":
             L.append(f"    {{ int __e = 0; v{dst} = result_unwrap(v{inst['src']}, &__e); if (__e) return v{dst}; }}")
         elif op == "closure":
-            self.errors.append(f"closure/lambda in {qname}")
-            L.append(f"    v{dst} = mk_none();")
+            caps = inst.get("captures") or {}
+            _names = ", ".join(_c_str(s) for s in caps.keys())
+            _vals = ", ".join(f"v{r}" for r in caps.values())
+            _lid = getattr(self, "_lambda_ids", {}).get(inst.get("fn"), 0)
+            L.append(f"    {{ char *__cn[] = {{{_names}}}; Val *__cv[] = {{{_vals}}}; v{dst} = mk_closure({_lid}, {_c_str(inst.get('fn', ''))}, __cn, __cv, {len(caps)}); }}")
         elif op == "mockbegin":
             cap = inst.get("cap") or "FS"
             idx = {"FS": 0, "Net": 1}.get(cap)
@@ -2183,8 +2308,10 @@ class CGen:
         elif op == "call":
             L.extend(self._call(qname, inst, sym))
         elif op == "callval":
-            self.errors.append(f"call through value in {qname}")
-            L.append(f"    v{dst} = mk_none();")
+            _cargs = inst.get("args", [])
+            _arr = ", ".join(f"v{a}" for a in _cargs)
+            L.append(f"    {{ Val *__a[] = {{{_arr}}}; v{dst} = closure_call(v{inst['fn']}, __a, {len(_cargs)}, {sym}); }}")
+            L.append(f"    {self._err_check(f'v{dst}', bool(inst.get('propagate')), bool(inst.get('presult')))}")
         elif op == "method":
             L.extend(self._method(qname, inst, sym))
         else:
@@ -2345,6 +2472,12 @@ class CGen:
             else:
                 tail = f"{{ Val *__v = dict_get_str({obj}, \"value\"); v{dst} = (__t == 1 && __v) ? __v : {a0}; }}"
             return [f"    {{ int __t = result_tag({obj}); if (__t < 0) trap_now(\"E153\", \"{method} on non-Result\", {sym}); {tail} }}"]
+        if method in ("map", "filter"):
+            a0 = args[0] if args else "mk_none()"
+            _elem = f"({obj} && {obj}->tag == T_DICT) ? {obj}->dkeys[k] : ({obj} && {obj}->tag == T_STR) ? mk_strn({obj}->s + k, 1) : {obj}->elems[k]"
+            if method == "map":
+                return [f"    {{ Val *__l = mk_list(NULL, 0); for (long k = 0; k < {obj}->len; k++) {{ Val *__e = {_elem}; Val *__a1[] = {{ __e }}; Val *__r = closure_call({a0}, __a1, 1, {sym}); if (__r && __r->tag == T_ERR) return __r; list_push(__l, __r); }} v{dst} = __l; }}"]
+            return [f"    {{ Val *__l = mk_list(NULL, 0); for (long k = 0; k < {obj}->len; k++) {{ Val *__e = {_elem}; Val *__a1[] = {{ __e }}; Val *__r = closure_call({a0}, __a1, 1, {sym}); if (__r && __r->tag == T_ERR) return __r; if (truthy(__r)) list_push(__l, __e); }} v{dst} = __l; }}"]
         _derive_suffix = {"eq": "eq", "equals": "eq", "hash": "hash",
                           "to_json": "to_json", "to_cli": "to_cli"}.get(method)
         if _derive_suffix:

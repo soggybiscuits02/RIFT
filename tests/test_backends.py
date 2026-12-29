@@ -316,6 +316,54 @@ fn main() !IO:
         for name, (_l, err, _rc) in res.items():
             self.assertTrue(err.startswith("ERROR E150 key not found: 'zz'"), f"{name}: {err}")
 
+    def test_closures_agree_everywhere(self):
+        src = """\
+fn main() !IO:
+  let base: i64 = 40
+  let f = |x| x + base
+  print(f)
+  print(hash(f))
+  print([1, 2, 3].map(|x| x + base))
+  print([1, 2, 3, 4].filter(|x| x > 2))
+  print(f(2))
+  let dbl = |x| x * 2
+  print([1, 2, 3].map(dbl))
+  let seven = || 7
+  print(seven())
+  let add = |a| |b| a + b
+  print(add(3)(4))
+  mut x: i64 = 1
+  let snap = |y| y + x
+  x = 100
+  print(snap(1))
+  let fs = [dbl, dbl]
+  let g = fs[1]
+  print(g(5))
+"""
+        self.assert_all_agree(src, [
+            "('__closure__', 'prog::main::__lambda_0', {'base#1': 40})",
+            "6075278606267833724", "[41, 42, 43]", "[3, 4]", "42",
+            "[2, 4, 6]", "7", "7", "2", "10",
+        ])
+
+    def test_with_lock_agrees_everywhere(self):
+        src = """\
+fn main() !IO:
+  mut m: Mutex[u64, @lvl(1)] = Mutex(7)
+  print(m.with_lock(|v| v + 1))
+  print(m.get())
+"""
+        self.assert_all_agree(src, ["8", "8"])
+
+    def test_closure_trap_agrees_everywhere(self):
+        src = """\
+fn main() !IO:
+  print([1, 0].map(|x| 10 / x))
+"""
+        res = self.assert_all_agree(src)
+        for name, (_l, err, _rc) in res.items():
+            self.assertTrue(err.startswith("ERROR E152"), f"{name}: {err}")
+
     def test_derive_agrees_everywhere(self):
         # @derive(Eq, Hash, Json, Cli): generated functions must produce
         # byte-identical results (incl. the exact hash) on all backends.
