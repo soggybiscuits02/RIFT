@@ -1,0 +1,11 @@
+fn fib(n: u64) -> u64:
+  if n < 2:
+    ret n
+  ret fib(n - 1) + fib(n - 2)
+
+fn main() !IO:
+  print(fib(10))
+  print("hello from RIFT")
+
+test "fib(10) == 55":
+  assert fib(10) == 55

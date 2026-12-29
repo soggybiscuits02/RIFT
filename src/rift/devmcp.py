@@ -1,0 +1,266 @@
+"""rift dev-mcp: coding tools (map/slice/patch/check/test) served over
+MCP stdio so any agent harness (Claude Code, Cursor, Devin, ...) can
+operate on RIFT symbols instead of raw text edits.  Patch defaults to
+verify-first semantics: the patched program is Tier-0 checked in
+memory and only written when clean.
+"""
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+import types as _types
+
+from .mcp import serve_stdio
+
+
+def dev_tools():
+    s = {"type": "string"}
+    return [
+        {"name": "rift_map",
+         "description": "Symbol map of a RIFT project (name, signature, effects, hash per item). ~10x smaller than reading files.",
+         "inputSchema": {"type": "object", "properties": {
+             "target": {**s, "description": "Project file or directory (default: server cwd)"}},
+             "required": []}},
+        {"name": "rift_slice",
+         "description": "Source text of one symbol (fn/type) by name or qualified name.",
+         "inputSchema": {"type": "object", "properties": {
+             "symbol": {**s, "description": "Symbol name, e.g. 'add' or 'mod::add'"},
+             "target": s},
+             "required": ["symbol"]}},
+        {"name": "rift_patch",
+         "description": "Replace one symbol's source. With verify=true (default) the patched program is Tier-0 checked in memory first; on any diagnostic the file is left untouched and diagnostics are returned.",
+         "inputSchema": {"type": "object", "properties": {
+             "symbol": s,
+             "replacement": {**s, "description": "Full replacement source text for the symbol"},
+             "verify": {"type": "boolean", "default": True},
+             "expect_hash": {**s, "description": "Optional stale-edit guard (E090 on mismatch)"},
+             "target": s},
+             "required": ["symbol", "replacement"]}},
+        {"name": "rift_check",
+         "description": "Parse + Tier-0 check; returns NDJSON-shaped diagnostics.",
+         "inputSchema": {"type": "object", "properties": {"target": s},
+                         "required": []}},
+        {"name": "rift_test",
+         "description": "Run test/prop/verify suites; returns summary + failures (with schedules for races).",
+         "inputSchema": {"type": "object", "properties": {
+             "target": s,
+             "filter": s},
+             "required": []}},
+    ]
+
+
+class DevMcp:
+    def __init__(self, default_target="."):
+        self.default_target = default_target or "."
+        self._store_cache = {}
+
+    # ------------------------------------------------------------ helpers
+    def _store(self, target):
+        # Cache the indexed store per target; the fingerprint (file
+        # sizes + content hashes from discovery) invalidates it after
+        # any edit, including our own patches.
+        from .cli import _store_for, discover_files
+        target = target or self.default_target
+        fp = tuple((ab, len(src), hash(src))
+                   for _disp, _mod, ab, src in discover_files(target))
+        hit = self._store_cache.get(target)
+        if hit is not None and hit[0] == fp:
+            return hit[1]
+        store = _store_for(target)
+        self._store_cache[target] = (fp, store)
+        return store
+
+    def _target(self, args):
+        return args.get("target") or self.default_target
+
+    # ------------------------------------------------------------ tools
+    def call(self, name, arguments):
+        handler = {
+            "rift_map": self._map,
+            "rift_slice": self._slice,
+            "rift_patch": self._patch,
+            "rift_check": self._check,
+            "rift_test": self._test,
+        }.get(name)
+        if handler is None:
+            return {"ok": False, "error": f"unknown tool '{name}'"}
+        return handler(arguments or {})
+
+    def _map(self, args):
+        store = self._store(self._target(args))
+        return "\n".join(store.map_lines())
+
+    def _slice(self, args):
+        store = self._store(self._target(args))
+        try:
+            return store.slice(args.get("symbol", ""))
+        except KeyError as e:
+            return {"ok": False, "id": "E091", "msg": str(e).strip("'")}
+
+    def _patch(self, args):
+        from .cli import emit_diags
+        from .lexer import LexError
+        from .parser import ParseError, parse_source
+        from .types import prepare_program
+        store = self._store(self._target(args))
+        symbol = args.get("symbol", "")
+        replacement = args.get("replacement", "")
+        verify = args.get("verify", True)
+        try:
+            item = store.resolve(symbol)
+        except KeyError as e:
+            return {"ok": False, "id": "E090", "msg": str(e).strip("'")}
+        try:
+            new_hash = store.patch(symbol, replacement,
+                                   expect_hash=args.get("expect_hash"),
+                                   write=not verify)
+        except KeyError as e:
+            return {"ok": False, "id": "E090", "msg": str(e).strip("'")}
+        except (LexError, ParseError) as e:
+            return {"ok": False, "diagnostics": [
+                {"id": e.code, "msg": e.msg,
+                 "loc": f"{item.file}:{e.span.line}:{e.span.col}"}]}
+        if verify:
+            updated = store.files[item.abspath]
+            try:
+                fast = parse_source(updated, item.module, item.file)
+            except (LexError, ParseError) as e:
+                return {"ok": False, "diagnostics": [
+                    {"id": e.code, "msg": e.msg,
+                     "loc": f"{item.file}:{e.span.line}:{e.span.col}"}]}
+            _prog, _chk = prepare_program({item.module: fast})
+            vdiags = _chk.check_program()
+            if vdiags:
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    emit_diags(vdiags, {item.module: item.file}, True)
+                diags = [json.loads(x) for x in buf.getvalue().splitlines() if x.strip()]
+                return {"ok": False, "patched": symbol, "diagnostics": diags}
+            with open(item.abspath, "w", encoding="utf-8") as fh:
+                fh.write(updated)
+        return {"ok": True, "patched": symbol, "hash": new_hash, "diagnostics": []}
+
+    def _check(self, args):
+        from .cli import load_program
+        from .lexer import LexError
+        from .parser import ParseError
+        target = self._target(args)
+        try:
+            loaded = load_program(target)
+        except Exception as e:  # LoadFailure carries (file, code, line, col, msg) tuples
+            rows = getattr(e, "rows", None) or getattr(e, "args", [()])
+            diags = []
+            for row in rows if isinstance(rows, (list, tuple)) else []:
+                if isinstance(row, (list, tuple)) and len(row) >= 5:
+                    diags.append({"id": row[1],
+                                  "loc": f"{row[0]}:{row[2]}:{row[3]}", "msg": row[4]})
+            return {"ok": False, "diagnostics": diags or [{"id": "E000", "msg": str(e)}]}
+        _prog, _chk, _files, _root, diags, filemap = loaded
+        out = []
+        for d in diags:
+            try:
+                out.append(d.to_agent(filemap.get(getattr(d, "sym", "").split("::")[0], "")
+                                      if filemap else ""))
+            except Exception:
+                out.append({"id": getattr(d, "id", "E000"), "msg": getattr(d, "msg", str(d))})
+        return {"ok": not diags, "diagnostics": out}
+
+    def _test(self, args):
+        from .cli import cmd_test
+        ns = _types.SimpleNamespace(
+            target=self._target(args), filter=args.get("filter"),
+            fuel=None, iterations=200, agent=True, trace=None, mem=None,
+            seed=0, prog=None, allow=None, sandbox=False)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = cmd_test(ns)
+        lines = [x for x in buf.getvalue().splitlines() if x.strip()]
+        summary, failures = None, []
+        for ln in lines:
+            try:
+                obj = json.loads(ln)
+            except Exception:
+                continue
+            if isinstance(obj, dict) and "ok" in obj and "passed" in obj:
+                summary = obj
+            elif isinstance(obj, dict) and obj.get("pass") is False:
+                failures.append(obj)
+        if summary is None:
+            summary = {"ok": rc == 0, "passed": 0, "failed": len(failures),
+                       "total": len(failures)}
+        summary["failures"] = failures
+        return summary
+
+
+def serve_daemon(sock_path, default_target="."):
+    """Persistent warm server: same DevMcp handlers over a unix socket,
+    newline-delimited JSON {"id", "tool", "arguments"} -> {"id", "result"}.
+    No interpreter respawn or reindexing per call (store is cached)."""
+    import socket
+    import threading
+
+    dev = DevMcp(default_target)
+    if os.path.exists(sock_path):
+        os.unlink(sock_path)
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(sock_path)
+    srv.listen(16)
+
+    def handle(conn):
+        buf = conn.makefile("rwb")
+        for line in buf:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                req = json.loads(line)
+            except Exception:
+                continue
+            try:
+                result = dev.call(req.get("tool", ""), req.get("arguments") or {})
+            except Exception as e:  # keep serving subsequent requests
+                result = {"ok": False, "error": str(e)}
+            buf.write((json.dumps({"id": req.get("id"), "result": result},
+                                   separators=(",", ":")) + "\n").encode())
+            buf.flush()
+        conn.close()
+
+    try:
+        while True:
+            conn, _addr = srv.accept()
+            threading.Thread(target=handle, args=(conn,), daemon=True).start()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        srv.close()
+        try:
+            os.unlink(sock_path)
+        except OSError:
+            pass
+    return 0
+
+
+def daemon_call(sock_path, tool, arguments, timeout=10):
+    """One-shot client for serve_daemon (also usable from scripts)."""
+    import socket
+    req = {"id": 1, "tool": tool, "arguments": arguments or {}}
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        sock.settimeout(timeout)
+        sock.connect(sock_path)
+        sock.sendall((json.dumps(req) + "\n").encode())
+        data = b""
+        while not data.endswith(b"\n"):
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            data += chunk
+    return json.loads(data.decode()).get("result")
+
+
+def serve_dev_stdio(default_target=".", instream=None, outstream=None):
+    dev = DevMcp(default_target)
+    return serve_stdio(None, None, tools=dev_tools(), call_tool=dev.call,
+                       server_name="rift-dev-mcp",
+                       instream=instream, outstream=outstream)

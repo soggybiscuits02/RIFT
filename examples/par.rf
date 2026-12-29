@@ -1,0 +1,17 @@
+fn inc(m: Mutex[u64, @lvl(1)]) -> u64:
+  m.lock()
+  m.set(m.get() + 1)
+  m.unlock()
+  ret m.get()
+
+fn main() !IO:
+  mut m: Mutex[u64, @lvl(1)] = Mutex(0)
+  let rs = par [inc(m), inc(m)]
+  print(rs)
+  print(m.get())
+
+verify "mutex-guarded increments compose under every interleaving":
+  mut m: Mutex[u64, @lvl(1)] = Mutex(0)
+  let rs = par [inc(m), inc(m), inc(m)]
+  assert rs.len() == 3
+  assert m.get() == 3

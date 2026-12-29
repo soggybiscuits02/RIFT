@@ -1,0 +1,17 @@
+async fn leaf(x: u64) -> u64:
+  ret x + 1
+
+async fn relay(t: Task[u64]) -> u64:
+  let v = await t
+  ret v * 10
+
+fn main() !IO:
+  mut t = relay(leaf(5))
+  print(t.poll() == None)
+  let v = await t
+  print(v)
+  print(t.poll())
+
+verify "await drives the dependency chain":
+  mut t = relay(leaf(5))
+  assert await t == 60

@@ -1,0 +1,70 @@
+SPEC_COMPACT = r"""RIFT v0.1 — compact spec for agents (full text: SPEC.md)
+
+KEYWORDS (20 hard): fn let mut type enum if else for in match ret use pub test prop req ens with as await
+CONTEXTUAL: where own verify old (while/assert are parser-contextual too)
+BLOCKS: indentation (2 spaces), `:` opens. No `;`, no braces for blocks.
+SIGILS: ? propagate, ! effect/force-unwrap, @attr/@secret/@tool/@verify/@total/@derive/@dep/@c_import, ~ borrow view, .. / ..= range.
+
+IMPORTS: use std/{fs, json}   use std/net/http   (tree groups, one line)
+TYPES:  u8 u16 u32 u64 i8 i16 i32 i64 f32 f64 bool str bytes void
+        [T] list   T? optional   ~[T] second-class view   own T linear
+        vec[f32, 8] SIMD   enum[Admin, Member] inline   Port refined (below)
+STRUCT: type User: <newline indented fields `name: Type`>   (canonical block form)
+        or inline: type Item: { name: str, price: f64 }
+REFINED: type Port: u16 where 1..=65535      type NonEmpty: str where _.len() > 0
+ENUM:   enum Role: <newline indented variants>
+FN:     [pub] fn name[T: Ord](params) -> Ret !Effects:
+          req <expr>        (optional precondition lines, first in body)
+          ens <expr>        (postcondition; `res` = result, `old(x)` = pre-call x)
+          body...
+PARAMS: [~|own] name: Type   @secret name: Type (taint: cannot reach !IO/!Net/!FS/!Log sink; use redact(x))
+        Missing type annotation = E120. Signatures explicit; bodies infer (HM-lite).
+EFFECTS: !FS !Net !IO !Log !Clock !Rand !Unsafe !Err — pure fn has no ! clause.
+        Calling a fn whose effects are undeclared here = E201 (agent fix inserts ` !Eff`).
+        with FS.mock({"/path": "..."}):   swaps capability handler in O(1) (also Net.mock).
+VALUES: literals 1 1.5 "s" 'multi-line' true false None
+        lists [1, 2]  dicts {"k": v}  indexing xs[i] (bounds: E112 unless req i < xs.len())
+        struct literal positional: Item("a", 1.0)  fields via .name
+CONTROL: if/else, for x in xs:, for i in 0..n, while (contextual), match subject:
+           Variant -> expr      _ -> expr      Pattern: <block>
+         Patterns: literal, _ , lowercase bind, Uppercase variant, None, true/false.
+         Non-exhaustive enum match = E110.
+ERROR/OPT: T? optional=None; expr? propagates None (also fallible call failure under ? -> None);
+        expr! force-unwraps (trap E150 if None). Some(x) wraps.
+BUILTINS: print(x)!IO  fs.read/write/exists!FS  net.get/post!Net  http.get!Net
+        json.decode[T](s) pure  json.encode(x) pure  clock.now()!Clock  rand.int(lo,hi)!Rand
+        rand.float()!Rand  env("K")!IO (secret-tainted)  log.info(x)!Log  len(x)
+        redact(x) declassifies taint  str(x)  hash(x) (deterministic 63-bit FNV-1a)  abort!"E161"
+        methods: xs.len() xs.push(v) xs.filter(|v| ...) xs.map(|v| ...) xs.sum() xs.iter()
+        xs.contains(v) s.split(",") s.join? no: list.join(",") s.upper() s.lower() s.strip()
+LAMBDA: |a, b| expr   (captures by value at creation)
+TESTS:  test "name": body      prop "name"(x: u64): body (fuzz+shrink; req filters inputs)
+        verify "name": body   (bounded exploration over seeded rand/clock trajectories;
+                               par bodies also DFS-explore scheduler interleavings ->
+                               failure NDJSON carries shrunk "schedule" + "trace":"race.rlog")
+ATTRS:  @tool (pub fn -> MCP tool)  @verify (Tier-2 SMT)  @total(dec x) termination variant
+        @derive(Eq, Hash, Json, Cli) on structs -> Type__eq/hash/to_json/from_json/to_cli/from_cli
+        methods a.eq(b) a.hash() a.to_json() a.to_cli() + static Type.from_json(s) Type.from_cli(args); Cli tokens: --field value (None on bad input)
+        @dep("std/http@1") single-file scripting directive
+PRECEDENCE: or < and < range(..) < == != < < <= > >= < + - < * / % & ^ < unary < postfix (? ! call index field)
+ASYNC: async fn f(...) -> T call -> Task[T] (body not run); t.poll() -> T? (None while suspended);
+        await t (task var only, E167) drives t + dependency chain to T. In async fn, await must be a
+        whole statement. await/poll need the async fn's effects (E201); creation is effect-free.
+PAR: par [e0, e1, ...] -> [v0, v1, ...] branch order; branches must be disjoint (E151:
+        no write races read/write, no shared mutating cap op). Mutex[T, @lvl(N)] via Mutex(v),
+        .lock()/.unlock()/.get()/.set(v); acquiring L while holding >=L is E150 lock_order_inversion.
+MEMORY: default T = Perceus ARC (no 'a lifetimes). own T linear zero-RC. ~T second-class:
+        cannot be returned (E140), stored in heap fields/lists (E140), or used after move chain.
+        Passing own to ~ param borrows (no move); other reads of own move it (E141).
+TIERS: 0 rift check (types+effects+interval lattice, <15ms target) | 1 rift test (prop fuzz/shrink, verify)
+       2 rift check --prove (@verify -> SMT-LIB2 z3/bitwuzla if installed; @total needs dec variant, E220)
+ERRORS: E001-E099 lex/parse/stale-hash (E090 patch) | E100-E199 type/refine/own (E112 bounds, E140 escape,
+        E150 lock-order, E151 par-disjointness, E167 await-shape)
+        E200-E299 effect/taint/contract (E201 effect, E210 secret) | E900-E999 runtime (E901 fuel,
+        E902 mem, E903 cap-denied, E904 io-fail, E905 mock-miss)
+CLI: rift init|check|run|build|test|sandbox|fmt|map|slice|patch|record|replay|mcp|spec|eval|migrate|import-py|import-ts
+DEV-MCP: rift dev-mcp [target] exposes tools rift_map, rift_slice, rift_patch (verify-first: Tier-0 checked in memory, written only when clean; NDJSON diagnostics otherwise), rift_check, rift_test over MCP stdio; `rift daemon <socket> [target]` serves the same handlers warm (~1ms/call).
+        --agent (or RIFT_AGENT=1): single-line NDJSON diagnostics with loc/sym/have/need/fix.
+        --fuel=N --mem=BYTES --sandbox --allow=fs:PATH / --allow=net:HOST --seed=N
+ENTRY: fn main() !IO: ...   run via `rift run main.rf`. Manifest rift.rf is valid RIFT (app:/target:/caps: as let-less key lines are roadmap; v0.1 uses rift.rf as a normal .rf file that is checked).
+"""

@@ -1,0 +1,987 @@
+"""`rift` — the all-in-one CLI. One static entry point for the whole
+lifecycle: init/check/run/build/test/sandbox/fmt/map/slice/patch/
+record/replay/mcp/spec/eval/migrate/import-py/import-ts.
+
+--agent (or RIFT_AGENT=1): single-line NDJSON diagnostics with exact
+spans, have/need, and machine-applicable fixes. Exit codes: 0 ok,
+1 diagnostics/trap/test failure, 2 usage/internal, 3 prove-unavailable.
+"""
+from __future__ import annotations
+
+import argparse
+import io
+import json
+import os
+import sys
+import time
+import zipfile
+
+from .fmt import format_file, format_item, format_source
+from .lexer import LexError
+from .parser import ParseError, parse_source
+from .runtime import Ctx, RiftTrap
+from .store import ItemStore, cache_get, cache_put, content_hash
+
+CACHE_VERSION = "rir-v7"  # bump whenever RIR lowering or runtime semantics change
+
+try:
+    import _bundle as _bundled_module
+    BUNDLED_SOURCES = _bundled_module.SOURCES  # [[display, module, source], ...]
+except Exception:
+    BUNDLED_SOURCES = None
+
+
+# ------------------------------------------------------------------ utils
+def agent_on(args) -> bool:
+    return bool(getattr(args, "agent", False) or os.environ.get("RIFT_AGENT") == "1")
+
+
+def eprint(*a):
+    print(*a, file=sys.stderr)
+
+
+def parse_int_reward(s):
+    if s is None:
+        return None
+    s = str(s).replace("_", "").strip()
+    mult = 1
+    if s.upper().endswith("MB"):
+        mult = 1024 * 1024
+        s = s[:-2]
+    elif s.upper().endswith("KB"):
+        mult = 1024
+        s = s[:-2]
+    return int(s) * mult
+
+
+def discover_files(target):
+    """Return [(display, module, abspath, source)] for a file/dir target."""
+    if BUNDLED_SOURCES and (target is None or not os.path.exists(str(target))):
+        out = []
+        for entry in BUNDLED_SOURCES:
+            if len(entry) == 3:
+                out.append((entry[0], entry[1], None, entry[2]))
+            else:
+                out.append(tuple(entry))
+        return out
+    target = target or "."
+    if os.path.isfile(target):
+        with open(target, encoding="utf-8") as fh:
+            src = fh.read()
+        stem = os.path.splitext(os.path.basename(target))[0]
+        return [(target, stem, os.path.abspath(target), src)]
+    root = os.path.abspath(target)
+    found = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames
+                       if d not in (".rift", ".git", "__pycache__")
+                       and not d.startswith(".")]
+        for fn in sorted(filenames):
+            if fn.endswith(".rf"):
+                ap = os.path.join(dirpath, fn)
+                rel = os.path.relpath(ap, root)
+                with open(ap, encoding="utf-8") as fh:
+                    src = fh.read()
+                parts = rel[:-3].split(os.sep)  # strip .rf
+                module = parts[0] if len(parts) == 1 else ".".join(parts)
+                found.append((rel, module, ap, src))
+    return found
+
+
+class LoadFailure(Exception):
+    def __init__(self, lines, filemap):
+        self.lines = lines        # [(file, code, line, col, msg)]
+        self.filemap = filemap    # module -> display
+
+
+def load_program(target):
+    """Parse + prepare + check. Returns (prog, checker, files, root)."""
+    from .types import prepare_program
+
+    files = discover_files(target)
+    if not files:
+        raise LoadFailure([("<none>", "E000", 0, 0, "no .rf files found")], {})
+    modules: dict = {}
+    filemap: dict = {}
+    for display, module, _ap, src in files:
+        filemap.setdefault(module, display)
+        try:
+            fast = parse_source(src, module, display)
+        except (LexError, ParseError) as e:
+            raise LoadFailure([(display, e.code, e.span.line, e.span.col, e.msg)],
+                              filemap)
+        if module in modules:
+            modules[module].imports.extend(fast.imports)
+            modules[module].items.extend(fast.items)
+        else:
+            modules[module] = fast
+    prog, checker = prepare_program(modules)
+    diags = checker.check_program()
+    # Cache/artifacts always live under the invocation cwd (.rift/),
+    # regardless of whether the target is a file in a subdirectory.
+    root = os.getcwd()
+    return prog, checker, files, root, diags, filemap
+
+
+def emit_diags(diags, filemap, agent):
+    for d in diags:
+        mod = d.sym.split("::")[0] if "::" in d.sym else ""
+        f = filemap.get(mod, "main.rf")
+        # module may be dotted (src.auth): filemap keys are module names
+        if agent:
+            print(d.to_agent(f))
+        else:
+            eprint(d.human(f))
+
+
+def lower_cached(prog, checker, root, files):
+    from .rir import lower_program
+
+    keys = []
+    for mod, f in sorted(prog.modules.items()):
+        for it in f.items:
+            if type(it).__name__ == "FnDef":
+                keys.append(f"{mod}::{it.name}=" + content_hash(format_item(it)))
+    # CACHE_VERSION must be bumped whenever lowering semantics change,
+    # otherwise stale RIR bundles survive code fixes.
+    bundle_key = content_hash(CACHE_VERSION + "|" + "|".join(sorted(keys)))
+    cached = cache_get(root, "bundle_" + bundle_key)
+    if cached and "fns" in cached:
+        try:  # backfill per-item markers for `check` cache stats
+            for k in keys:
+                cache_put(root, "item_" + content_hash(CACHE_VERSION + "|" + k), {"key": k})
+        except OSError:
+            pass
+        return cached["fns"], True, keys, bundle_key
+    fns = lower_program(prog, checker)
+    try:
+        cache_put(root, "bundle_" + bundle_key, {"fns": fns})
+        for k in keys:
+            kk = content_hash(CACHE_VERSION + "|" + k)
+            cache_put(root, "item_" + kk, {"key": k})
+    except OSError:
+        pass
+    return fns, False, keys, bundle_key
+
+
+def cache_stats(keys, root):
+    hits = 0
+    for k in keys:
+        if cache_get(root, "item_" + content_hash(k)) is not None:
+            hits += 1
+    return hits, len(keys) - hits
+
+
+def find_main(prog, prefer_module=None):
+    cands = [q for q, s in prog.fns.items()
+             if q.endswith("::main") and s.decl is not None]
+    if not cands:
+        return None
+    if prefer_module:
+        for q in cands:
+            if q.split("::")[0] == prefer_module:
+                return q
+    return sorted(cands)[0]
+
+
+def make_ctx(fuel=None, mem=None, sandbox=False, seed=0, fs_root=None,
+             allow_net=False, trace_mode=0, replay_log=None):
+    if sandbox and fuel is None:
+        fuel = 10_000_000
+    if sandbox and mem is None:
+        mem = 512 * 1024 * 1024
+    return Ctx(fuel=fuel, mem_limit=mem, seed=seed or 0,
+               deterministic=sandbox, fs_root=fs_root,
+               net_allowed=allow_net if sandbox else True,
+               trace_mode=trace_mode,
+               replay_log=replay_log or [])
+
+
+def run_main(prog, checker, files, target, args, ctx, agent):
+    root = os.getcwd()
+    prefer = None
+    if files:
+        prefer = files[0][1]
+    fns, _hit, _keys, _bk = lower_cached(prog, checker, root, files)
+    main_sym = find_main(prog, prefer)
+    if main_sym is None:
+        if agent:
+            print(json.dumps({"id": "E000", "msg": "no fn main() found in program",
+                              "need": "fn main()"}))
+        else:
+            eprint("error: no fn main() found in program")
+        return 1
+    from .interp import Machine
+    machine = Machine(prog, fns, ctx, enforce_contracts=True)
+    try:
+        machine.call_checked(main_sym, [])
+    except RiftTrap as t:
+        for line in ctx.out:
+            print(line)
+        ctx.out = []
+        if agent:
+            print(t.to_agent(files[0][0] if files else ""))
+        else:
+            eprint(f"ERROR {t.code} {t.msg}" + (f" (at {t.sym})" if t.sym else ""))
+            for ln in ctx.logs:
+                eprint(f"  log: {ln}")
+        return 1
+    for line in ctx.out:
+        print(line)
+    if ctx.trace_mode == 1:
+        out_path = getattr(args, "out", None) or "trace.rlog"
+        with open(out_path, "w", encoding="utf-8") as fh:
+            for e in ctx.trace:
+                fh.write(json.dumps(e, separators=(",", ":")) + "\n")
+        if agent:
+            print(json.dumps({"recorded": len(ctx.trace), "file": out_path}))
+        else:
+            eprint(f"recorded {len(ctx.trace)} capability calls -> {out_path}")
+    if ctx.trace_mode == 2:
+        if ctx.replay_idx < len(ctx.replay_log):
+            # leftover entries = program diverged from recording
+            eprint(f"warning: replay consumed {ctx.replay_idx}/{len(ctx.replay_log)} entries")
+    return 0
+
+
+def _load_or_report(target, agent):
+    try:
+        return load_program(target)
+    except LoadFailure as lf:
+        for (f, code, line, col, msg) in lf.lines:
+            if agent:
+                print(json.dumps({"id": code, "loc": f"{f}:{line}:{col}",
+                                  "msg": msg}, separators=(",", ":")))
+            else:
+                eprint(f"{f}:{line}:{col}: {code} {msg}")
+        return None
+
+
+def _check_gate(loaded, agent):
+    prog, checker, files, root, diags, filemap = loaded
+    if diags:
+        emit_diags(diags, filemap, agent)
+        return None
+    return loaded
+
+
+# ------------------------------------------------------------------ commands
+def cmd_init(args):
+    dest = args.dir or "."
+    os.makedirs(dest, exist_ok=True)
+    main_rf = '''fn fib(n: u64) -> u64:
+  if n < 2:
+    ret n
+  ret fib(n - 1) + fib(n - 2)
+
+fn main() !IO:
+  print(fib(10))
+  print("hello from RIFT")
+
+test "fib(10) == 55":
+  assert fib(10) == 55
+'''
+    manifest = '''# rift.rf — project manifest (valid RIFT; parsed by the toolchain)
+# app: "app"
+# target: "native"
+# caps: [!IO, !FS]
+'''
+    for name, text in (("main.rf", main_rf), ("rift.rf", manifest)):
+        p = os.path.join(dest, name)
+        if not os.path.exists(p):
+            with open(p, "w", encoding="utf-8") as fh:
+                fh.write(text)
+    print(f"initialized RIFT project in {dest} (main.rf, rift.rf)")
+    return 0
+
+
+def cmd_check(args):
+    agent = agent_on(args)
+    t0 = time.perf_counter()
+    loaded = _load_or_report(args.target, agent)
+    if loaded is None:
+        return 1
+    prog, checker, files, root, diags, filemap = loaded
+    if args.prove:
+        return _cmd_prove(args, loaded, agent)
+    hits, misses = (0, 0)
+    try:
+        keys = []
+        for mod, f in sorted(prog.modules.items()):
+            for it in f.items:
+                if type(it).__name__ == "FnDef":
+                    keys.append(f"{mod}::{it.name}=" + content_hash(format_item(it)))
+        keys = [CACHE_VERSION + "|" + k for k in keys]
+        hits, misses = cache_stats(keys, root)
+    except OSError:
+        pass
+    ms = (time.perf_counter() - t0) * 1000
+    if diags:
+        emit_diags(diags, filemap, agent)
+        return 1
+    if agent:
+        print(json.dumps({"ok": True, "files": len(files),
+                          "cache": {"hits": hits, "misses": misses},
+                          "ms": round(ms, 1)}, separators=(",", ":")))
+    else:
+        print(f"ok — {len(files)} file(s), cache {hits} hit/{misses} miss, {ms:.1f}ms")
+    return 0
+
+
+def _cmd_prove(args, loaded, agent):
+    from .prove import prove_program
+    prog, checker, files, root, diags, filemap = loaded
+    if diags:
+        emit_diags(diags, filemap, agent)
+        return 1
+    results = prove_program(prog, only_marked=True)
+    if args.emit_smt:
+        for r in results:
+            print(f";; {r['symbol']} status={r['status']}")
+            print(r["smt"])
+        return 0
+    worst = 0
+    for r in results:
+        for iss in r["issues"]:
+            if agent:
+                print(json.dumps({"id": iss.split(":")[0], "sym": r["symbol"],
+                                  "msg": iss}, separators=(",", ":")))
+            else:
+                eprint(f"{r['symbol']}: {iss}")
+            worst = 1
+        if agent:
+            print(json.dumps({"symbol": r["symbol"], "status": r["status"],
+                              "obligations": r["obligations"],
+                              "unsupported": r["unsupported"]},
+                             separators=(",", ":")))
+        else:
+            print(f"{r['symbol']}: {r['status']} "
+                  f"({r['obligations']} obligations, {r['unsupported']} unsupported)")
+        if r["status"] == "refuted":
+            worst = 1
+        elif r["status"] == "solver-missing":
+            worst = max(worst, 3)
+    return worst
+
+
+def _run_args_ctx(args, sandbox):
+    fuel = parse_int_reward(getattr(args, "fuel", None))
+    mem = parse_int_reward(getattr(args, "mem", None))
+    allow = getattr(args, "allow", None) or []
+    if isinstance(allow, str):
+        allow = [allow]
+    fs_root = None
+    allow_net = not sandbox
+    for a in allow:
+        for part in str(a).split(","):
+            if part.startswith("fs:"):
+                fs_root = os.path.abspath(part[3:])
+            elif part.startswith("net:"):
+                allow_net = True
+    if sandbox:
+        fs_root = fs_root or os.getcwd()
+    seed = getattr(args, "seed", 0) or 0
+    return make_ctx(fuel=fuel, mem=mem, sandbox=sandbox, seed=seed,
+                    fs_root=fs_root, allow_net=allow_net)
+
+
+def cmd_run(args, sandbox=False):
+    agent = agent_on(args)
+    loaded = _load_or_report(args.target, agent)
+    if loaded is None:
+        return 1
+    loaded = _check_gate(loaded, agent)
+    if loaded is None:
+        return 1
+    prog, checker, files, root, diags, filemap = loaded
+    if getattr(args, "native", False):
+        return _run_native(prog, checker, files, root, args, agent)
+    ctx = _run_args_ctx(args, sandbox)
+    return run_main(prog, checker, files, args.target, args, ctx, agent)
+
+
+def _run_native(prog, checker, files, root, args, agent):
+    import subprocess as _sp
+    from .cgen import CodegenError, compile_c, generate_c
+    fns, _hit, _keys, bundle_key = lower_cached(prog, checker, root, files)
+    entry = find_main(prog, files[0][1] if files else None)
+    if entry is None:
+        eprint("error: no fn main() found")
+        return 1
+    bindir = os.path.join(root, ".rift", "native")
+    os.makedirs(bindir, exist_ok=True)
+    binary = os.path.join(bindir, bundle_key)
+    if not os.path.exists(binary):
+        try:
+            csrc = generate_c(prog, fns, entry)
+            compile_c(csrc, binary, "native")
+        except CodegenError as e:
+            if agent:
+                print(json.dumps({"id": "E300", "msg": str(e)}, separators=(",", ":")))
+            else:
+                eprint(f"error: {e}")
+            return 1
+    env = dict(os.environ)
+    if getattr(args, "fuel", None):
+        env["RIFT_FUEL"] = str(parse_int_reward(args.fuel))
+    if getattr(args, "mem", None):
+        env["RIFT_MEM"] = str(parse_int_reward(args.mem))
+    if getattr(args, "seed", None):
+        env["RIFT_SEED"] = str(args.seed)
+    return _sp.run([binary], env=env).returncode
+
+
+def cmd_sandbox(args):
+    return cmd_run(args, sandbox=True)
+
+
+def cmd_record(args):
+    agent = agent_on(args)
+    loaded = _load_or_report(args.target, agent)
+    if loaded is None:
+        return 1
+    loaded = _check_gate(loaded, agent)
+    if loaded is None:
+        return 1
+    prog, checker, files, root, diags, filemap = loaded
+    ctx = _run_args_ctx(args, sandbox=True)
+    ctx.trace_mode = 1
+    ctx.trace = []
+    return run_main(prog, checker, files, args.target, args, ctx, agent)
+
+
+def cmd_replay(args):
+    agent = agent_on(args)
+    trace_path = getattr(args, "trace", None) or "trace.rlog"
+    if not os.path.exists(trace_path):
+        eprint(f"error: trace file not found: {trace_path}")
+        return 2
+    log = []
+    with open(trace_path, encoding="utf-8") as fh:
+        for ln in fh:
+            ln = ln.strip()
+            if ln:
+                log.append(json.loads(ln))
+    loaded = _load_or_report(args.target, agent)
+    if loaded is None:
+        return 1
+    loaded = _check_gate(loaded, agent)
+    if loaded is None:
+        return 1
+    prog, checker, files, root, diags, filemap = loaded
+    ctx = _run_args_ctx(args, sandbox=True)
+    ctx.trace_mode = 2
+    header = log[0] if log and log[0].get("eff") == "@prog" else {}
+    if "seed" in header:
+        ctx.seed = header["seed"]
+    ctx.replay_log = log
+    ctx.replay_idx = 1 if header else 0
+    fn_name = header.get("fn")
+    if fn_name:
+        from .interp import Machine
+        fns, _h, _k, _b = lower_cached(prog, checker, root, files)
+        machine = Machine(prog, fns, ctx, enforce_contracts=True)
+        try:
+            machine.call(fn_name, [])
+        except RiftTrap as t:
+            for line in ctx.out:
+                print(line)
+            ctx.out = []
+            if agent:
+                print(t.to_agent(files[0][0] if files else ""))
+            else:
+                eprint(f"ERROR {t.code} {t.msg}" + (f" (at {t.sym})" if t.sym else ""))
+            return 1
+        for line in ctx.out:
+            print(line)
+        ctx.out = []
+        return 0
+    return run_main(prog, checker, files, args.target, args, ctx, agent)
+
+
+def cmd_test(args):
+    from .fuzz import run_prop, run_verify
+    from .interp import Machine
+    agent = agent_on(args)
+    loaded = _load_or_report(args.target, agent)
+    if loaded is None:
+        return 1
+    prog, checker, files, root, diags, filemap = loaded
+    if diags:
+        emit_diags(diags, filemap, agent)
+        return 1
+    fns, _h, _k, _b = lower_cached(prog, checker, root, files)
+    fuel = parse_int_reward(getattr(args, "fuel", None)) or 10_000_000
+    filt = getattr(args, "filter", None)
+
+    def make_machine(seed):
+        ctx = Ctx(fuel=fuel, seed=int(seed), deterministic=True,
+                  fs_root=os.getcwd(), net_allowed=False)
+        return Machine(prog, fns, ctx, enforce_contracts=True)
+
+    total = passed = 0
+    failures = []
+    t0 = time.perf_counter()
+    for mod, f in sorted(prog.modules.items()):
+        for it in f.items:
+            if type(it).__name__ != "FnDef" or it.kind not in ("test", "prop", "verify"):
+                continue
+            qname = f"{mod}::{it.name}"
+            label = it.title or it.name
+            if filt and filt not in label and filt not in qname:
+                continue
+            total += 1
+            ts = time.perf_counter()
+            machine = make_machine(0)
+            failure = None
+            extra = ""
+            try:
+                if it.kind == "test":
+                    machine.call(qname, [])
+                elif it.kind == "prop":
+                    ptys = [checker.tyref_to_ty(pp.ty) if pp.ty is not None else ("any",)
+                            for pp in it.params]
+                    res = run_prop(make_machine, prog, qname,
+                                   iterations=getattr(args, "iterations", 200) or 200,
+                                   seed=0, decl=it, param_tys=ptys)
+                    if not res["ok"]:
+                        failure = res.get("error", "prop failed")
+                        extra = ("counterexample: "
+                                 +", ".join(res.get("counterexample", [])))
+                        failures.append({"test": qname, "kind": "prop",
+                                         "pass": False, "msg": failure,
+                                         "counterexample": res.get("counterexample", [])})
+                elif it.kind == "verify":
+                    res = run_verify(make_machine, qname)
+                    if not res["ok"]:
+                        failure = res.get("error", "verify failed")
+                        extra = f"states explored: {res.get('states')}"
+                        _entry = {"test": qname, "kind": "verify",
+                                  "pass": False, "msg": failure,
+                                  "seed": res.get("seed")}
+                        if res.get("schedule") is not None:
+                            _entry["err"] = failure.split(":")[0]
+                            _entry["schedule"] = res["schedule"]
+                            _entry["trace"] = "race.rlog"
+                            with open("race.rlog", "w", encoding="utf-8") as _fh:
+                                _fh.write(json.dumps(
+                                    {"eff": "@prog", "fn": qname,
+                                     "seed": res.get("seed")}) + "\n")
+                                for _t in res.get("choices", []):
+                                    _fh.write(json.dumps(
+                                        {"eff": "@sched", "op": "switch",
+                                         "task": _t, "result": _t}) + "\n")
+                            extra += "; interleaving written to race.rlog (rift replay <prog> --trace race.rlog)"
+                        failures.append(_entry)
+            except RiftTrap as t:
+                failure = f"{t.code}: {t.msg}"
+                failures.append({"test": qname, "kind": it.kind, "pass": False,
+                                 "id": t.code, "msg": t.msg,
+                                 "bindings": t.detail.get("bindings", {})})
+            ms = (time.perf_counter() - ts) * 1000
+            if failure is None:
+                passed += 1
+                if not agent:
+                    print(f"  ok {label} ({ms:.1f}ms)")
+            else:
+                if agent:
+                    if it.kind in ("test", "verify") and failures:
+                        print(json.dumps(failures[-1], separators=(",", ":")))
+                else:
+                    print(f"FAIL {label} — {failure}")
+                    if extra:
+                        print(f"     {extra}")
+    total_ms = (time.perf_counter() - t0) * 1000
+    if agent:
+        print(json.dumps({"ok": passed == total, "passed": passed,
+                          "failed": total - passed, "total": total,
+                          "ms": round(total_ms, 1)}, separators=(",", ":")))
+    else:
+        print(f"{passed}/{total} passed in {total_ms:.1f}ms")
+    return 0 if passed == total else 1
+
+
+def cmd_fmt(args):
+    agent = agent_on(args)
+    targets = args.files or ["."]
+    changed = []
+    rc = 0
+    for tgt in targets:
+        if tgt == "-":
+            src = sys.stdin.read()
+            sys.stdout.write(format_source(src))
+            continue
+        for display, module, abspath, src in discover_files(tgt):
+            try:
+                formatted = format_source(src, module)
+            except (LexError, ParseError) as e:
+                eprint(f"{display}:{e.span.line}:{e.span.col}: {e.code} {e.msg}")
+                rc = 1
+                continue
+            if formatted != src:
+                changed.append(display)
+                if getattr(args, "check", False):
+                    rc = 1
+                elif abspath:
+                    with open(abspath, "w", encoding="utf-8") as fh:
+                        fh.write(formatted)
+                if getattr(args, "stdout", False):
+                    sys.stdout.write(formatted)
+    if agent:
+        print(json.dumps({"formatted": changed}, separators=(",", ":")))
+    else:
+        for c in changed:
+            print(f"fmt {c}")
+        if not changed:
+            print("already canonical")
+    return rc
+
+
+def _store_for(target):
+    store = ItemStore()
+    for display, module, abspath, src in discover_files(target):
+        store.index_file(module, display, abspath or display, src)
+    return store
+
+
+def cmd_map(args):
+    store = _store_for(args.target or ".")
+    for ln in store.map_lines():
+        print(ln)
+    return 0
+
+
+def cmd_slice(args):
+    store = _store_for(args.target or ".")
+    try:
+        sys.stdout.write(store.slice(args.symbol))
+    except KeyError as e:
+        if agent_on(args):
+            print(json.dumps({"id": "E091", "msg": str(e).strip("'")}, separators=(",", ":")))
+        else:
+            eprint(f"error: {e}")
+        return 1
+    return 0
+
+
+def cmd_patch(args):
+    agent = agent_on(args)
+    if getattr(args, "from_file", None) and args.from_file != "-":
+        with open(args.from_file, encoding="utf-8") as fh:
+            new_src = fh.read()
+    else:
+        new_src = sys.stdin.read()
+    store = _store_for(args.target or ".")
+    verify = getattr(args, "verify", False)
+    try:
+        new_hash = store.patch(args.symbol, new_src,
+                               expect_hash=getattr(args, "expect_hash", None),
+                               write=not verify)
+        if verify:
+            # Check the patched program in memory first; the file on
+            # disk is only written when Tier-0 is clean, so a bad edit
+            # costs one NDJSON diagnosis and zero corruption.
+            from .types import prepare_program
+            item = store.resolve(args.symbol)
+            updated = store.files[item.abspath]
+            try:
+                fast = parse_source(updated, item.module, item.file)
+            except (LexError, ParseError) as e:
+                if agent:
+                    print(json.dumps({"id": e.code, "loc": f"{item.file}:{e.span.line}:{e.span.col}",
+                                      "msg": e.msg}, separators=(",", ":")))
+                else:
+                    eprint(f"{item.file}:{e.span.line}:{e.span.col}: {e.code} {e.msg}")
+                return 1
+            _prog, _chk = prepare_program({item.module: fast})
+            vdiags = _chk.check_program()
+            if vdiags:
+                emit_diags(vdiags, {item.module: item.file}, agent)
+                return 1
+            with open(item.abspath, "w", encoding="utf-8") as fh:
+                fh.write(updated)
+    except KeyError as e:
+        if agent:
+            print(json.dumps({"id": "E090", "msg": str(e).strip("'")}, separators=(",", ":")))
+        else:
+            eprint(f"error: {e}")
+        return 1
+    except (LexError, ParseError) as e:
+        if agent:
+            print(json.dumps({"id": e.code, "msg": e.msg}, separators=(",", ":")))
+        else:
+            eprint(f"error: {e.code} {e.msg}")
+        return 1
+    if agent:
+        print(json.dumps({"patched": args.symbol, "hash": new_hash},
+                         separators=(",", ":")))
+    else:
+        print(f"patched {args.symbol} -> {new_hash}")
+    return 0
+
+
+def cmd_build(args):
+    agent = agent_on(args)
+    loaded = _load_or_report(args.target, agent)
+    if loaded is None:
+        return 1
+    loaded = _check_gate(loaded, agent)
+    if loaded is None:
+        return 1
+    prog, checker, files, root, diags, filemap = loaded
+    stem = os.path.splitext(os.path.basename(files[0][0]))[0] if files else "app"
+    out = getattr(args, "out", None) or stem
+    if getattr(args, "zipapp", False) or getattr(args, "lib", False):
+        sources = [[d, m, s] for (d, m, _ap, s) in files]
+        with open(out, "wb") as fh:
+            fh.write(build_zipapp_bytes(sources))
+        os.chmod(out, 0o755)
+        print(f"built {out} (self-contained rift executable, zipapp)")
+        return 0
+    from .cgen import CodegenError, compile_c, generate_c
+    fns, _hit, _keys, bundle_key = lower_cached(prog, checker, root, files)
+    entry = find_main(prog, files[0][1] if files else None)
+    if entry is None:
+        eprint("error: no fn main() found (native/wasm builds need an entry point)")
+        return 1
+    try:
+        csrc = generate_c(prog, fns, entry)
+    except CodegenError as e:
+        if agent:
+            print(json.dumps({"id": "E300", "msg": str(e)}, separators=(",", ":")))
+        else:
+            eprint(f"error: {e}")
+        return 1
+    try:
+        if getattr(args, "wasm", False):
+            wasm_out = out if out.endswith(".wasm") else out + ".wasm"
+            compile_c(csrc, wasm_out, "wasi")
+            manifest = {"component": "rift/v0.1", "target": "wasm32-wasi",
+                        "entry": entry, "symbols": sorted(fns.keys())}
+            with open(wasm_out + ".json", "w", encoding="utf-8") as fh:
+                json.dump(manifest, fh, separators=(",", ":"))
+            print(f"built {wasm_out} (WASI module, entry {entry})")
+            return 0
+        compile_c(csrc, out, "native")
+        os.chmod(out, 0o755)
+        print(f"built {out} (native binary via RIR -> C -> gcc)")
+        return 0
+    except CodegenError as e:
+        if agent:
+            print(json.dumps({"id": "E300", "msg": str(e)}, separators=(",", ":")))
+        else:
+            eprint(f"error: {e}")
+        return 1
+
+
+def build_zipapp_bytes(sources) -> bytes:
+    import rift as rift_pkg
+    pkg_dir = os.path.dirname(rift_pkg.__file__)
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        for fn in sorted(os.listdir(pkg_dir)):
+            if fn.endswith(".py"):
+                zf.write(os.path.join(pkg_dir, fn), f"rift/{fn}")
+        zf.writestr("_bundle.py", "SOURCES = " + repr(sources) + "\n")
+        zf.writestr("__main__.py",
+                    "from rift.cli import main\nraise SystemExit(main())\n")
+    return b"#!/usr/bin/env python3\n" + buf.getvalue()
+
+
+def cmd_eval(args):
+    agent = agent_on(args)
+    src = " ".join(args.source) if isinstance(args.source, list) else args.source
+    program = src
+    if "fn " not in src and "test " not in src:
+        program = f"fn main() !IO:\n  print({src})\n"
+    # evaluate through a virtual file
+    tmp_files = [("eval.rf", "eval", None, program)]
+    saved = BUNDLED_SOURCES
+    try:
+        globals()["BUNDLED_SOURCES"] = tmp_files
+        loaded = _load_or_report(None, agent)
+    finally:
+        globals()["BUNDLED_SOURCES"] = saved
+    if loaded is None:
+        return 1
+    if _check_gate(loaded, agent) is None:
+        return 1
+    prog, checker, files, root, diags, filemap = loaded
+    ctx = make_ctx(fuel=10_000_000, sandbox=True, fs_root=os.getcwd())
+    return run_main(prog, checker, files, None, args, ctx, agent)
+
+
+def cmd_spec(args):
+    from .spec_text import SPEC_COMPACT
+    print(SPEC_COMPACT)
+    return 0
+
+
+def cmd_mcp(args):
+    from .mcp import build_tools, public_tools, serve_stdio
+    agent = agent_on(args)
+    loaded = _load_or_report(args.target, agent)
+    if loaded is None:
+        return 1
+    prog, checker, files, root, diags, filemap = loaded
+    if diags:
+        emit_diags(diags, filemap, agent)
+        return 1
+    if getattr(args, "schema", False):
+        print(json.dumps({"tools": public_tools(build_tools(prog))},
+                         indent=2, ensure_ascii=False))
+        return 0
+    fns, _h, _k, _b = lower_cached(prog, checker, root, files)
+    from .interp import Machine
+
+    def call_fn(symbol, arg_values):
+        sig = prog.fns.get(symbol)
+        effs = sig.effects if sig else set()
+        ctx = Ctx(fuel=10_000_000, deterministic=True, fs_root=os.getcwd(),
+                  net_allowed=("Net" in effs), seed=0)
+        machine = Machine(prog, fns, ctx, enforce_contracts=True)
+        return machine.call_checked(symbol, arg_values)
+
+    return serve_stdio(prog, call_fn)
+
+
+def cmd_daemon(args):
+    from .devmcp import serve_daemon
+    return serve_daemon(args.socket, args.target or ".")
+
+
+def cmd_dev_mcp(args):
+    from .devmcp import serve_dev_stdio
+    return serve_dev_stdio(args.target or ".")
+
+
+def cmd_migrate(args):
+    from .migrate import migrate_source
+    to_v = getattr(args, "to", None) or "0.2.0"
+    changed_files = 0
+    total = 0
+    for display, module, abspath, src in discover_files(args.target or "."):
+        new_src, n = migrate_source(src, to_v)
+        if n and abspath:
+            total += n
+            changed_files += 1
+            if getattr(args, "apply", False):
+                with open(abspath, "w", encoding="utf-8") as fh:
+                    fh.write(new_src)
+    print(f"migrate to {to_v}: {total} replacement(s) in {changed_files} file(s)"
+          + ("" if getattr(args, "apply", False) else " (dry run; pass --apply)"))
+    return 0
+
+
+def cmd_import_py(args):
+    from .migrate import import_py
+    with open(args.file, encoding="utf-8") as fh:
+        out = import_py(fh.read())
+    if getattr(args, "out", None):
+        with open(args.out, "w", encoding="utf-8") as fh:
+            fh.write(out)
+        print(f"wrote {args.out}")
+    else:
+        sys.stdout.write(out)
+    return 0
+
+
+def cmd_import_ts(args):
+    from .migrate import import_ts
+    with open(args.file, encoding="utf-8") as fh:
+        out = import_ts(fh.read())
+    if getattr(args, "out", None):
+        with open(args.out, "w", encoding="utf-8") as fh:
+            fh.write(out)
+        print(f"wrote {args.out}")
+    else:
+        sys.stdout.write(out)
+    return 0
+
+
+# ------------------------------------------------------------------ parser
+def build_parser():
+    p = argparse.ArgumentParser(prog="rift", description="RIFT programming language CLI")
+    p.add_argument("--agent", action="store_true",
+                   help="NDJSON agent diagnostics (or set RIFT_AGENT=1)")
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--agent", action="store_true")
+    sub = p.add_subparsers(dest="cmd")
+
+    sp = sub.add_parser("init", parents=[common]); sp.add_argument("dir", nargs="?"); sp.set_defaults(fn=cmd_init)
+    sp = sub.add_parser("check", parents=[common]); sp.add_argument("target", nargs="?"); sp.add_argument("--prove", action="store_true"); sp.add_argument("--emit-smt", action="store_true"); sp.set_defaults(fn=cmd_check)
+    for name, fn in (("run", cmd_run), ("sandbox", cmd_sandbox)):
+        sp = sub.add_parser(name, parents=[common])
+        sp.add_argument("target", nargs="?")
+        sp.add_argument("--native", action="store_true",
+                        help="compile RIR to a native binary (gcc) and run it")
+        sp.add_argument("--fuel"); sp.add_argument("--mem")
+        sp.add_argument("--allow", action="append", default=[])
+        sp.add_argument("--seed", type=int, default=0)
+        sp.set_defaults(fn=fn)
+    sp = sub.add_parser("record", parents=[common])
+    sp.add_argument("target", nargs="?"); sp.add_argument("--out", default="trace.rlog")
+    sp.add_argument("--fuel"); sp.add_argument("--mem"); sp.add_argument("--seed", type=int, default=0)
+    sp.set_defaults(fn=cmd_record)
+    sp = sub.add_parser("replay", parents=[common])
+    sp.add_argument("target", nargs="?"); sp.add_argument("--trace", default="trace.rlog")
+    sp.add_argument("--fuel"); sp.add_argument("--mem"); sp.add_argument("--seed", type=int, default=0)
+    sp.set_defaults(fn=cmd_replay)
+    sp = sub.add_parser("test", parents=[common])
+    sp.add_argument("target", nargs="?"); sp.add_argument("filter", nargs="?")
+    sp.add_argument("--fuel"); sp.add_argument("--iterations", type=int, default=200)
+    sp.set_defaults(fn=cmd_test)
+    sp = sub.add_parser("build", parents=[common])
+    sp.add_argument("target", nargs="?"); sp.add_argument("-o", "--out")
+    sp.add_argument("--release", action="store_true"); sp.add_argument("--wasm", action="store_true")
+    sp.add_argument("--zipapp", action="store_true")
+    sp.add_argument("--lib", action="store_true")
+    sp.set_defaults(fn=cmd_build)
+    sp = sub.add_parser("fmt", parents=[common])
+    sp.add_argument("files", nargs="*"); sp.add_argument("--check", action="store_true")
+    sp.add_argument("--stdout", action="store_true")
+    sp.set_defaults(fn=cmd_fmt)
+    sp = sub.add_parser("map", parents=[common]); sp.add_argument("target", nargs="?"); sp.set_defaults(fn=cmd_map)
+    sp = sub.add_parser("slice", parents=[common]); sp.add_argument("symbol"); sp.add_argument("target", nargs="?"); sp.set_defaults(fn=cmd_slice)
+    sp = sub.add_parser("patch", parents=[common])
+    sp.add_argument("symbol"); sp.add_argument("target", nargs="?")
+    sp.add_argument("--expect-hash"); sp.add_argument("--from", dest="from_file")
+    sp.add_argument("--verify", action="store_true",
+                    help="Tier-0 check the patched program before writing (NDJSON diag + exit 1, file untouched, on error)")
+    sp.set_defaults(fn=cmd_patch)
+    sp = sub.add_parser("mcp", parents=[common]); sp.add_argument("target", nargs="?"); sp.add_argument("--schema", action="store_true"); sp.set_defaults(fn=cmd_mcp)
+    sp = sub.add_parser("dev-mcp", parents=[common]); sp.add_argument("target", nargs="?"); sp.set_defaults(fn=cmd_dev_mcp)
+    sp = sub.add_parser("daemon", parents=[common]); sp.add_argument("socket"); sp.add_argument("target", nargs="?"); sp.set_defaults(fn=cmd_daemon)
+    sp = sub.add_parser("spec", parents=[common]); sp.add_argument("--compact", action="store_true"); sp.set_defaults(fn=cmd_spec)
+    sp = sub.add_parser("eval", parents=[common]); sp.add_argument("source", nargs="+"); sp.set_defaults(fn=cmd_eval)
+    sp = sub.add_parser("migrate", parents=[common]); sp.add_argument("target", nargs="?"); sp.add_argument("--to"); sp.add_argument("--apply", action="store_true"); sp.set_defaults(fn=cmd_migrate)
+    sp = sub.add_parser("import-py", parents=[common]); sp.add_argument("file"); sp.add_argument("-o", "--out"); sp.set_defaults(fn=cmd_import_py)
+    sp = sub.add_parser("import-ts", parents=[common]); sp.add_argument("file"); sp.add_argument("-o", "--out"); sp.set_defaults(fn=cmd_import_ts)
+    return p
+
+
+def main(argv=None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if not getattr(args, "cmd", None):
+        if BUNDLED_SOURCES and all(len(e) == 3 for e in BUNDLED_SOURCES):
+            # a built app with no arguments runs its bundled main()
+            ns = argparse.Namespace(agent=False, target=None, fuel=None,
+                                    mem=None, allow=[], seed=0)
+            return cmd_run(ns, sandbox=False)
+        parser.print_help()
+        return 2
+    try:
+        return args.fn(args)
+    except BrokenPipeError:
+        return 0
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+
+
+def main_entry():
+    raise SystemExit(main())

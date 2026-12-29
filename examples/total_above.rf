@@ -1,0 +1,23 @@
+use std/{fs, json}
+
+type Item:
+  name: str
+  price: f64
+
+fn totalAbove(path: str, min: f64) -> f64? !FS:
+  req path.len() > 0
+  let raw = fs.read(path)?
+  let items = json.decode[[Item]](raw)?
+  mut s: f64 = 0.0
+  for it in items:
+    if it.price > min:
+      s = s + it.price
+  ret s
+
+fn main() !IO,FS:
+  with FS.mock({"/a.json": "[{\"name\":\"a\",\"price\":10.0},{\"name\":\"b\",\"price\":2.0},{\"name\":\"c\",\"price\":5.0}]"}):
+    print(totalAbove("/a.json", 5.0)!)
+
+test "totalAbove with FS.mock":
+  with FS.mock({"/a.json": "[{\"name\":\"a\",\"price\":10.0},{\"name\":\"b\",\"price\":2.0}]"}):
+    assert totalAbove("/a.json", 5.0)! == 10.0

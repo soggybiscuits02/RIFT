@@ -1,0 +1,345 @@
+"""Cross-backend consistency tests: interpreter == native == WASI.
+
+Skips automatically when gcc / zig / node are unavailable.
+These tests pin the locked semantics:
+  - i64 integers never wrap: overflow traps E152 on every backend
+  - division by zero traps E152 on every backend
+  - call depth is bounded (E153 past the limit)
+  - runtime errors format identically: ERROR <code> msg (at symbol)
+  - JSON decode/encode, structs, enums agree across backends
+"""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "src"))
+
+from rift.cli import main as rift_main  # noqa: E402
+from rift.runtime import RiftTrap  # noqa: E402
+from rift.parser import parse_source  # noqa: E402
+from rift.rir import lower_program  # noqa: E402
+from rift.runtime import Ctx  # noqa: E402
+from rift.types import prepare_program  # noqa: E402
+
+HAS_GCC = shutil.which("gcc") is not None
+HAS_ZIG = shutil.which("zig") is not None or bool(os.environ.get("PYTHONPATH"))
+NODE = shutil.which("node")
+
+REQUIREMENTS_ENV = os.environ.copy()
+if not HAS_ZIG and os.path.isdir("/tmp/zigpkg"):
+    REQUIREMENTS_ENV["PYTHONPATH"] = "/tmp/zigpkg"
+
+WASI_RUNNER = r"""
+const fs = require('fs');
+const { WASI } = require('wasi');
+const wasi = new WASI({ version: 'preview1', args: process.argv.slice(3) });
+(async () => {
+  const bytes = fs.readFileSync(process.argv[2]);
+  const { instance } = await WebAssembly.instantiate(bytes, { wasi_snapshot_preview1: wasi.wasiImport });
+  const t0 = Date.now();
+  const rc = wasi.start(instance);
+  process.stderr.write(`__RIFT_TIME_MS__=${Date.now() - t0}\n`);
+  process.exitCode = rc;
+})().catch(e => { console.error(e); process.exit(1); });
+"""
+
+
+def run_interpreted(src, fuel=10_000_000, mem=10_000_000):
+    """Run a .rf source in the interpreter; return (stdout_lines, error_or_None)."""
+    with tempfile.TemporaryDirectory() as td:
+        path = os.path.join(td, "prog.rf")
+        with open(path, "w") as fh:
+            fh.write(src)
+        old_cwd = os.getcwd()
+        os.chdir(td)
+        try:
+            from rift.interp import Machine
+            from rift.rir import lower_program
+            from rift.runtime import Ctx
+            with open(path) as fh:
+                f = parse_source(fh.read(), "prog", path)
+            prog, chk = prepare_program({"prog": f})
+            chk.check_program()
+            fns = lower_program(prog, chk)
+            ctx = Ctx()
+            out = ctx.out
+            m = Machine(prog, fns, ctx, enforce_contracts=True)
+            err = None
+            try:
+                m.call_checked("prog::main", [])
+            except RiftTrap as e:
+                err = e
+            return out, err
+        finally:
+            os.chdir(old_cwd)
+
+
+def _build(src, kind):
+    """Compile src to native binary or wasm; return path."""
+    from rift.cgen import compile_c, generate_c
+    f = parse_source(src, "prog", "prog.rf")
+    prog, chk = prepare_program({"prog": f})
+    diags = chk.check_program()
+    if diags:
+        raise AssertionError(f"check errors: {[d.id for d in diags]}")
+    fns = lower_program(prog, chk)
+    csrc = generate_c(prog, fns, "prog::main")
+    td = tempfile.mkdtemp(prefix="rift-be-")
+    out = os.path.join(td, "prog" + (".wasm" if kind == "wasi" else ""))
+    compile_c(csrc, out, kind)
+    if kind == "native":
+        os.chmod(out, 0o755)
+    return out
+
+
+def run_native(path, env=None):
+    e = dict(os.environ)
+    if env:
+        e.update(env)
+    p = subprocess.run([path], capture_output=True, text=True, env=e, timeout=60)
+    return [l for l in p.stdout.splitlines() if l.strip()], p.stderr.strip(), p.returncode
+
+
+def run_wasi(path, env=None):
+    with tempfile.TemporaryDirectory() as td:
+        js = os.path.join(td, "run.js")
+        with open(js, "w") as fh:
+            fh.write(WASI_RUNNER)
+        cmd = ["node", "--experimental-wasi-unstable-preview1", js, path]
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+    lines = [l for l in p.stdout.splitlines() if l.strip()]
+    return lines, p.stderr.strip(), p.returncode
+
+
+def all_backends(src):
+    """Yield (name, lines, stderr, rc) for every available backend."""
+    lines, err = run_interpreted(src)
+    interp_err = None
+    if err is not None:
+        interp_err = f"ERROR {err.code} {err.msg} (at {err.sym})"
+    yield "interp", lines, interp_err, (0 if err is None else 1)
+    if HAS_GCC:
+        path = _build(src, "native")
+        yield "native", *run_native(path)
+        shutil.rmtree(os.path.dirname(path), ignore_errors=True)
+    if HAS_ZIG and NODE:
+        path = _build(src, "wasi")
+        yield "wasi", *run_wasi(path)
+        shutil.rmtree(os.path.dirname(path), ignore_errors=True)
+
+
+def norm_err(stderr, rc):
+    """Normalize an error line for cross-backend comparison."""
+    if not stderr:
+        return None
+    line = [l for l in stderr.splitlines() if l.startswith("ERROR")]
+    return line[0] if line else None
+
+
+class TestCrossBackend(unittest.TestCase):
+    def assert_all_agree(self, src, expected_lines=None):
+        results = {}
+        for name, lines, stderr, rc in all_backends(src):
+            results[name] = (lines, norm_err(stderr, rc), rc)
+        base = results["interp"]
+        for name, (lines, err, rc) in results.items():
+            self.assertEqual(lines, base[0], f"{name} stdout differs from interp")
+            self.assertEqual(err, base[1], f"{name} error differs from interp")
+            if expected_lines is not None:
+                self.assertEqual(lines, expected_lines, f"{name} output")
+        return results
+
+    def test_overflow_traps_everywhere(self):
+        src = """\
+fn main() !IO:
+  mut x = 9223372036854775807
+  mut y = x + 1
+  print(y)
+"""
+        res = self.assert_all_agree(src)
+        for name, (_l, err, _rc) in res.items():
+            self.assertIsNotNone(err, f"{name} should trap on overflow")
+            self.assertTrue(err.startswith("ERROR E152"), f"{name}: {err}")
+
+    def test_div_by_zero_traps_everywhere(self):
+        src = """\
+fn main() !IO:
+  mut x = 10
+  mut y = 0
+  print(x / y)
+"""
+        res = self.assert_all_agree(src)
+        for name, (_l, err, _rc) in res.items():
+            self.assertIsNotNone(err and err.split()[1] if err else None, f"{name} should trap")
+            self.assertTrue(err.startswith("ERROR E152"), f"{name}: {err}")
+
+    def test_truncating_division(self):
+        src = """\
+fn main() !IO:
+  print(-7 / 2)
+  print(7 / -2)
+  print(-7 % 2)
+"""
+        self.assert_all_agree(src, ["-3", "-3", "-1"])
+
+    def test_call_depth_bounded(self):
+        src = """\
+fn boom(n: u64) -> u64:
+  boom(n + 1)
+
+fn main() !IO:
+  print(boom(0))
+"""
+        res = self.assert_all_agree(src)
+        for name, (_l, err, _rc) in res.items():
+            self.assertIsNotNone(err, f"{name} should trap on unbounded recursion")
+            self.assertTrue(err.startswith("ERROR E163"), f"{name}: {err}")
+
+    def test_json_struct_enum_agree(self):
+        src = """\
+use std/{fs, json}
+
+type User:
+  id: u64
+  name: str
+  role: enum[Admin, Member, Guest]
+
+fn main() !IO,FS:
+  with FS.mock({"/u.json": "{\\"id\\":1,\\"name\\":\\"ada\\",\\"role\\":\\"Admin\\"}"}):
+    let raw = fs.read("/u.json")!
+    print(raw)
+    let u = json.decode[User](raw)!
+    print(u.name)
+    print(u.id)
+    print(u.role)
+    print(json.encode(u))
+"""
+        self.assert_all_agree(src, [
+            '{"id":1,"name":"ada","role":"Admin"}',
+            "ada", "1", "Admin",
+            '{"id":1,"name":"ada","role":"Admin"}',
+        ])
+
+    def test_derive_agrees_everywhere(self):
+        # @derive(Eq, Hash, Json, Cli): generated functions must produce
+        # byte-identical results (incl. the exact hash) on all backends.
+        src = """\
+@derive(Eq, Hash, Json, Cli)
+type User:
+  id: u64
+  name: str
+  role: enum[Admin, Member, Guest]
+
+fn main() !IO:
+  let a = User(7, "ada", Admin)
+  let b = User(7, "ada", Admin)
+  print(a == b)
+  print(a.eq(b))
+  print(a.hash())
+  print(a.to_json())
+  print(User.from_json(a.to_json())!.name)
+  print(User.from_json("bad") == None)
+  for tok in a.to_cli():
+    print(tok)
+  print(User.from_cli(a.to_cli())!.id)
+"""
+        self.assert_all_agree(src, [
+            "true", "true", "1775702568134085288",
+            '{"id":7,"name":"ada","role":"Admin"}',
+            "ada", "true",
+            "--id", "7", "--name", "ada", "--role", "Admin",
+            "7",
+        ])
+
+    def test_par_mutex_agrees_everywhere(self):
+        # par + Mutex[@lvl]: sequential branch order must produce
+        # byte-identical output on interp/native/WASI.
+        src = """\
+fn inc(m: Mutex[u64, @lvl(1)]) -> u64:
+  m.lock()
+  m.set(m.get() + 1)
+  m.unlock()
+  ret m.get()
+
+fn main() !IO:
+  mut m: Mutex[u64, @lvl(1)] = Mutex(0)
+  let rs = par [inc(m), inc(m)]
+  print(rs)
+  print(m.get())
+"""
+        self.assert_all_agree(src, ["[1, 2]", "2"])
+
+    def test_async_agrees_everywhere(self):
+        # async fn -> Task[T]: poll-pending, await-drive and par of
+        # awaited tasks must agree byte-for-byte on all backends.
+        src = """\
+async fn leaf(x: u64) -> u64:
+  ret x + 1
+
+async fn relay(t: Task[u64]) -> u64:
+  let v = await t
+  ret v * 10
+
+fn enc(b: bool) -> u64:
+  if b:
+    ret 1
+  ret 0
+
+fn main() !IO:
+  mut t = relay(leaf(5))
+  let was_pending = t.poll() == None
+  let v = await t
+  let done_now = t.poll() == v
+  print(enc(was_pending) * 100 + enc(done_now) * 10 + v)
+  mut a = leaf(1)
+  mut b = leaf(2)
+  let rs = par [await a, await b]
+  print(rs)
+"""
+        self.assert_all_agree(src, ["170", "[2, 3]"])
+
+    def test_fuel_trap_identical(self):
+        src = """\
+fn main() !IO:
+  mut i = 0
+  while i < 1000000:
+    i = i + 1
+  print(i)
+"""
+        # interpreter honours ctx fuel via CLI --fuel (set small)
+        lines, err = run_interpreted_fuel(src, fuel=100)
+        self.assertIsNotNone(err)
+        self.assertEqual(err.code, "E901")
+        if HAS_GCC:
+            path = _build(src, "native")
+            lines, stderr, rc = run_native(path, env={"RIFT_FUEL": "100"})
+            self.assertIn("ERROR E901", stderr)
+            shutil.rmtree(os.path.dirname(path), ignore_errors=True)
+
+
+def run_interpreted_fuel(src, fuel):
+    f = parse_source(src, "prog", "prog.rf")
+    prog, chk = prepare_program({"prog": f})
+    chk.check_program()
+    fns = lower_program(prog, chk)
+    from rift.interp import Machine
+    from rift.runtime import Ctx
+    out = []
+    ctx = Ctx(fuel=fuel)
+    m = Machine(prog, fns, ctx, enforce_contracts=True)
+    err = None
+    try:
+        m.call_checked("prog::main", [])
+    except RiftTrap as e:
+        err = e
+    return out, err
+
+
+if __name__ == "__main__":
+    unittest.main()

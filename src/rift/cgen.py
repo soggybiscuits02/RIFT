@@ -1,0 +1,1292 @@
+"""Native code generation: RIR -> C -> gcc (native) / zig cc (WASI).
+
+One C source, two backends, identical semantics:
+
+* integers are i64; arithmetic overflow and division by zero trap
+  (`E152`) — values never wrap and never become unbounded;
+* call depth is limited to 1000 nested calls (`E163`) on every backend;
+* runtime errors print `<code> <msg> [<symbol>]` to stderr and exit 1
+  on interp, native, and WASI alike;
+* fallible capability failures (missing file, bad JSON) return an ERR
+  sentinel that unwinds to the nearest `?` propagate site, exactly
+  like the interpreter's _ReturnNone.
+
+Unsupported constructs (closures, FS.mock, filter/map lambdas, real
+networking) fail codegen with `E300` naming the construct — the
+native subset is explicit, mirroring the interpreter's semantics
+inside that subset.
+"""
+from __future__ import annotations
+
+import json
+import re
+import shutil
+import subprocess
+import sys
+
+
+class CodegenError(Exception):
+    pass
+
+
+def sanitize(name: str) -> str:
+    s = re.sub(r"[^A-Za-z0-9_]", "_", name)
+    return s
+
+
+def _sy(qname: str) -> str:
+    return "fn_" + sanitize(qname)
+
+
+RUNTIME_C = r"""
+#define _POSIX_C_SOURCE 200809L
+#define _DEFAULT_SOURCE 1
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+#include <stdbool.h>
+#include <math.h>
+#include <time.h>
+#include <ctype.h>
+#include <unistd.h>
+
+enum { T_NONE, T_INT, T_FLOAT, T_STR, T_BOOL, T_LIST, T_STRUCT, T_ENUM, T_ERR };
+typedef struct Val Val;
+struct Val {
+    int tag;
+    int64_t i;
+    double f;
+    const char *s;          /* STR payload / ENUM name / STRUCT type */
+    Val **elems;            /* LIST items / STRUCT field values */
+    char **fnames;          /* STRUCT field names */
+    long len, cap;
+};
+
+static long long fuel_remaining = -1;
+static long long mem_used = 0;
+static long long mem_limit = -1;
+static int call_depth = 0;
+static const char *trap_code = "", *trap_msg = "", *trap_sym = "";
+static int trap_fallible = 0;
+
+static void die_trap(void) {
+    fprintf(stderr, "ERROR %s %s (at %s)\n", trap_code, trap_msg, trap_sym);
+    exit(1);
+}
+static Val *trap_now(const char *code, const char *msg, const char *sym) {
+    trap_code = code; trap_msg = msg; trap_sym = sym; trap_fallible = 0;
+    die_trap();
+    return NULL;
+}
+static Val *trap_fallible_ret(const char *code, const char *msg, const char *sym) {
+    static Val errv;
+    trap_code = code; trap_msg = msg; trap_sym = sym; trap_fallible = 1;
+    errv.tag = T_ERR;
+    return &errv;
+}
+static void clear_trap(void) { trap_fallible = 0; trap_code = ""; trap_msg = ""; trap_sym = ""; }
+
+static Val *box(int tag) { Val *v = (Val*)calloc(1, sizeof(Val)); v->tag = tag; return v; }
+static Val *mk_none(void) { return box(T_NONE); }
+static Val *mk_int(int64_t x) { Val *v = box(T_INT); v->i = x; return v; }
+static Val *mk_float(double x) { Val *v = box(T_FLOAT); v->f = x; return v; }
+static Val *mk_bool(int x) { Val *v = box(T_BOOL); v->i = x ? 1 : 0; return v; }
+static Val *mk_strn(const char *s, size_t n) {
+    Val *v = box(T_STR); char *p = (char*)malloc(n + 1);
+    memcpy(p, s, n); p[n] = 0; v->s = p; v->len = (long)n; return v;
+}
+static Val *mk_str(const char *s) { return mk_strn(s, strlen(s)); }
+static Val *mk_enum(const char *s) { Val *v = box(T_ENUM); v->s = s; return v; }
+static Val *mk_list(Val **items, long n) {
+    Val *v = box(T_LIST); v->len = n; v->cap = n + 4;
+    v->elems = (Val**)malloc(sizeof(Val*) * (size_t)(v->cap));
+    for (long k = 0; k < n; k++) v->elems[k] = items[k];
+    return v;
+}
+static Val *mk_struct(const char *type, char **names, Val **vals, long n) {
+    Val *v = box(T_STRUCT); v->s = type; v->len = n; v->cap = n + 2;
+    v->fnames = (char**)malloc(sizeof(char*) * (size_t)(v->cap));
+    v->elems = (Val**)malloc(sizeof(Val*) * (size_t)(v->cap));
+    for (long k = 0; k < n; k++) { v->fnames[k] = names[k]; v->elems[k] = vals[k]; }
+    return v;
+}
+static void list_push(Val *l, Val *x) {
+    if (l->len >= l->cap) {
+        l->cap = l->cap * 2 + 4;
+        l->elems = (Val**)realloc(l->elems, sizeof(Val*) * (size_t)l->cap);
+    }
+    l->elems[l->len++] = x;
+}
+
+static int truthy(Val *v) {
+    if (!v || v->tag == T_NONE || v->tag == T_ERR) return 0;
+    if (v->tag == T_INT || v->tag == T_BOOL) return v->i != 0;
+    if (v->tag == T_FLOAT) return v->f != 0.0;
+    if (v->tag == T_STR) return v->len > 0;
+    if (v->tag == T_LIST || v->tag == T_STRUCT) return v->len > 0;
+    return 1;
+}
+static int is_num(Val *v) { return v && (v->tag == T_INT || v->tag == T_FLOAT || v->tag == T_BOOL); }
+static double as_double(Val *v) { return v->tag == T_FLOAT ? v->f : (double)v->i; }
+
+static void fmt_float(double x, char *buf, size_t n) {
+    snprintf(buf, n, "%.15g", x);
+    if (!strstr(buf, ".") && !strstr(buf, "e") && !strstr(buf, "inf") && !strstr(buf, "nan"))
+        strncat(buf, ".0", n - strlen(buf) - 1);
+}
+
+static char *fmt_val(Val *v, char *buf, size_t cap);
+static void json_escape_into(char *out, size_t cap, const char *s) {
+    size_t o = 0;
+    for (const char *p = s; *p && o + 2 < cap; p++) {
+        if (*p == '"' || *p == '\\') { out[o++] = '\\'; out[o++] = *p; }
+        else if (*p == '\n') { out[o++] = '\\'; out[o++] = 'n'; }
+        else if (*p == '\t') { out[o++] = '\\'; out[o++] = 't'; }
+        else out[o++] = *p;
+    }
+    out[o] = 0;
+}
+static char *fmt_val(Val *v, char *buf, size_t cap) {
+    if (!v) { snprintf(buf, cap, "None"); return buf; }
+    switch (v->tag) {
+        case T_NONE: snprintf(buf, cap, "None"); break;
+        case T_BOOL: snprintf(buf, cap, "%s", v->i ? "true" : "false"); break;
+        case T_INT: snprintf(buf, cap, "%lld", (long long)v->i); break;
+        case T_FLOAT: fmt_float(v->f, buf, cap); break;
+        case T_ENUM: snprintf(buf, cap, "%s", v->s); break;
+        case T_STR: snprintf(buf, cap, "%s", v->s); break;
+        case T_LIST: {
+            size_t o = 0; buf[0] = 0;
+            if (cap > 1) { buf[o++] = '['; buf[o] = 0; }
+            for (long k = 0; k < v->len && o < cap - 2; k++) {
+                char tmp[256];
+                if (k) { buf[o++] = ','; buf[o++] = ' '; buf[o] = 0; }
+                fmt_val(v->elems[k], tmp, sizeof(tmp));
+                size_t tl = strlen(tmp);
+                if (o + tl >= cap) tl = cap - o - 1;
+                memcpy(buf + o, tmp, tl); o += tl; buf[o] = 0;
+            }
+            if (o + 1 < cap) { buf[o++] = ']'; buf[o] = 0; }
+            break;
+        }
+        case T_STRUCT: {
+            size_t o = 0; buf[0] = 0;
+            if (cap > 1) { buf[o++] = '{'; buf[o] = 0; }
+            int first = 1;
+            for (long k = 0; k < v->len && o < cap - 2; k++) {
+                char tmp[256];
+                if (!first) { buf[o++] = ','; buf[o++] = ' '; buf[o] = 0; }
+                first = 0;
+                fmt_val(v->elems[k], tmp, sizeof(tmp));
+                int w = snprintf(buf + o, cap - o, "%s: %s", v->fnames[k], tmp);
+                if (w > 0) o += (size_t)w < cap - o ? (size_t)w : cap - o - 1;
+            }
+            if (o + 1 < cap) { buf[o++] = '}'; buf[o] = 0; }
+            break;
+        }
+        default: snprintf(buf, cap, "?"); break;
+    }
+    return buf;
+}
+static int val_eq(Val *a, Val *b) {
+    if (!a || !b) return a == b;
+    if (is_num(a) && is_num(b) && a->tag != T_BOOL && b->tag != T_BOOL) {
+        if (a->tag == T_FLOAT || b->tag == T_FLOAT) return as_double(a) == as_double(b);
+        return a->i == b->i;
+    }
+    if (a->tag != b->tag) return 0;
+    switch (a->tag) {
+        case T_NONE: return 1;
+        case T_INT: case T_BOOL: return a->i == b->i;
+        case T_FLOAT: return a->f == b->f;
+        case T_STR: case T_ENUM: return strcmp(a->s, b->s) == 0;
+        case T_LIST:
+            if (a->len != b->len) return 0;
+            for (long k = 0; k < a->len; k++) if (!val_eq(a->elems[k], b->elems[k])) return 0;
+            return 1;
+        case T_STRUCT:
+            if (a->len != b->len) return 0;
+            for (long k = 0; k < a->len; k++) {
+                if (strcmp(a->fnames[k], b->fnames[k]) != 0) return 0;
+                if (!val_eq(a->elems[k], b->elems[k])) return 0;
+            }
+            return 1;
+    }
+    return 0;
+}
+static int val_cmp(Val *a, Val *b, const char *sym) {
+    if (is_num(a) && is_num(b)) {
+        if (a->tag == T_FLOAT || b->tag == T_FLOAT) {
+            double x = as_double(a), y = as_double(b);
+            return x < y ? -1 : x > y ? 1 : 0;
+        }
+        return a->i < b->i ? -1 : a->i > b->i ? 1 : 0;
+    }
+    if (a && b && a->tag == T_STR && b->tag == T_STR) {
+        int c = strcmp(a->s, b->s);
+        return c < 0 ? -1 : c > 0 ? 1 : 0;
+    }
+    trap_now("E153", "bad operands for comparison", sym);
+    return 0;
+}
+
+
+/* deterministic FNV-1a hash over a canonical tagged encoding;
+   mirrored byte-for-byte by Machine._hash_value in interp.py */
+static void hash_feed(uint64_t *h, unsigned char b) { *h ^= (uint64_t)b; *h *= 1099511628211ULL; }
+static void hash_bytes(uint64_t *h, const unsigned char *p, size_t n) { for (size_t k = 0; k < n; k++) hash_feed(h, p[k]); }
+static void hash_u64(uint64_t *h, uint64_t x) { for (int k = 0; k < 8; k++) hash_feed(h, (unsigned char)((x >> (8 * k)) & 0xff)); }
+static void hash_strn(uint64_t *h, const char *s, long long n) {
+    if (!s) { hash_u64(h, 0); return; }
+    if (n <= 0) n = (long long)strlen(s);
+    hash_u64(h, (uint64_t)n);
+    hash_bytes(h, (const unsigned char *)s, (size_t)n);
+}
+static void hash_val(uint64_t *h, Val *v) {
+    if (!v || v->tag == T_NONE || v->tag == T_ERR) { hash_feed(h, 0); return; }
+    switch (v->tag) {
+        case T_BOOL: hash_feed(h, 1); hash_feed(h, v->i ? 1 : 0); break;
+        case T_INT: hash_feed(h, 2); hash_u64(h, (uint64_t)v->i); break;
+        case T_FLOAT: { hash_feed(h, 3); uint64_t bits; memcpy(&bits, &v->f, 8); hash_u64(h, bits); break; }
+        case T_STR: hash_feed(h, 4); hash_strn(h, v->s, v->len); break;
+        case T_LIST:
+            hash_feed(h, 6); hash_u64(h, (uint64_t)v->len);
+            for (long k = 0; k < v->len; k++) hash_val(h, v->elems[k]);
+            break;
+        case T_STRUCT:
+            hash_feed(h, 7); hash_strn(h, v->s, 0); hash_u64(h, (uint64_t)v->len);
+            for (long k = 0; k < v->len; k++) { hash_strn(h, v->fnames[k], 0); hash_val(h, v->elems[k]); }
+            break;
+        case T_ENUM: hash_feed(h, 8); hash_strn(h, v->s, 0); break;
+        default: hash_feed(h, 5); break;
+    }
+}
+static uint64_t hash_value(Val *v) {
+    uint64_t h = 14695981039346656037ULL;
+    hash_val(&h, v);
+    return h & 0x7fffffffffffffffULL;
+}
+
+static void charge_fuel(long long cost, const char *sym) {
+    if (fuel_remaining < 0) return;
+    fuel_remaining -= cost;
+    if (fuel_remaining < 0) trap_now("E901", "fuel exhausted", sym);
+}
+static void charge_mem(long long n, const char *sym) {
+    mem_used += n;
+    if (mem_limit >= 0 && mem_used > mem_limit)
+        trap_now("E902", "memory limit exceeded", sym);
+}
+static void free_mem(long long n) { mem_used -= n; if (mem_used < 0) mem_used = 0; }
+
+/* ---- arithmetic with i64 trap semantics ---- */
+static Val *arith(const char *op, Val *a, Val *b, const char *sym) {
+    if (a->tag == T_INT && b->tag == T_INT) {
+        int64_t r;
+        if (op[0] == '+' && !__builtin_add_overflow(a->i, b->i, &r)) return mk_int(r);
+        if (op[0] == '-' && op[1] == 0 && !__builtin_sub_overflow(a->i, b->i, &r)) return mk_int(r);
+        if (op[0] == '*' && op[1] == 0 && !__builtin_mul_overflow(a->i, b->i, &r)) return mk_int(r);
+        if (strcmp(op, "/") == 0) {
+            if (b->i == 0) trap_now("E152", "division by zero", sym);
+            if (a->i == INT64_MIN && b->i == -1) trap_now("E152", "integer overflow", sym);
+            return mk_int(a->i / b->i);
+        }
+        if (strcmp(op, "%") == 0) {
+            if (b->i == 0) trap_now("E152", "division by zero", sym);
+            if (a->i == INT64_MIN && b->i == -1) return mk_int(0);
+            return mk_int(a->i % b->i);
+        }
+        if (strcmp(op, "&") == 0) return mk_int(a->i & b->i);
+        if (strcmp(op, "^") == 0) return mk_int(a->i ^ b->i);
+        trap_now("E152", "integer overflow", sym);
+    }
+    if (op[0] == '+' && a->tag == T_STR && b->tag == T_STR) {
+        char *p = (char*)malloc((size_t)(a->len + b->len + 1));
+        strcpy(p, a->s); strcat(p, b->s);
+        return mk_strn(p, (size_t)(a->len + b->len));
+    }
+    if (op[0] == '+' && a->tag == T_LIST && b->tag == T_LIST) {
+        Val *r = mk_list(a->elems, a->len);
+        for (long k = 0; k < b->len; k++) list_push(r, b->elems[k]);
+        return r;
+    }
+    if (is_num(a) && is_num(b)) {
+        double x = as_double(a), y = as_double(b), r = 0;
+        if (strcmp(op, "+") == 0) r = x + y;
+        else if (strcmp(op, "-") == 0) r = x - y;
+        else if (strcmp(op, "*") == 0) r = x * y;
+        else if (strcmp(op, "/") == 0) { if (y == 0) trap_now("E152", "division by zero", sym); r = x / y; }
+        else if (strcmp(op, "%") == 0) { if (y == 0) trap_now("E152", "division by zero", sym); r = fmod(x, y); }
+        else trap_now("E153", "bad operands for arithmetic", sym);
+        return mk_float(r);
+    }
+    trap_now("E153", "bad operands for arithmetic", sym);
+    return NULL;
+}
+static Val *negate(Val *a, const char *sym) {
+    if (a->tag == T_INT) {
+        if (a->i == INT64_MIN) trap_now("E152", "integer overflow", sym);
+        return mk_int(-a->i);
+    }
+    if (a->tag == T_FLOAT) return mk_float(-a->f);
+    if (a->tag == T_BOOL) return mk_int(-a->i);
+    trap_now("E153", "bad operand for unary -", sym);
+    return NULL;
+}
+static long long len_of(Val *v, const char *sym) {
+    if (!v) trap_now("E153", "len of None", sym);
+    if (v->tag == T_LIST || v->tag == T_STRUCT) return v->len;
+    if (v->tag == T_STR) return v->len;
+    if (v->tag == T_ENUM) return (long long)strlen(v->s);
+    trap_now("E153", "len() argument has no length", sym);
+    return 0;
+}
+static Val *index_get(Val *arr, Val *idxv, const char *sym) {
+    if (!idxv || idxv->tag != T_INT) trap_now("E150", "index is not an integer", sym);
+    long long i = (long long)idxv->i;
+    if (arr && arr->tag == T_LIST) {
+        if (i < 0 || i >= arr->len) {
+            char m[128]; snprintf(m, sizeof(m), "index out of bounds: %lld (len %lld)", i, arr->len);
+            trap_now("E150", m, sym);
+        }
+        return arr->elems[i];
+    }
+    if (arr && arr->tag == T_STR) {
+        if (i < 0 || i >= arr->len) {
+            char m[128]; snprintf(m, sizeof(m), "index out of bounds: %lld (len %lld)", i, arr->len);
+            trap_now("E150", m, sym);
+        }
+        return mk_strn(arr->s + i, 1);
+    }
+    trap_now("E150", "cannot index value", sym);
+    return NULL;
+}
+static Val *field_get(Val *o, const char *f, const char *sym) {
+    if (o && o->tag == T_STRUCT) {
+        for (long k = 0; k < o->len; k++)
+            if (strcmp(o->fnames[k], f) == 0) return o->elems[k];
+    }
+    char m[256], fb[96];
+    fmt_val(o, fb, sizeof(fb));
+    snprintf(m, sizeof(m), "no field '%s' on %s", f, fb);
+    trap_now("E151", m, sym);
+    return NULL;
+}
+static void field_set(Val *o, const char *f, Val *val, const char *sym) {
+    if (!o || o->tag != T_STRUCT) trap_now("E151", "field set on non-struct", sym);
+    for (long k = 0; k < o->len; k++)
+        if (strcmp(o->fnames[k], f) == 0) { o->elems[k] = val; return; }
+    if (o->len >= o->cap) {
+        o->cap = o->cap * 2 + 2;
+        o->fnames = (char**)realloc(o->fnames, sizeof(char*) * (size_t)o->cap);
+        o->elems = (Val**)realloc(o->elems, sizeof(Val*) * (size_t)o->cap);
+    }
+    o->fnames[o->len] = (char*)f;
+    o->elems[o->len] = val;
+    o->len++;
+}
+
+/* ---- JSON ---- */
+typedef struct { const char *p; int failed; } JParse;
+static Val *json_parse_value(JParse *j);
+static void jws(JParse *j) { while (*j->p && isspace((unsigned char)*j->p)) j->p++; }
+static int hexv(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return 0;
+}
+static void utf8_encode(char *out, unsigned cp, int *n) {
+    if (cp < 0x80) { out[(*n)++] = (char)cp; }
+    else if (cp < 0x800) { out[(*n)++] = (char)(0xC0 | (cp >> 6)); out[(*n)++] = (char)(0x80 | (cp & 0x3F)); }
+    else { out[(*n)++] = (char)(0xE0 | (cp >> 12)); out[(*n)++] = (char)(0x80 | ((cp >> 6) & 0x3F)); out[(*n)++] = (char)(0x80 | (cp & 0x3F)); }
+}
+static Val *json_parse_string(JParse *j) {
+    if (*j->p != '"') { j->failed = 1; return mk_none(); }
+    j->p++;
+    size_t cap = 64, n = 0;
+    char *buf = (char*)malloc(cap);
+    while (*j->p && *j->p != '"') {
+        unsigned char c = (unsigned char)*j->p++;
+        if (c == '\\') {
+            char e = *j->p ? *j->p++ : 0;
+            if (e == 'u') {
+                unsigned cp = 0;
+                for (int k = 0; k < 4 && *j->p; k++) { cp = cp * 16 + (unsigned)hexv(*j->p++); }
+                if (cp >= 0xD800 && cp <= 0xDBFF && j->p[0] == '\\' && j->p[1] == 'u') {
+                    j->p += 2; unsigned lo = 0;
+                    for (int k = 0; k < 4 && *j->p; k++) { lo = lo * 16 + (unsigned)hexv(*j->p++); }
+                    cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                }
+                if (n + 4 >= cap) { cap *= 2; buf = (char*)realloc(buf, cap); }
+                utf8_encode(buf, cp, (int*)&n);
+                continue;
+            }
+            c = e == 'n' ? '\n' : e == 't' ? '\t' : e == 'r' ? '\r' : e == 'b' ? '\b' : e == 'f' ? '\f' : (unsigned char)e;
+        }
+        if (n + 1 >= cap) { cap *= 2; buf = (char*)realloc(buf, cap); }
+        buf[n++] = (char)c;
+    }
+    if (*j->p == '"') j->p++; else j->failed = 1;
+    return mk_strn(buf, n);
+}
+static Val *json_parse_value(JParse *j) {
+    jws(j);
+    char c = *j->p;
+    if (c == '{') {
+        j->p++;
+        Val **vals = NULL; char **names = NULL; long len = 0, cap = 0;
+        jws(j);
+        if (*j->p == '}') { j->p++; return mk_struct("dict", names, vals, 0); }
+        while (1) {
+            jws(j);
+            Val *k = json_parse_string(j);
+            jws(j);
+            if (*j->p == ':') j->p++; else j->failed = 1;
+            Val *v = json_parse_value(j);
+            if (len >= cap) { cap = cap * 2 + 4; names = (char**)realloc(names, sizeof(char*) * (size_t)cap); vals = (Val**)realloc(vals, sizeof(Val*) * (size_t)cap); }
+            names[len] = (char*)k->s; vals[len] = v; len++;
+            jws(j);
+            if (*j->p == ',') { j->p++; continue; }
+            if (*j->p == '}') { j->p++; break; }
+            j->failed = 1; break;
+        }
+        return mk_struct("dict", names, vals, len);
+    }
+    if (c == '[') {
+        j->p++;
+        Val *lst = mk_list(NULL, 0);
+        jws(j);
+        if (*j->p == ']') { j->p++; return lst; }
+        while (1) {
+            list_push(lst, json_parse_value(j));
+            jws(j);
+            if (*j->p == ',') { j->p++; continue; }
+            if (*j->p == ']') { j->p++; break; }
+            j->failed = 1; break;
+        }
+        return lst;
+    }
+    if (c == '"') return json_parse_string(j);
+    if (!strncmp(j->p, "true", 4)) { j->p += 4; return mk_bool(1); }
+    if (!strncmp(j->p, "false", 5)) { j->p += 5; return mk_bool(0); }
+    if (!strncmp(j->p, "null", 4)) { j->p += 4; return mk_none(); }
+    {
+        char *end = NULL;
+        /* scan number token */
+        const char *st = j->p;
+        int isfloat = 0;
+        if (*j->p == '-') j->p++;
+        while (isdigit((unsigned char)*j->p)) j->p++;
+        if (*j->p == '.') { isfloat = 1; j->p++; while (isdigit((unsigned char)*j->p)) j->p++; }
+        if (*j->p == 'e' || *j->p == 'E') {
+            isfloat = 1; j->p++;
+            if (*j->p == '+' || *j->p == '-') j->p++;
+            while (isdigit((unsigned char)*j->p)) j->p++;
+        }
+        size_t tl = (size_t)(j->p - st);
+        if (tl == 0) { j->failed = 1; return mk_none(); }
+        char tok[64];
+        if (tl >= sizeof(tok)) tl = sizeof(tok) - 1;
+        memcpy(tok, st, tl); tok[tl] = 0;
+        end = tok + tl;
+        if (isfloat) return mk_float(strtod(tok, NULL));
+        long long ll = strtoll(tok, &end, 10);
+        return mk_int((int64_t)ll);
+    }
+}
+/* struct descriptors generated by codegen */
+typedef struct { const char *name; const char *spec; } FieldDesc;
+typedef struct { const char *type; const FieldDesc *fields; long nfields; } StructDesc;
+extern const StructDesc rift_structs[];
+extern const long rift_struct_count;
+
+static const StructDesc *find_struct(const char *type) {
+    for (long k = 0; k < rift_struct_count; k++)
+        if (!strcmp(rift_structs[k].type, type)) return &rift_structs[k];
+    return NULL;
+}
+static Val *decode_convert(Val *v, const char *spec);
+static Val *decode_convert(Val *v, const char *spec) {
+    if (!v || !spec) return v;
+    if (spec[0] == '[') {
+        /* spec like [User] or [int] */
+        char inner[128]; size_t n = strlen(spec);
+        if (n < 3) return v;
+        size_t m = n - 2; if (m >= sizeof(inner)) m = sizeof(inner) - 1;
+        memcpy(inner, spec + 1, m); inner[m] = 0;
+        if (v->tag == T_LIST) {
+            Val *r = mk_list(NULL, 0);
+            for (long k = 0; k < v->len; k++) list_push(r, decode_convert(v->elems[k], inner));
+            return r;
+        }
+        return v;
+    }
+    if (!strcmp(spec, "enum")) {
+        if (v->tag == T_STR) return mk_enum(v->s);
+        return v;
+    }
+    const StructDesc *d = find_struct(spec);
+    if (d && v->tag == T_STRUCT) {
+        char **names = (char**)malloc(sizeof(char*) * (size_t)(d->nfields + 1));
+        Val **vals = (Val**)malloc(sizeof(Val*) * (size_t)(d->nfields + 1));
+        long n = 0;
+        for (long k = 0; k < d->nfields; k++) {
+            Val *fv = NULL;
+            for (long m = 0; m < v->len; m++)
+                if (!strcmp(v->fnames[m], d->fields[k].name)) { fv = v->elems[m]; break; }
+            names[n] = (char*)d->fields[k].name;
+            vals[n] = fv ? decode_convert(fv, d->fields[k].spec) : mk_none();
+            n++;
+        }
+        return mk_struct(spec, names, vals, n);
+    }
+    return v;
+}
+static Val *json_decode(const char *raw, const char *type, const char *sym) {
+    JParse j; j.p = raw; j.failed = 0;
+    Val *v = json_parse_value(&j);
+    jws(&j);
+    if (j.failed || *j.p) return trap_fallible_ret("E160", "json.decode failed", sym);
+    if (type && *type) return decode_convert(v, type);
+    return v;
+}
+static void json_encode_into(Val *v, char **outp, size_t *lenp, size_t *capp) {
+    char tmp[1024];
+    const char *piece = NULL;
+    char esc[1024];
+    switch (v ? v->tag : T_NONE) {
+        case T_INT: snprintf(tmp, sizeof(tmp), "%lld", (long long)v->i); piece = tmp; break;
+        case T_FLOAT: fmt_float(v->f, tmp, sizeof(tmp)); piece = tmp; break;
+        case T_BOOL: piece = v->i ? "true" : "false"; break;
+        case T_NONE: piece = "null"; break;
+        case T_ENUM: {
+            json_escape_into(esc, sizeof(esc), v->s);
+            snprintf(tmp, sizeof(tmp), "\"%s\"", esc); piece = tmp; break;
+        }
+        case T_STR: {
+            json_escape_into(esc, sizeof(esc), v->s);
+            snprintf(tmp, sizeof(tmp), "\"%s\"", esc); piece = tmp; break;
+        }
+        default: piece = NULL; break;
+    }
+    if (piece) {
+        size_t pl = strlen(piece);
+        if (*lenp + pl + 1 >= *capp) { *capp = (*lenp + pl + 64) * 2; *outp = (char*)realloc(*outp, *capp); }
+        memcpy(*outp + *lenp, piece, pl); *lenp += pl; (*outp)[*lenp] = 0;
+        return;
+    }
+    if (v->tag == T_LIST) {
+        /* '[' */
+        if (*lenp + 2 >= *capp) { *capp = (*capp) * 2 + 64; *outp = (char*)realloc(*outp, *capp); }
+        (*outp)[(*lenp)++] = '['; (*outp)[*lenp] = 0;
+        for (long k = 0; k < v->len; k++) {
+            if (k) { (*outp)[(*lenp)++] = ','; (*outp)[*lenp] = 0; }
+            json_encode_into(v->elems[k], outp, lenp, capp);
+        }
+        (*outp)[(*lenp)++] = ']'; (*outp)[*lenp] = 0;
+        return;
+    }
+    if (v->tag == T_STRUCT) {
+        if (*lenp + 2 >= *capp) { *capp = (*capp) * 2 + 64; *outp = (char*)realloc(*outp, *capp); }
+        (*outp)[(*lenp)++] = '{'; (*outp)[*lenp] = 0;
+        int first = 1;
+        for (long k = 0; k < v->len; k++) {
+            if (!first) { (*outp)[(*lenp)++] = ','; (*outp)[*lenp] = 0; }
+            first = 0;
+            char ne[256]; json_escape_into(ne, sizeof(ne), v->fnames[k]);
+            char pb[300]; snprintf(pb, sizeof(pb), "\"%s\":", ne);
+            size_t pl = strlen(pb);
+            if (*lenp + pl + 1 >= *capp) { *capp = (*lenp + pl + 64) * 2; *outp = (char*)realloc(*outp, *capp); }
+            memcpy(*outp + *lenp, pb, pl); *lenp += pl; (*outp)[*lenp] = 0;
+            json_encode_into(v->elems[k], outp, lenp, capp);
+        }
+        (*outp)[(*lenp)++] = '}'; (*outp)[*lenp] = 0;
+        return;
+    }
+    piece = "null";
+    size_t pl = strlen(piece);
+    if (*lenp + pl + 1 >= *capp) { *capp = (*lenp + pl + 64) * 2; *outp = (char*)realloc(*outp, *capp); }
+    memcpy(*outp + *lenp, piece, pl); *lenp += pl; (*outp)[*lenp] = 0;
+}
+static char *json_encode(Val *v) {
+    size_t cap = 256, len = 0;
+    char *out = (char*)malloc(cap); out[0] = 0;
+    json_encode_into(v, &out, &len, &cap);
+    return out;
+}
+
+/* ---- capability builtins ---- */
+static Val *call_print(Val *a) {
+    char buf[4096];
+    fmt_val(a, buf, sizeof(buf));
+    printf("%s\n", buf);
+    fflush(stdout);
+    return mk_none();
+}
+/* capability mock table (mirrors interp MockHandler) */
+static Val *mock_stack[2][16];
+static int mock_depth2[2];
+static char trap_buf[512];
+static Val *mock_lookup(int idx, const char *key) {
+    if (mock_depth2[idx] <= 0) return NULL;
+    Val *m = mock_stack[idx][mock_depth2[idx] - 1];
+    if (!m || m->tag != T_STRUCT) return NULL;
+    for (long k = 0; k < m->len; k++)
+        if (!strcmp(m->fnames[k], key)) return m->elems[k];
+    return NULL;
+}
+static void mock_push(int idx, Val *m) {
+    if (mock_depth2[idx] < 16) mock_stack[idx][mock_depth2[idx]++] = m;
+}
+static void mock_pop(int idx) { if (mock_depth2[idx] > 0) mock_depth2[idx]--; }
+static Val *mock_str_result(Val *v, const char *eff, const char *key, const char *sym) {
+    if (!v) {
+        snprintf(trap_buf, sizeof(trap_buf), "mock !%s miss: no entry for '%s'", eff, key);
+        return trap_fallible_ret("E905", trap_buf, sym);
+    }
+    if (v->tag == T_STR) return v;
+    char b[4096]; fmt_val(v, b, sizeof(b));
+    return mk_str(b);
+}
+static Val *fs_read(const char *path, const char *sym) {
+    if (mock_depth2[0] > 0) {
+        Val *hit = mock_lookup(0, path);
+        /* writes go to the mock map too (struct field set) */
+        if (!hit) {
+            snprintf(trap_buf, sizeof(trap_buf), "mock !FS miss: no entry for '%s'", path);
+            return trap_fallible_ret("E905", trap_buf, sym);
+        }
+        return mock_str_result(hit, "FS", path, sym);
+    }
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        char m[512]; snprintf(m, sizeof(m), "!FS read: file not found: %s", path);
+        return trap_fallible_ret("E904", m, sym);
+    }
+    size_t cap = 4096, len = 0;
+    char *buf = (char*)malloc(cap);
+    size_t r;
+    while ((r = fread(buf + len, 1, cap - len - 1, f)) > 0) {
+        len += r;
+        if (cap - len < 1024) { cap *= 2; buf = (char*)realloc(buf, cap); }
+    }
+    fclose(f);
+    buf[len] = 0;
+    return mk_strn(buf, len);
+}
+static void init_limits(void) {
+    const char *e;
+    e = getenv("RIFT_FUEL");
+    if (e && *e) fuel_remaining = strtoll(e, NULL, 10);
+    e = getenv("RIFT_MEM");
+    if (e && *e) mem_limit = strtoll(e, NULL, 10);
+    e = getenv("RIFT_SEED");
+    srand(e && *e ? (unsigned int)strtoul(e, NULL, 10) : 0u);
+}
+"""
+
+
+def _c_str(s: str) -> str:
+    return json.dumps(s, ensure_ascii=False)
+
+
+def _ty_spec(ty):
+    if ty is None:
+        return ""
+    k = ty[0]
+    if k == "int":
+        return "int"
+    if k == "float":
+        return "float"
+    if k == "bool":
+        return "bool"
+    if k == "str":
+        return "str"
+    if k == "bytes":
+        return "str"
+    if k == "list":
+        return "[" + _ty_spec(ty[1]) + "]"
+    if k == "vec":
+        return "[" + _ty_spec(ty[1]) + "]"
+    if k == "opt":
+        return _ty_spec(ty[1])
+    if k == "enum":
+        return "enum"
+    if k == "struct":
+        return ty[1]
+    if k == "refined":
+        return _ty_spec(ty[1])
+    return ""
+
+
+class CGen:
+    def __init__(self, prog, fns):
+        self.prog = prog
+        self.fns = fns
+        self.errors = []
+        self.structs_c = self._struct_tables()
+
+    def _struct_tables(self):
+        lines = []
+        descs = []
+        for name in sorted(getattr(self.prog, "struct_fields", {})):
+            fields = self.prog.struct_fields[name]
+            fname = f"desc_{sanitize(name)}"
+            lines.append(f"static const FieldDesc {fname}[] = {{")
+            for fname2, fty in fields:
+                lines.append(f"    {{{_c_str(fname2)}, {_c_str(_ty_spec(fty))}}},")
+            lines.append("};")
+            descs.append((name, fname, len(fields)))
+        lines.append("const StructDesc rift_structs[] = {")
+        for name, fname, n in descs:
+            lines.append(f"    {{{_c_str(name)}, {fname}, {n}}},")
+        lines.append("};")
+        lines.append(f"const long rift_struct_count = {len(descs)};")
+        return "\n".join(lines)
+
+    def generate(self, entry_qname):
+        if entry_qname not in self.fns:
+            raise CodegenError(f"E300: entry function '{entry_qname}' not in RIR")
+        out = [RUNTIME_C, self.structs_c]
+        # forward declarations
+        for qname, fn in sorted(self.fns.items()):
+            params = ", ".join("Val *a%d" % i for i in range(len(fn.get("params", []))))
+            out.append(f"static Val *{_sy(qname)}_impl({params});")
+            out.append(f"static Val *{_sy(qname)}({params});")
+        _pollers = sorted(q for q in self.fns if q.endswith("__poll"))
+        if _pollers:
+            out.append("\n".join(self._task_helpers(_pollers)))
+        for qname, fn in sorted(self.fns.items()):
+            out.append(self._wrapper(qname, fn))
+            out.append(self._impl(qname, fn))
+        out.append("int main(void) {")
+        out.append("    init_limits();")
+        nargs = len(self.fns[entry_qname].get("params", []))
+        args = ", ".join("mk_none()" for _ in range(nargs))
+        out.append(f"    Val *r = {_sy(entry_qname)}({args});")
+        out.append("    if (r && r->tag == T_ERR) die_trap();")
+        out.append("    fflush(stdout);")
+        out.append("    return 0;")
+        out.append("}")
+        src = "\n".join(out)
+        if self.errors:
+            raise CodegenError("E300: native backend does not support: "
+                               + "; ".join(sorted(set(self.errors))))
+        return src
+
+    def _task_helpers(self, pollers):
+        lines = [
+            "static Val *task_field_or_none(Val *o, const char *f) {",
+            "    if (o && o->tag == T_STRUCT)",
+            "        for (long k = 0; k < o->len; k++)",
+            "            if (!strcmp(o->fnames[k], f)) return o->elems[k];",
+            "    return mk_none();",
+            "}",
+            "static Val *task_slot_get(Val *t, const char *f) {",
+            "    return task_field_or_none(task_field_or_none(t, \"slots\"), f);",
+            "}",
+            "static void task_slot_set(Val *t, const char *f, Val *v, const char *sym) {",
+            "    Val *s = task_field_or_none(t, \"slots\");",
+            "    if (s && s->tag == T_STRUCT) field_set(s, f, v, sym);",
+            "}",
+            "static Val *task_poll_dispatch(Val *t, const char *sym) {",
+            "    Val *p = task_field_or_none(t, \"poller\");",
+            "    const char *n = (p && p->tag == T_STR) ? p->s : \"\";",
+        ]
+        for q in pollers:
+            lines.append(f"    if (!strcmp(n, {_c_str(q)})) return {_sy(q)}(t);")
+        lines += [
+            "    trap_now(\"E300\", \"unknown task poller\", sym);",
+            "    return mk_none();",
+            "}",
+            "static int task_poll_once(Val *t, const char *sym) {",
+            "    Val *d = task_field_or_none(t, \"done\");",
+            "    if (d && d->i) return 1;",
+            "    Val *r = task_field_or_none(t, \"running\");",
+            "    if (r && r->i) return 0;",
+            "    Val *s = task_field_or_none(t, \"slots\");",
+            "    Val *snv = task_field_or_none(t, \"state_slot\");",
+            "    const char *sn = (snv && snv->tag == T_STR) ? snv->s : \"__tstate\";",
+            "    if (s && s->tag == T_STRUCT) field_set(s, sn, task_field_or_none(t, \"state\"), sym);",
+            "    field_set(t, \"running\", mk_int(1), sym);",
+            "    (void)task_poll_dispatch(t, sym);",
+            "    field_set(t, \"running\", mk_int(0), sym);",
+            "    if (s && s->tag == T_STRUCT) field_set(t, \"state\", task_field_or_none(s, sn), sym);",
+            "    d = task_field_or_none(t, \"done\");",
+            "    return (d && d->i) ? 1 : 0;",
+            "}",
+            "static Val *task_await(Val *t, const char *sym) {",
+            "    for (;;) {",
+            "        if (task_poll_once(t, sym)) break;",
+            "        Val *w = t;",
+            "        for (long _k = 0; _k < 4096; _k++) {",
+            "            Val *wd = task_field_or_none(w, \"done\");",
+            "            Val *nxt = (wd && wd->i) ? NULL : task_field_or_none(w, \"waiting\");",
+            "            Val *nd = nxt ? task_field_or_none(nxt, \"done\") : NULL;",
+            "            if (!nxt || nxt->tag != T_STRUCT || nxt == w || (nd && nd->i)) break;",
+            "            w = nxt;",
+            "        }",
+            "        if (w && w->tag == T_STRUCT && w != t) (void)task_poll_once(w, sym);",
+            "    }",
+            "    return task_field_or_none(t, \"result\");",
+            "}",
+        ]
+        return lines
+
+    def _wrapper(self, qname, fn):
+        params = ", ".join("Val *a%d" % i for i in range(len(fn.get("params", []))))
+        arglist = ", ".join("a%d" % i for i in range(len(fn.get("params", []))))
+        return "\n".join([
+            f"static Val *{_sy(qname)}({params}) {{",
+            f"    if (++call_depth > 1000) trap_now(\"E163\", \"call depth exceeded (possible unbounded recursion)\", {_c_str(qname)});",
+            f"    Val *r = {_sy(qname)}_impl({arglist});",
+            "    call_depth--;",
+            "    return r;",
+            "}",
+        ])
+
+    def _impl(self, qname, fn):
+        sizes = {int(k): v for k, v in fn.get("val_sizes", {}).items()}
+        # collect registers + slots (declare all)
+        regs = set()
+        slots = set(fn.get("slots", []))
+        for blk in fn["blocks"].values():
+            for inst in blk["insts"]:
+                for key in ("dst",):
+                    if key in inst and isinstance(inst[key], int):
+                        regs.add(inst[key])
+            term = blk.get("term") or {}
+            if term.get("val") is not None:
+                regs.add(term["val"])
+            if term.get("cond") is not None:
+                regs.add(term["cond"])
+        lines = []
+        params = ", ".join("Val *a%d" % i for i in range(len(fn.get("params", []))))
+        lines.append(f"static Val *{_sy(qname)}_impl({params}) {{")
+        for slot in sorted(slots):
+            lines.append(f"    Val *slot_{sanitize(slot)} = NULL;")
+        for r in sorted(regs):
+            lines.append(f"    Val *v{r} = NULL;")
+        for i, slot in enumerate(fn.get("param_slots", [])):
+            lines.append(f"    slot_{sanitize(slot)} = a{i};")
+        self._consts = {}
+        for blk in fn["blocks"].values():
+            for inst in blk["insts"]:
+                if inst.get("op") == "const" and isinstance(inst.get("dst"), int):
+                    self._consts[inst["dst"]] = inst.get("val")
+        for bid in sorted(fn["blocks"], key=lambda x: int(x)):
+            blk = fn["blocks"][bid]
+            lines.append(f"  L{bid}:;")
+            for inst in blk["insts"]:
+                lines.extend(self._inst(qname, inst, sizes))
+            term = blk.get("term") or {"kind": "ret", "val": None}
+            if term.get("kind") == "ret":
+                v = term.get("val")
+                lines.append(f"    return v{v};" if v is not None else "    return mk_none();")
+            elif term.get("kind") == "jump":
+                lines.append(f"    goto L{term['to']};")
+            elif term.get("kind") == "branch":
+                lines.append(f"    if (truthy(v{term['cond']})) goto L{term['then']}; else goto L{term['else']};")
+        lines.append("    return mk_none();")
+        lines.append("}")
+        return "\n".join(lines)
+
+    def _err_check(self, var, propagate):
+        if propagate:
+            return (f"if ({var} && {var}->tag == T_ERR) {{ clear_trap(); return mk_none(); }}")
+        return f"if ({var} && {var}->tag == T_ERR) return {var};"
+
+    def _inst(self, qname, inst, sizes):
+        op = inst.get("op")
+        sym = _c_str(qname)
+        dst = inst.get("dst")
+        L = []
+        if op == "fueltick":
+            L.append(f"    charge_fuel({inst.get('cost',1)}, {sym});")
+        elif op == "const":
+            v = inst.get("val")
+            if isinstance(v, list) and len(v) == 2 and v[0] == "__enum__":
+                L.append(f"    v{dst} = mk_enum({_c_str(str(v[1]))});")
+            elif v is None:
+                L.append(f"    v{dst} = mk_none();")
+            elif v is True:
+                L.append(f"    v{dst} = mk_bool(1);")
+            elif v is False:
+                L.append(f"    v{dst} = mk_bool(0);")
+            elif isinstance(v, int):
+                if v < -(2**63) or v > 2**63 - 1:
+                    L.append(f"    trap_now(\"E152\", \"integer overflow\", {sym});")
+                    L.append(f"    v{dst} = mk_none();")
+                else:
+                    L.append(f"    v{dst} = mk_int({v}LL);")
+            elif isinstance(v, float):
+                L.append(f"    v{dst} = mk_float({v!r});")
+            elif isinstance(v, str):
+                L.append(f"    v{dst} = mk_str({_c_str(v)});")
+            else:
+                L.append(f"    v{dst} = mk_none();")
+        elif op == "load":
+            L.append(f"    v{dst} = slot_{sanitize(inst['slot'])};")
+        elif op == "store":
+            L.append(f"    slot_{sanitize(inst['slot'])} = v{inst['src']};")
+        elif op == "alloc":
+            L.append(f"    charge_mem({inst.get('size',32)}, {sym});")
+            L.append(f"    v{dst} = mk_none();")
+        elif op == "reusealloc":
+            L.append(f"    charge_mem({inst.get('size',32)}, {sym});")
+            L.append(f"    v{dst} = mk_none();")
+        elif op == "dup":
+            pass
+        elif op == "drop":
+            sz = sizes.get(inst.get("val"), 0)
+            if sz:
+                L.append(f"    free_mem({sz});")
+        elif op == "listlit":
+            elems = inst.get("elems", [])
+            arr = "{" + ", ".join(f"v{e}" for e in elems) + "}"
+            L.append(f"    {{ Val *__items[] = {arr}; v{dst} = mk_list(__items, {len(elems)}); }}")
+        elif op == "dictlit":
+            pairs = inst.get("pairs", [])
+            consts = getattr(self, "_consts", {})
+            if all(isinstance(consts.get(kk), str) for kk, _vv in pairs):
+                arr = "{" + ", ".join(f"v{vv}" for _kk, vv in pairs) + "}"
+                narr = "{" + ", ".join(f"(char*){_c_str(consts[kk])}" for kk, _vv in pairs) + "}"
+                L.append(f"    {{ Val *__fvals[] = {arr}; char *__fnames[] = {narr};"
+                         f" v{dst} = mk_struct(\"dict\", __fnames, __fvals, {len(pairs)}); }}")
+            else:
+                self.errors.append(f"dictlit with dynamic keys in {qname}")
+                L.append(f"    v{dst} = mk_none();")
+        elif op == "structlit":
+            fields = inst.get("fields", [])
+            arr = "{" + ", ".join(f"v{v}" for _n, v in fields) + "}"
+            narr = "{" + ", ".join(f"(char*){_c_str(n)}" for n, _v in fields) + "}"
+            L.append(f"    {{ Val *__fvals[] = {arr}; char *__fnames[] = {narr}; "
+                     f"v{dst} = mk_struct({_c_str(inst.get('type',''))}, __fnames, __fvals, {len(fields)}); }}")
+        elif op == "indexget":
+            L.append(f"    v{dst} = index_get(v{inst['arr']}, v{inst['idx']}, {sym});")
+        elif op == "indexset":
+            L.append(f"    {{ Val *__a = v{inst['arr']}; Val *__i = v{inst['idx']};"
+                     f" if (!__a || __a->tag != T_LIST || !__i || __i->tag != T_INT || __i->i < 0 || __i->i >= __a->len)"
+                     f" trap_now(\"E150\", \"index out of bounds\", {sym});"
+                     f" __a->elems[__i->i] = v{inst['val']}; }}")
+        elif op == "fieldget":
+            L.append(f"    v{dst} = field_get(v{inst['obj']}, {_c_str(inst.get('field',''))}, {sym});")
+        elif op == "fieldset":
+            L.append(f"    field_set(v{inst['obj']}, {_c_str(inst.get('field',''))}, v{inst['val']}, {sym});")
+        elif op == "len":
+            L.append(f"    v{dst} = mk_int((int64_t)len_of(v{inst['obj']}, {sym}));")
+        elif op == "binop":
+            b = inst.get("bin")
+            a, bb = f"v{inst['a']}", f"v{inst['b']}"
+            if b in ("+", "-", "*", "/", "%", "&", "^"):
+                L.append(f"    v{dst} = arith({_c_str(b)}, {a}, {bb}, {sym});")
+            elif b in ("==", "!="):
+                cmp_ = f"val_eq({a}, {bb})"
+                L.append(f"    v{dst} = mk_bool({'!' if b=='!=' else ''}({cmp_}));")
+            elif b in ("<", "<=", ">", ">="):
+                ops = {"<": "__c < 0", "<=": "__c <= 0", ">": "__c > 0", ">=": "__c >= 0"}[b]
+                L.append(f"    {{ int __c = val_cmp({a}, {bb}, {sym}); v{dst} = mk_bool({ops}); }}")
+            elif b == "and":
+                L.append(f"    v{dst} = mk_bool(truthy({a}) && truthy({bb}));")
+            elif b == "or":
+                L.append(f"    v{dst} = mk_bool(truthy({a}) || truthy({bb}));")
+            else:
+                self.errors.append(f"binop '{b}' in {qname}")
+                L.append(f"    v{dst} = mk_none();")
+        elif op == "unop":
+            if inst.get("un") == "!":
+                L.append(f"    v{dst} = mk_bool(!truthy(v{inst['a']}));")
+            else:
+                L.append(f"    v{dst} = negate(v{inst['a']}, {sym});")
+        elif op == "range":
+            incl = 1 if inst.get("incl") else 0
+            L.append(f"    {{ Val *__l = mk_list(NULL, 0); long long __lo = v{inst['lo']}->i;"
+                     f" long long __hi = v{inst['hi']}->i + {incl};"
+                     f" for (long long __k = __lo; __k < __hi; __k++) list_push(__l, mk_int(__k));"
+                     f" v{dst} = __l; }}")
+        elif op == "optprop":
+            L.append(f"    if (!v{inst['src']} || v{inst['src']}->tag == T_NONE) return mk_none();")
+            L.append(f"    v{dst} = v{inst['src']};")
+        elif op == "forceunwrap":
+            L.append(f"    if (!v{inst['src']} || v{inst['src']}->tag == T_NONE)"
+                     f" trap_now(\"E150\", \"force-unwrap (!) of None\", {sym});")
+            L.append(f"    v{dst} = v{inst['src']};")
+        elif op == "assert":
+            L.append(f"    if (!truthy(v{inst['cond']})) trap_now(\"E170\", \"assertion failed\", {sym});")
+        elif op == "refine":
+            src = f"v{inst['src']}"
+            if inst.get("lo") is not None:
+                L.append(f"    if ({src}->tag == T_INT && ({src}->i < {inst['lo']}LL || {src}->i > {inst['hi']}LL))"
+                         f" trap_now(\"E112\", \"refined type violated at runtime\", {sym});")
+            if inst.get("min_len"):
+                L.append(f"    if (({src}->tag == T_STR || {src}->tag == T_LIST) && {src}->len < {inst['min_len']})"
+                         f" trap_now(\"E112\", \"refined type violated at runtime\", {sym});")
+        elif op == "closure":
+            self.errors.append(f"closure/lambda in {qname}")
+            L.append(f"    v{dst} = mk_none();")
+        elif op == "mockbegin":
+            cap = inst.get("cap") or "FS"
+            idx = {"FS": 0, "Net": 1}.get(cap)
+            if idx is None:
+                self.errors.append(f"{cap}.mock in {qname} (native subset: FS/Net only)")
+            else:
+                L.append(f"    mock_push({idx}, v{inst.get('src')});")
+        elif op == "mockend":
+            cap = inst.get("cap") or "FS"
+            idx = {"FS": 0, "Net": 1}.get(cap)
+            if idx is not None:
+                L.append(f"    mock_pop({idx});")
+        elif op == "tasknew":
+            _names = list(inst.get("slots", [])) + [inst.get("task_slot")]
+            _snames = ", ".join(_c_str(sanitize(nm)) for nm in _names)
+            _svals = ", ".join([f"v{a}" for a in inst.get("args", [])] + ["mk_none()"])
+            _tnames = ", ".join(_c_str(x) for x in
+                                ("poller", "state", "done", "running", "result",
+                                 "waiting", "slots", "state_slot"))
+            L.append(f"    {{ Val *__sv[] = {{{_svals}}}; char *__sn[] = {{{_snames}}};"
+                     f" Val *__slots = mk_struct(\"TaskSlots\", __sn, __sv, {len(_names)});"
+                     f" Val *__tv[] = {{mk_str({_c_str(inst.get('poller'))}), mk_int(0), mk_int(0), mk_int(0), mk_none(), mk_none(), __slots, mk_str({_c_str(sanitize(inst.get('state_slot') or '__tstate'))})}};"
+                     f" char *__tn[] = {{{_tnames}}};"
+                     f" Val *__t = mk_struct(\"Task\", __tn, __tv, 8);"
+                     f" field_set(__slots, {_c_str(sanitize(inst.get('task_slot')))}, __t, {sym});"
+                     f" v{dst} = __t; }}")
+        elif op == "taskget":
+            L.append(f"    v{dst} = task_slot_get(v{inst['obj']}, {_c_str(sanitize(inst.get('name')))});")
+        elif op == "taskset":
+            L.append(f"    task_slot_set(v{inst['obj']}, {_c_str(sanitize(inst.get('name')))}, v{inst['src']}, {sym});")
+        elif op == "taskdone":
+            L.append(f"    {{ Val *__t = v{inst['obj']}; field_set(__t, \"done\", mk_int(1), {sym});"
+                     f" field_set(__t, \"result\", v{inst['src']}, {sym}); field_set(__t, \"waiting\", mk_none(), {sym}); }}")
+        elif op == "taskcheck":
+            L.append(f"    {{ Val *__in = v{inst['obj']}; Val *__out = v{inst['task']};"
+                     f" Val *__d = task_field_or_none(__in, \"done\");"
+                     f" if (__d && __d->i) {{ v{dst} = task_field_or_none(__in, \"result\"); v{inst['ready']} = mk_bool(1); }}"
+                     f" else {{ if (__out && __out->tag == T_STRUCT) field_set(__out, \"waiting\", __in, {sym}); v{dst} = mk_none(); v{inst['ready']} = mk_bool(0); }} }}")
+        elif op == "taskpoll":
+            L.append(f"    v{inst['ready']} = mk_bool(task_poll_once(v{inst['obj']}, {sym}));")
+            L.append(f"    v{dst} = task_field_or_none(v{inst['obj']}, \"result\");")
+        elif op == "taskawait":
+            L.append(f"    v{dst} = task_await(v{inst['obj']}, {sym});")
+        elif op == "mutexnew":
+            L.append(f"    {{ Val *__vals[] = {{v{inst.get('val')}, mk_bool(0), mk_int({int(inst.get('level', 0))})}};"
+                     f" char *__names[] = {{(char*)\"value\", (char*)\"locked\", (char*)\"level\"}};"
+                     f" v{dst} = mk_struct(\"Mutex\", __names, __vals, 3); }}")
+        elif op == "lock":
+            L.append(f"    {{ Val *__m = v{inst['obj']};"
+                     f" if (!__m || __m->tag != T_STRUCT) trap_now(\"E166\", \"lock of non-mutex value\", {sym});"
+                     f" Val *__l = field_get(__m, \"locked\", {sym});"
+                     f" if (__l && __l->i) trap_now(\"E166\", \"mutex already locked (deadlock)\", {sym});"
+                     f" field_set(__m, \"locked\", mk_bool(1), {sym}); v{dst} = mk_none(); }}")
+        elif op == "unlock":
+            L.append(f"    {{ Val *__m = v{inst['obj']};"
+                     f" if (!__m || __m->tag != T_STRUCT) trap_now(\"E166\", \"unlock of non-mutex value\", {sym});"
+                     f" Val *__l = field_get(__m, \"locked\", {sym});"
+                     f" if (!__l || !__l->i) trap_now(\"E166\", \"unlock of unlocked mutex\", {sym});"
+                     f" field_set(__m, \"locked\", mk_bool(0), {sym}); v{dst} = mk_none(); }}")
+        elif op == "parbegin":
+            L.append("    /* parbegin: branches execute sequentially in branch order on native/WASI */")
+        elif op == "parjoin":
+            pushes = "".join(f" list_push(__l, slot_{sanitize(s)});"
+                             for s in inst.get("slots", []))
+            L.append(f"    {{ Val *__l = mk_list(NULL, 0);{pushes} v{dst} = __l; }}")
+        elif op == "call":
+            L.extend(self._call(qname, inst, sym))
+        elif op == "callval":
+            self.errors.append(f"call through value in {qname}")
+            L.append(f"    v{dst} = mk_none();")
+        elif op == "method":
+            L.extend(self._method(qname, inst, sym))
+        else:
+            self.errors.append(f"RIR op '{op}' in {qname}")
+            L.append(f"    v{dst} = mk_none();")
+        return L
+
+    def _call(self, qname, inst, sym):
+        dst = inst["dst"]
+        callee = inst.get("callee") or ""
+        args = [f"v{a}" for a in inst.get("args", [])]
+        prop = bool(inst.get("propagate"))
+        typeargs = inst.get("typeargs") or []
+        # builtin?
+        short = callee[5:] if callee.startswith("std::") else callee
+        if callee in self.fns:
+            L = [f"    v{dst} = {_sy(callee)}({', '.join(args)});",
+                 f"    {self._err_check(f'v{dst}', prop)}"]
+            return L
+        if short == "print":
+            a0 = args[0] if args else "mk_none()"
+            return [f"    v{dst} = call_print({a0});"]
+        if short == "len":
+            a0 = args[0] if args else "mk_none()"
+            return [f"    v{dst} = mk_int((int64_t)len_of({a0}, {sym}));"]
+        if short == "str":
+            a0 = args[0] if args else "mk_none()"
+            return [f"    {{ char __b[4096]; fmt_val({a0}, __b, sizeof(__b)); v{dst} = mk_str(__b); }}"]
+        if short == "redact":
+            a0 = args[0] if args else "mk_none()"
+            return [f"    v{dst} = ({a0} && ({a0}->tag == T_STR || {a0}->tag == T_INT || {a0}->tag == T_FLOAT)) ? mk_str(\"***\") : {a0};"]
+        if short == "fs.read":
+            a0 = args[0] if args else "mk_none()"
+            L = [f"    v{dst} = fs_read({a0}->s, {sym});",
+                 f"    {self._err_check(f'v{dst}', prop)}"]
+            return L
+        if short == "fs.write":
+            L = []
+            L.append(f"    if (mock_depth2[0] > 0) {{ field_set(mock_stack[0][mock_depth2[0]-1], {args[0]}->s, {args[1]}, {sym}); v{dst} = mk_none(); }}")
+            L.append(f"    else {{ FILE *__f = fopen({args[0]}->s, \"w\");"
+                     f" if (!__f) {{ v{dst} = trap_fallible_ret(\"E904\", \"!FS write failed\", {sym}); }}"
+                     f" else {{ char __b[4096]; fmt_val({args[1]}, __b, sizeof(__b)); fputs(__b, __f); fclose(__f); v{dst} = mk_none(); }} }}")
+            L.append(f"    {self._err_check(f'v{dst}', prop)}")
+            return L
+        if short == "fs.exists":
+            return [f"    v{dst} = mk_bool(access({args[0]}->s, 0) == 0 || fopen({args[0]}->s, \"r\") != NULL);"]
+        if short in ("net.get", "net.post", "http.get", "http.post"):
+            a0 = args[0] if args else "mk_none()"
+            return [f"    if (mock_depth2[1] > 0) {{ v{dst} = mock_str_result(mock_lookup(1, {a0}->s), \"Net\", {a0}->s, {sym}); }}"
+                    f"    else {{ v{dst} = trap_fallible_ret(\"E903\", \"capability !Net denied (native backend)\", {sym}); }}",
+                    f"    {self._err_check(f'v{dst}', prop)}"]
+        if short == "clock.now":
+            return [f"    v{dst} = mk_int((int64_t)time(NULL));"]
+        if short == "rand.int":
+            return [f"    {{ long long __lo = {args[0]}->i, __hi = {args[1]}->i;"
+                    f" if (__hi < __lo) trap_now(\"E152\", \"rand.int: empty range\", {sym});"
+                    f" v{dst} = mk_int((int64_t)(__lo + (rand() % (long long)(__hi - __lo + 1)))); }}"]
+        if short == "rand.float":
+            return [f"    v{dst} = mk_float(rand() / (double)RAND_MAX);"]
+        if short == "env":
+            return [f"    {{ const char *__e = getenv({args[0]}->s); v{dst} = mk_str(__e ? __e : \"\"); }}"]
+        if short == "log.info":
+            return [f"    {{ char __b[2048]; fmt_val({args[0]}, __b, sizeof(__b)); fprintf(stderr, \"%s\\n\", __b); v{dst} = mk_none(); }}"]
+        if short == "abort":
+            return [f"    trap_now(\"E161\", \"abort\", {sym}); v{dst} = mk_none();"]
+        if short == "hash":
+            a0 = args[0] if args else "mk_none()"
+            return [f"    v{dst} = mk_int((int64_t)hash_value({a0}));"]
+        if short == "json.encode":
+            a0 = args[0] if args else "mk_none()"
+            return [f"    v{dst} = mk_str(json_encode({a0}));"]
+        if short == "json.decode":
+            a0 = args[0] if args else "mk_none()"
+            tname = typeargs[0] if typeargs else ""
+            L = [f"    v{dst} = json_decode({a0}->s, {_c_str(tname)}, {sym});",
+                 f"    {self._err_check(f'v{dst}', prop)}"]
+            return L
+        # unresolved callee: maybe a user fn under a short name
+        shortname = callee.rsplit("::", 1)[-1].rsplit(".", 1)[-1]
+        for q in self.fns:
+            if q.endswith("::" + shortname):
+                return [f"    v{dst} = {_sy(q)}({', '.join(args)});",
+                        f"    {self._err_check(f'v{dst}', prop)}"]
+        self.errors.append(f"call to '{callee}' in {qname}")
+        return [f"    v{dst} = mk_none();"]
+
+    def _method(self, qname, inst, sym):
+        dst = inst["dst"]
+        obj = f"v{inst['obj']}"
+        method = inst.get("method")
+        args = [f"v{a}" for a in inst.get("args", [])]
+        if method == "len":
+            return [f"    v{dst} = mk_int((int64_t)len_of({obj}, {sym}));"]
+        if method in ("push", "append"):
+            return [f"    if ({obj}->tag != T_LIST) trap_now(\"E153\", \"push on non-list\", {sym});"
+                    f"    list_push({obj}, {args[0]}); v{dst} = mk_none();"]
+        if method == "contains":
+            return [f"    {{ int __f = 0; if ({obj}->tag == T_LIST) for (long k = 0; k < {obj}->len; k++) if (val_eq({obj}->elems[k], {args[0]})) __f = 1;"
+                    f" if ({obj}->tag == T_STR) __f = strstr({obj}->s, {args[0]}->s) != NULL;"
+                    f" v{dst} = mk_bool(__f); }}"]
+        if method == "sum":
+            return [f"    {{ Val *__t = mk_int(0); for (long k = 0; k < {obj}->len; k++) __t = arith(\"+\", __t, {obj}->elems[k], {sym}); v{dst} = __t; }}"]
+        if method == "iter":
+            return [f"    v{dst} = mk_list({obj}->elems, {obj}->len);"]
+        if method == "keys":
+            return [f"    {{ Val *__l = mk_list(NULL, 0); for (long k = 0; k < {obj}->len; k++) list_push(__l, mk_str({obj}->fnames[k])); v{dst} = __l; }}"]
+        if method == "values":
+            return [f"    v{dst} = mk_list({obj}->elems, {obj}->len);"]
+        if method == "get":
+            if not args:
+                return [f"    v{dst} = field_get({obj}, \"value\", {sym});"]
+            return [f"    v{dst} = mk_none();"]
+        if method == "set":
+            return [f"    field_set({obj}, \"value\", {args[0]}, {sym}); v{dst} = mk_none();"]
+        if method == "join":
+            return [f"    {{ char *__acc = (char*)malloc(8192); *__acc = 0; size_t __o = 0;"
+                    f" for (long k = 0; k < {obj}->len; k++) {{ char __b[1024]; fmt_val({obj}->elems[k], __b, sizeof(__b));"
+                    f" if (k) {{ strcpy(__acc + __o, {args[0]}->s); __o += strlen({args[0]}->s); }}"
+                    f" strcpy(__acc + __o, __b); __o += strlen(__b); }} v{dst} = mk_strn(__acc, __o); }}"]
+        if method in ("upper", "lower", "strip", "trim"):
+            fn = {"upper": "toupper", "lower": "tolower"}.get(method)
+            if fn:
+                return [f"    {{ char *__b = strdup({obj}->s); for (char *__p = __b; *__p; __p++) *__p = {fn}((unsigned char)*__p); v{dst} = mk_str(__b); }}"]
+            return [f"    {{ const char *__p = {obj}->s; while (*__p == ' ' || *__p == '\\t' || *__p == '\\n') __p++;"
+                    f" const char *__e = __p + strlen(__p); while (__e > __p && (__e[-1] == ' ' || __e[-1] == '\\t' || __e[-1] == '\\n')) __e--;"
+                    f" v{dst} = mk_strn(__p, (size_t)(__e - __p)); }}"]
+        if method == "split":
+            return [f"    {{ Val *__l = mk_list(NULL, 0); const char *__sep = {args[0]}->s; const char *__cur = {obj}->s;"
+                    f" if (!__sep || !*__sep) {{ v{dst} = __l; }} else {{"
+                    f" while (1) {{ const char *__hit = strstr(__cur, __sep);"
+                    f" if (!__hit) {{ list_push(__l, mk_strn(__cur, strlen(__cur))); break; }}"
+                    f" list_push(__l, mk_strn(__cur, (size_t)(__hit - __cur))); __cur = __hit + strlen(__sep); }} v{dst} = __l; }} }}"]
+        _derive_suffix = {"eq": "eq", "equals": "eq", "hash": "hash",
+                          "to_json": "to_json", "to_cli": "to_cli"}.get(method)
+        if _derive_suffix:
+            lines = [f"    v{dst} = mk_none();"]
+            found = False
+            for q in sorted(self.fns):
+                short = q.rsplit("::", 1)[-1]
+                mark = "__" + _derive_suffix
+                if short.endswith(mark):
+                    tname = short[: -len(mark)]
+                    call_args = ", ".join([obj] + args)
+                    lines.append(
+                        f"    if ({obj} && {obj}->tag == T_STRUCT && !strcmp({obj}->s, {_c_str(tname)})) "
+                        f"v{dst} = {_sy(q)}({call_args});")
+                    found = True
+            if found:
+                return lines
+        self.errors.append(f"method '.{method}' in {qname}")
+        return [f"    v{dst} = mk_none();"]
+
+
+def generate_c(prog, fns, entry_qname) -> str:
+    return CGen(prog, fns).generate(entry_qname)
+
+
+def find_zig():
+    """Return a zig command list or None."""
+    z = shutil.which("zig")
+    if z:
+        return [z]
+    try:
+        import ziglang  # noqa: F401
+        return [sys.executable, "-m", "ziglang"]
+    except Exception:
+        return None
+
+
+def compile_c(csrc: str, out_path: str, target: str = "native") -> str:
+    """target: 'native' (gcc) or 'wasi' (zig cc). Returns out_path."""
+    import os
+    import tempfile
+    src_path = out_path + ".c"
+    with open(src_path, "w", encoding="utf-8") as fh:
+        fh.write(csrc)
+    if target == "native":
+        cc = shutil.which("gcc") or shutil.which("cc") or shutil.which("clang")
+        if not cc:
+            raise CodegenError("E300: native backend needs gcc/cc/clang on PATH")
+        cmd = [cc, "-O2", "-std=c11", "-Wall", "-Wextra", "-Wno-unused-parameter",
+               "-Wno-unused-variable", src_path, "-o", out_path, "-lm"]
+    elif target == "wasi":
+        zig = find_zig()
+        if not zig:
+            raise CodegenError("E300: WASI backend needs `zig` (pip install ziglang)")
+        cmd = zig + ["cc", "-target", "wasm32-wasi", "-O2", "-Wno-unused-parameter",
+                     "-Wno-unused-variable", src_path, "-o", out_path, "-lm"]
+    else:
+        raise ValueError(target)
+    p = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+    if p.returncode != 0:
+        raise CodegenError("E300: C compilation failed:\n" + p.stderr[-4000:])
+    return out_path

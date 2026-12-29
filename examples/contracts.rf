@@ -1,0 +1,26 @@
+type Port: u16 where 1..=65535
+
+fn first(xs: [u64], i: u64) -> u64:
+  req i < xs.len()
+  ens res == xs[i]
+  ret xs[i]
+
+fn add(a: u64, b: u64) -> u64:
+  ens res == a + b
+  ret a + b
+
+@verify
+fn clamped(x: u64) -> u64:
+  req x >= 1
+  req x <= 10
+  ens res >= 1
+  ens res <= 10
+  ret x
+
+prop "add is commutative-ish":
+  assert add(2, 3) == 5
+
+fn main() !IO:
+  print(first([7, 8, 9], 1))
+  print(add(20, 22))
+  print(clamped(5))

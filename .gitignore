@@ -1,0 +1,6 @@
+.rift/
+__pycache__/
+*.pyc
+*.rlog
+helloapp
+app
