@@ -1638,6 +1638,150 @@ fn main() !IO:
                           cands(lambda o: o.get("id") == "E183"))
 
 
+class TestDialect(unittest.TestCase):
+    """Dialect tolerance (v0.4 #4): Python-accented RIFT (def/return/
+    elif/null/True, missing colons) loads, runs, and canonicalizes
+    via --fix/auto_fix; canonical source is never rewritten."""
+
+    DIALECT = """\
+def classify(x: i64) -> str
+  if x < 0
+    return "neg"
+  elif x == 0
+    return "zero"
+  elif x < 10
+    return "small"
+  else
+    return "big"
+
+def main() !IO
+  print(classify(0 - 5))
+  print(classify(0))
+  print(classify(7))
+  print(classify(42))
+  let n = null
+  print(n)
+  let t = True
+  print(t)
+"""
+
+    CANONICAL = """\
+fn classify(x: i64) -> str:
+  if x < 0:
+    ret "neg"
+  else if x == 0:
+    ret "zero"
+  else if x < 10:
+    ret "small"
+  else:
+    ret "big"
+
+fn main() !IO:
+  print(classify(0 - 5))
+  print(classify(0))
+  print(classify(7))
+  print(classify(42))
+  let n = None
+  print(n)
+  let t = true
+  print(t)
+"""
+
+    def test_dialect_runs(self):
+        from rift.cli import load_program
+        from rift.interp import Machine
+        from rift.rir import lower_program
+        from rift.runtime import Ctx
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "main.rf"), "w") as fh:
+                fh.write(self.DIALECT)
+            prog, checker, _f, _r, diags, _fm = load_program(d)
+            self.assertEqual(diags, [])
+            fns = lower_program(prog, checker)
+            m = Machine(prog, fns, Ctx(fuel=10_000_000, seed=0,
+                                       deterministic=True,
+                                       fs_root=os.getcwd(),
+                                       net_allowed=False),
+                        enforce_contracts=True)
+            m.call("main::main", [])
+            self.assertEqual(m.ctx.out,
+                             ["neg", "zero", "small", "big", "None",
+                              "true"])
+
+    def test_normalize_identity_on_canonical(self):
+        from rift.dialect import normalize_for_fix, normalize_source
+        src = ("fn f(x: i64) -> str:\n"
+               "  ret \"def return null True elif: no\"\n")
+        self.assertEqual(normalize_source(src, full=True), src)
+        self.assertEqual(normalize_for_fix(self.CANONICAL), self.CANONICAL)
+        self.assertEqual(normalize_source(self.CANONICAL), self.CANONICAL)
+
+    def test_full_normalize_shape(self):
+        from rift.dialect import normalize_source
+        out = normalize_source(self.DIALECT, full=True)
+        self.assertNotIn("elif", out)
+        self.assertNotIn("return", out)
+        self.assertIn("classify(x: i64) -> str:", out)
+        self.assertIn("None", out)
+        self.assertIn("true", out)
+
+    def test_apply_safe_fixes_gate(self):
+        # dialect text missing !IO: the fix gate normalizes, then
+        # E201 insertions apply on the normalized text.
+        from rift.cli import apply_safe_fixes
+        from rift.dialect import parse_source_dialect
+        src = "def main()\n  print(1)\n"
+        fixed, n = apply_safe_fixes(src, [])
+        self.assertGreaterEqual(n, 1)
+        self.assertIn("fn main() !IO", fixed)
+        parse_source_dialect(fixed, "main", "main.rf")  # parses clean
+
+    def test_nested_elif_chain(self):
+        from rift.dialect import parse_source_dialect
+        src = ("fn g(x: i64) -> i64:\n"
+               "  if x > 0:\n"
+               "    if x < 5:\n"
+               "      ret 1\n"
+               "    elif x < 9:\n"
+               "      ret 2\n"
+               "    else:\n"
+               "      ret 3\n"
+               "  ret 0\n")
+        parse_source_dialect(src, "main", "main.rf")  # must not raise
+
+    @unittest.skipUnless(os.path.exists(RIFTD_BIN),
+                         "rust riftd binary required")
+    def test_rust_parity_dialect_check(self):
+        import socket
+        import time as _time
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "main.rf"), "w") as fh:
+                fh.write(self.DIALECT)
+            sock = os.path.join(d, "riftd.sock")
+            proc = subprocess.Popen([RIFTD_BIN, "daemon", sock, d],
+                                    stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL)
+            self.addCleanup(lambda: (proc.terminate(), proc.wait()))
+            for _ in range(100):
+                if os.path.exists(sock):
+                    break
+                _time.sleep(0.05)
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.connect(sock)
+            s.sendall((json.dumps({"id": 1, "tool": "rift_check",
+                                    "arguments": {"target": d}})
+                       + "\n").encode())
+            buf = b""
+            while not buf.endswith(b"\n"):
+                chunk = s.recv(65536)
+                if not chunk:
+                    break
+                buf += chunk
+            s.close()
+            r = json.loads(buf)["result"]
+            self.assertTrue(r["ok"], r)
+
+
 class TestDevMcp(unittest.TestCase):
     """rift dev-mcp: coding tools over MCP stdio for any agent harness."""
 

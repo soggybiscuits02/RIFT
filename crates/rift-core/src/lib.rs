@@ -9,6 +9,7 @@
 pub mod ast;
 pub mod derive;
 pub mod diag;
+pub mod dialect;
 pub mod fmt;
 pub mod hash;
 pub mod json;

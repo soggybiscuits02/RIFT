@@ -18,6 +18,7 @@ import zipfile
 
 from .fmt import format_file, format_item, format_source
 from .lexer import LexError
+from .dialect import normalize_for_fix, normalize_source, parse_source_dialect
 from .parser import ParseError, parse_source
 from .runtime import Ctx, RiftTrap
 from .store import ItemStore, cache_get, cache_put, content_hash
@@ -276,7 +277,7 @@ def load_program(target, lock_spec=False):
     for display, module, _ap, src in files:
         filemap.setdefault(module, display)
         try:
-            fast = parse_source(src, module, display)
+            fast = parse_source_dialect(src, module, display)
         except (LexError, ParseError) as e:
             raise LoadFailure([(display, e.code, e.span.line, e.span.col, e.msg)],
                               filemap)
@@ -525,15 +526,16 @@ def _cmd_check_fix(args, loaded, agent):
         for display, module, abspath, src in files:
             if abspath is None:
                 continue
-            fdiags = by_file.get(display, [])
-            new_src, n = apply_safe_fixes(src, fdiags)
+            src_fix = normalize_for_fix(src, module, display)
+            fdiags = by_file.get(display, []) if src_fix is src else []
+            new_src, n = apply_safe_fixes(src_fix, fdiags)
             formatted = n == 0
             if n == 0:
                 try:
-                    cand = format_source(src)
+                    cand = format_source(src_fix)
                 except Exception:
-                    cand = src
-                if cand != src:
+                    cand = src_fix
+                if cand != src_fix:
                     new_src, formatted = cand, True
             if new_src != src:
                 round_applied += n if n else 1
@@ -1174,7 +1176,7 @@ def cmd_patch(args):
             item = store.resolve(args.symbol)
             updated = store.files[item.abspath]
             try:
-                fast = parse_source(updated, item.module, item.file)
+                fast = parse_source_dialect(updated, item.module, item.file)
             except (LexError, ParseError) as e:
                 if agent:
                     print(json.dumps({"id": e.code, "loc": f"{item.file}:{e.span.line}:{e.span.col}",
@@ -1465,7 +1467,20 @@ def safe_fix_insertions(diags):
 
 def apply_safe_fixes(src, diags):
     """Apply safe insertions (descending offset) + canonical fmt.
-    Returns (new_source, insertions_applied)."""
+    Returns (new_source, insertions_applied). Dialect-accented
+    source (unparseable as-is) is normalized first and re-checked
+    so insertion offsets stay valid."""
+    try:
+        parse_source(src, "main", "fix.rf")
+    except Exception:
+        src = normalize_source(src, full=True)
+        try:
+            from .types import prepare_program as _pp
+            _fast = parse_source(src, "main", "fix.rf")
+            _prog, _chk = _pp({"main": _fast})
+            diags = _chk.check_program()
+        except Exception:
+            pass
     ins = safe_fix_insertions(diags)
     if not ins:
         return src, 0

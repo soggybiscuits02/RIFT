@@ -751,7 +751,7 @@ impl DevMcp {
             module: &str,
             file: &str,
         ) -> Result<Vec<Diagnostic>, SourceError> {
-            let f = parse_source(src, module, file)?;
+            let f = rift_core::dialect::parse_source_dialect(src, module, file)?;
             let mut files = vec![(module.to_string(), f)];
             let mut chk = prepare_program(&mut files);
             Ok(chk.check_program())
@@ -785,7 +785,11 @@ impl DevMcp {
                         ])));
                     }
                 }
-                if let Ok(f) = parse_source(&replacement, &item.module, &item.file) {
+                if let Ok(f) = rift_core::dialect::parse_source_dialect(
+                    &replacement,
+                    &item.module,
+                    &item.file,
+                ) {
                     let lock = rift_core::loader::read_spec_lock(&dir);
                     for it in &f.items {
                         if let rift_core::ast::Item::Fn(decl) = it {
@@ -1234,7 +1238,7 @@ impl DevMcp {
             if !filemap.iter().any(|(m, _)| m == module) {
                 filemap.push((module.clone(), display.clone()));
             }
-            match parse_source(text, module, display) {
+            match rift_core::dialect::parse_source_dialect(text, module, display) {
                 Ok(fast) => {
                     if let Some(existing) = files.iter_mut().find(|(m, _)| m == module) {
                         existing.1.imports.extend(fast.imports);

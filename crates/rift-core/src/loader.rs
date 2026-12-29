@@ -250,7 +250,11 @@ pub fn load_program(target: &str) -> Result<LoadedProgram, LoadError> {
         if !filemap.iter().any(|(m, _)| *m == entry.module) {
             filemap.push((entry.module.clone(), entry.display.clone()));
         }
-        let fast = parse_source(&entry.source, &entry.module, &entry.display)
+        let fast = crate::dialect::parse_source_dialect(
+            &entry.source,
+            &entry.module,
+            &entry.display,
+        )
             .map_err(|e| {
                 LoadError::Failure(LoadFailure {
                     rows: vec![source_error_row(&entry.display.clone(), &e)],
@@ -623,6 +627,26 @@ pub fn safe_fix_insertions(diags: &[Diagnostic]) -> Vec<(i64, usize, String)> {
 }
 
 pub fn apply_safe_fixes(src: &str, diags: &[Diagnostic]) -> (String, usize) {
+    // Dialect-accented source (unparseable as-is) is normalized
+    // first and re-checked so insertion offsets stay valid.
+    let mut owned_src: String;
+    let mut owned_diags: Vec<Diagnostic>;
+    let (src, diags): (&str, &[Diagnostic]) =
+        match crate::parser::parse_source(src, "main", "fix.rf") {
+            Ok(_) => (src, diags),
+            Err(_) => {
+                owned_src = crate::dialect::normalize_source(src, true);
+                owned_diags = match crate::parser::parse_source(&owned_src, "main", "fix.rf") {
+                    Ok(f) => {
+                        let mut files = vec![("main".to_string(), f)];
+                        let mut chk = crate::types::prepare_program(&mut files);
+                        chk.check_program()
+                    }
+                    Err(_) => Vec::new(),
+                };
+                (&owned_src, &owned_diags)
+            }
+        };
     let ins = safe_fix_insertions(diags);
     if ins.is_empty() {
         return (src.to_string(), 0);
