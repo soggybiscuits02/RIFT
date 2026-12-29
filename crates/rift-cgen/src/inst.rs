@@ -767,6 +767,17 @@ impl<'a> CGen<'a> {
                     Some(Json::Str(s)) => s.clone(),
                     _ => String::new(),
                 };
+                let tname = if self.prog.enums.contains_key(&tname) {
+                    "enum".to_string()
+                } else if tname.len() >= 2
+                    && tname.starts_with('[')
+                    && tname.ends_with(']')
+                    && self.prog.enums.contains_key(&tname[1..tname.len() - 1])
+                {
+                    "[enum]".to_string()
+                } else {
+                    tname
+                };
                 return vec![
                     format!("    v{} = json_decode({}->s, {}, {});", dst, a0, c_str(&tname), sym),
                     format!("    {}", self.err_check(&format!("v{}", dst), prop, pres)),
@@ -987,16 +998,34 @@ impl<'a> CGen<'a> {
                     let tname = &short[..short.len() - mark.len()];
                     let mut call_args: Vec<String> = vec![obj.clone()];
                     call_args.extend(args.iter().cloned());
-                    lines.push(format!(
-                        "    if ({} && {}->tag == T_STRUCT && !strcmp({}->s, {})) v{} = {}({});",
-                        obj,
-                        obj,
-                        obj,
-                        c_str(tname),
-                        dst,
-                        sy(q),
-                        call_args.join(", ")
-                    ));
+                    if let Some(vs) = self.prog.enums.get(tname) {
+                        if !vs.is_empty() {
+                            let mem: Vec<String> = vs
+                                .iter()
+                                .map(|v| format!("!strcmp({}->s, {})", obj, c_str(v)))
+                                .collect();
+                            lines.push(format!(
+                                "    if ({} && {}->tag == T_ENUM && ({})) v{} = {}({});",
+                                obj,
+                                obj,
+                                mem.join(" || "),
+                                dst,
+                                sy(q),
+                                call_args.join(", ")
+                            ));
+                        }
+                    } else {
+                        lines.push(format!(
+                            "    if ({} && {}->tag == T_STRUCT && !strcmp({}->s, {})) v{} = {}({});",
+                            obj,
+                            obj,
+                            obj,
+                            c_str(tname),
+                            dst,
+                            sy(q),
+                            call_args.join(", ")
+                        ));
+                    }
                     found = true;
                 }
             }

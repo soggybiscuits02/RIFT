@@ -1975,13 +1975,26 @@ impl<'a> Lowerer<'a> {
             // static @derive constructor: Type.from_json(s) / Type.from_cli(a)
             if base.kind == "var"
                 && !env_has(env, &expr_name(base))
-                && self.prog.struct_field_ty(&expr_name(base)).is_some()
+                && (self.prog.struct_field_ty(&expr_name(base)).is_some()
+                    || self.prog.enums.contains_key(&expr_name(base)))
                 && matches!(expr_name(callee).as_str(), "from_json" | "from_cli")
             {
                 let suffix = expr_name(callee);
                 if let Some(q) = self._generated_fn(&expr_name(base), &suffix) {
                     return ("fn".to_string(), Some(q));
                 }
+            }
+            if base.kind == "var"
+                && !env_has(env, &expr_name(base))
+                && self
+                    .prog
+                    .enums
+                    .values()
+                    .any(|vs| vs.iter().any(|v| v == &expr_name(base)))
+            {
+                // bare variant literal receiver: Red.eq(...) is a
+                // method call on the enum value, not a dotted builtin
+                return ("method".to_string(), Some(expr_name(callee)));
             }
             let base_dotted = _dotted(base);
             if let Some(d) = &dotted {

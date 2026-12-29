@@ -2435,17 +2435,29 @@ impl<'a> Machine<'a> {
             "strip" | "trim" => Ok(Value::Str(py_str(obj).trim().to_string())),
             "eq" | "equals" | "hash" | "to_json" | "to_cli" => {
                 let suffix = if method == "equals" { "eq" } else { method };
+                let mut tnames: Vec<String> = Vec::new();
                 if let Value::Dict(_) = obj {
-                    if let Some(tname) = dtype(obj) {
-                        let want = format!("::{}__{}", tname, suffix);
-                        let mut names: Vec<String> = self.fns.keys().cloned().collect();
-                        names.sort();
-                        for q in names {
-                            if q.ends_with(&want) {
-                                let mut call_args = vec![obj.clone()];
-                                call_args.extend(args.iter().cloned());
-                                return self.call_sync(&q, call_args, sym);
+                    if let Some(t) = dtype(obj) {
+                        tnames.push(t);
+                    }
+                } else if let Value::Enum(variant) = obj {
+                    if let Some(prog) = self.prog {
+                        for (n, vs) in &prog.enums {
+                            if vs.contains(variant) {
+                                tnames.push(n.clone());
                             }
+                        }
+                    }
+                }
+                for tname in tnames {
+                    let want = format!("::{}__{}", tname, suffix);
+                    let mut names: Vec<String> = self.fns.keys().cloned().collect();
+                    names.sort();
+                    for q in names {
+                        if q.ends_with(&want) {
+                            let mut call_args = vec![obj.clone()];
+                            call_args.extend(args.iter().cloned());
+                            return self.call_sync(&q, call_args, sym);
                         }
                     }
                 }
@@ -2623,6 +2635,13 @@ impl<'a> Machine<'a> {
                         out.push((Value::Str(k.clone()), converted));
                     }
                     return Value::dict_from_pairs(out);
+                }
+            }
+        }
+        if let Some(prog) = self.prog {
+            if prog.enums.contains_key(tname) {
+                if let Json::Str(s) = v {
+                    return Value::Enum(s.clone());
                 }
             }
         }

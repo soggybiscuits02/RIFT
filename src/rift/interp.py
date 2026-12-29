@@ -879,10 +879,15 @@ class Machine:
             return str(obj).strip()
         if method == "trim":
             return str(obj).strip()
-        if method in DERIVE_METHOD_SUFFIX and isinstance(obj, dict):
-            tname = obj.get("__type__")
+        if method in DERIVE_METHOD_SUFFIX:
             suffix = DERIVE_METHOD_SUFFIX[method]
-            if tname:
+            tnames = []
+            if isinstance(obj, dict):
+                if obj.get("__type__"):
+                    tnames = [obj["__type__"]]
+            elif isinstance(obj, tuple) and len(obj) == 2 and obj[0] == "__enum__" and self.prog:
+                tnames = [n for n, vs in self.prog.enums.items() if obj[1] in vs]
+            for tname in tnames:
                 want = f"::{tname}__{suffix}"
                 for q in sorted(self.fns):
                     if q.endswith(want):
@@ -1063,6 +1068,8 @@ class Machine:
                 else:
                     out[k] = self._to_rift(val, self._ty_name(ft)) if ft else self._to_rift(val, None)
             return out
+        if self.prog and tname in self.prog.enums and isinstance(v, str):
+            return ("__enum__", v)
         if isinstance(v, list):
             return [self._to_rift(x, None) for x in v]
         return v

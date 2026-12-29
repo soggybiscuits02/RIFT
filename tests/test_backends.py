@@ -417,6 +417,29 @@ fn main() !IO:
             "7",
         ])
 
+    def test_enum_derive_agrees_everywhere(self):
+        # @derive(Eq, Hash, Json) on a payload-less enum: Eq is name
+        # equality, Hash/Json delegate to the builtins; identical on
+        # py-interp, rs-interp and gcc-native.
+        src = """\
+@derive(Eq, Hash, Json)
+enum Color:
+  Red
+  Green
+  Blue
+
+fn main() !IO:
+  print(Red.eq(Red))
+  print(Red.eq(Blue))
+  print(Blue.hash() == hash(Blue))
+  print(Green.to_json())
+  print(Color.from_json("\\"Blue\\"") == Blue)
+  print(Color.from_json("nope") == None)
+  print(json.decode[Color]("\\"Red\\"") == Red)
+"""
+        self.assert_all_agree(src, ["true", "false", "true", '"Green"',
+                                     "true", "true", "true"])
+
     def test_par_mutex_agrees_everywhere(self):
         # par + Mutex[@lvl]: sequential branch order must produce
         # byte-identical output on interp/native/WASI.

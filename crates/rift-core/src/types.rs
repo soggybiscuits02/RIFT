@@ -2712,6 +2712,19 @@ impl Checker {
                     .map(|c| c.is_uppercase())
                     .unwrap_or(false)
                 {
+                    let owners: Vec<String> = self
+                        .prog
+                        .enums
+                        .iter()
+                        .filter(|(_, vs)| vs.contains(&name))
+                        .map(|(n, _)| n.clone())
+                        .collect();
+                    if owners.len() == 1 {
+                        return ValInfo::of(Ty::Enum(
+                            owners[0].clone(),
+                            self.prog.enums[&owners[0]].clone(),
+                        ));
+                    }
                     return ValInfo::of(Ty::Enum("inline".to_string(), vec![name]));
                 }
                 if name == "res" {
@@ -3182,7 +3195,10 @@ impl Checker {
                 if base.kind == "var" {
                     let bname = base.value.as_str().unwrap_or("").to_string();
                     let method = callee.value.as_str().unwrap_or("").to_string();
-                    if self.prog.structs.contains_key(&bname) && !env.contains_key(&bname) {
+                    if (self.prog.structs.contains_key(&bname)
+                        || self.prog.enums.contains_key(&bname))
+                        && !env.contains_key(&bname)
+                    {
                         if let Some(trait_) = derive_trait(&method) {
                             if !DERIVE_STATIC_METHODS.contains(&method.as_str()) {
                                 self.diag(
@@ -3594,6 +3610,7 @@ impl Checker {
             }
             let sig = match &ot {
                 Ty::Struct(n) => self.derive_sig(n, &method),
+                Ty::Enum(n, _) if n != "inline" => self.derive_sig(n, &method),
                 _ => None,
             };
             match sig {
