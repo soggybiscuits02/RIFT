@@ -229,9 +229,26 @@ pub struct Machine<'a> {
     pub sched_choices: Option<Vec<i64>>,
     pub sched_record: Vec<SchedRecord>,
     cur_task: Option<i64>,
+    blame_ring: std::collections::VecDeque<Json>,
 }
 
 impl<'a> Machine<'a> {
+    fn blame_rec(&mut self, entry: Json) {
+        if self.ctx.blame {
+            self.blame_ring.push_back(entry);
+            while self.blame_ring.len() > 16 {
+                self.blame_ring.pop_front();
+            }
+        }
+    }
+
+    fn blame_attach(&self, t: &mut RiftTrap) {
+        if self.ctx.blame && !self.blame_ring.is_empty() {
+            let arr: Vec<Json> = self.blame_ring.iter().cloned().collect();
+            t.attach_blame(Json::Array(arr));
+        }
+    }
+
     pub fn new(prog: Option<&'a Prog>, fns: Vec<(String, RirFn)>, ctx: Ctx, enforce: bool) -> Self {
         Machine {
             prog,
@@ -242,6 +259,7 @@ impl<'a> Machine<'a> {
             sched_choices: None,
             sched_record: Vec::new(),
             cur_task: None,
+            blame_ring: std::collections::VecDeque::new(),
         }
     }
 
@@ -260,6 +278,7 @@ impl<'a> Machine<'a> {
             sched_choices: None,
             sched_record: Vec::new(),
             cur_task: None,
+            blame_ring: std::collections::VecDeque::new(),
         }
     }
 
@@ -287,12 +306,19 @@ impl<'a> Machine<'a> {
                 (f, q.unwrap_or_else(|| symbol.to_string()))
             }
         };
-        match fn_rc {
+        let r = match fn_rc {
             Some(f) => self.execute_root(&f, args, None),
             None => {
                 let sym = resolved.clone();
                 self.call_builtin(&resolved, &args, &[], &sym)
             }
+        };
+        match r {
+            Err(mut t) => {
+                self.blame_attach(&mut t);
+                Err(t)
+            }
+            ok => ok,
         }
     }
 
@@ -312,14 +338,14 @@ impl<'a> Machine<'a> {
             env.push((p.name.clone(), v.clone()));
         }
         for r in &decl.reqs {
-            eval_contract(r, &env, &q, "req")?;
+            if let Err(mut t) = eval_contract(r, &env, &q, "req") { self.blame_attach(&mut t); return Err(t); }
         }
         let old = make_old_env(&decl.enss, &env, &q)?;
         let result = self.call(&q, args)?;
         env.push(("res".to_string(), result.clone()));
         env.push(("__old__".to_string(), old));
         for e in &decl.enss {
-            eval_contract(e, &env, &q, "ens")?;
+            if let Err(mut t) = eval_contract(e, &env, &q, "ens") { self.blame_attach(&mut t); return Err(t); }
         }
         Ok(result)
     }
@@ -1212,6 +1238,14 @@ fn exec_step(m: &mut Machine, e: &mut ExecFrame, children: &mut Vec<Frame>) -> T
                 let cond = e.reg(iint(term, "cond"));
                 e.bid = if truthy(&cond) { iint(term, "then") } else { iint(term, "else") };
                 e.ip = 0;
+                if m.ctx.blame {
+                    let dir = if truthy(&cond) { "then" } else { "else" };
+                    m.blame_rec(Json::Object(vec![
+                        ("ev".to_string(), Json::Str("branch".to_string())),
+                        ("sym".to_string(), Json::Str(e.sym.clone())),
+                        ("val".to_string(), Json::Str(dir.to_string())),
+                    ]));
+                }
             }
             _ => {
                 return Err(RiftTrap::new(
@@ -1250,6 +1284,20 @@ fn exec_inst(
         "store" => {
             let slot = istr(inst, "slot");
             let v = e.opt_reg(inst, "src");
+            if m.ctx.blame {
+                let line = match inst.get("span") {
+                    Some(Json::Array(a)) if a.len() > 2 => a[2].clone(),
+                    _ => Json::Null,
+                };
+                let val = crate::val::str_head(&crate::val::py_repr(&v), 80);
+                m.blame_rec(Json::Object(vec![
+                    ("ev".to_string(), Json::Str("store".to_string())),
+                    ("sym".to_string(), Json::Str(sym.clone())),
+                    ("slot".to_string(), Json::Str(slot.clone())),
+                    ("val".to_string(), Json::Str(val)),
+                    ("line".to_string(), line),
+                ]));
+            }
             e.slot_set(&slot, v);
         }
         "alloc" | "reusealloc" => {
@@ -1474,6 +1522,18 @@ fn exec_inst(
         }
         "call" => {
             let callee = istr(inst, "callee");
+            if m.ctx.blame {
+                let line = match inst.get("span") {
+                    Some(Json::Array(a)) if a.len() > 2 => a[2].clone(),
+                    _ => Json::Null,
+                };
+                m.blame_rec(Json::Object(vec![
+                    ("ev".to_string(), Json::Str("call".to_string())),
+                    ("sym".to_string(), Json::Str(sym.clone())),
+                    ("callee".to_string(), Json::Str(callee.clone())),
+                    ("line".to_string(), line),
+                ]));
+            }
             let args_v: Vec<Value> = i64s(inst, "args").iter().map(|id| e.reg(*id)).collect();
             let typeargs: Vec<String> = iarr(inst, "typeargs")
                 .iter()

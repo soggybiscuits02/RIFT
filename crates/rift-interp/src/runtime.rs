@@ -88,6 +88,7 @@ pub struct Ctx {
     pub clock_tick: i128,
     pub mocks: Vec<(String, Rc<RefCell<MockHandler>>)>,
     pub caps: HashMap<String, CapKind>,
+    pub blame: bool,
 }
 
 impl Ctx {
@@ -111,6 +112,7 @@ impl Ctx {
             clock_tick: 1_700_000_000,
             mocks: Vec::new(),
             caps: default_caps(),
+            blame: false,
         }
     }
 

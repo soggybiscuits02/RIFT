@@ -38,6 +38,7 @@ struct Opts {
     mode: String,
     target: String,
     agent: bool,
+    blame: bool,
     sandbox: bool,
     fuel: Option<String>,
     mem: Option<String>,
@@ -56,6 +57,7 @@ fn parse_args() -> Opts {
         mode: "run".to_string(),
         target: ".".to_string(),
         agent,
+        blame: false,
         sandbox: false,
         fuel: None,
         mem: None,
@@ -76,6 +78,7 @@ fn parse_args() -> Opts {
         };
         match a.as_str() {
             "--agent" => o.agent = true,
+            "--blame" => o.blame = true,
             "--sandbox" => o.sandbox = true,
             "--fuel" => o.fuel = Some(val(&mut i)),
             "--mem" => o.mem = Some(val(&mut i)),
@@ -199,7 +202,9 @@ fn run_args_ctx(o: &Opts, sandbox: bool) -> Ctx {
         fs_root = Some(cwd());
     }
     let seed = o.seed.as_deref().and_then(|s| s.parse::<i128>().ok()).unwrap_or(0);
-    make_ctx(fuel, mem, sandbox, seed, fs_root, allow_net, 0, Vec::new())
+    let mut ctx = make_ctx(fuel, mem, sandbox, seed, fs_root, allow_net, 0, Vec::new());
+    ctx.blame = o.blame;
+    ctx
 }
 
 fn agent_json_default_seps(pairs: &[(&str, Json)]) -> String {
@@ -398,6 +403,7 @@ fn cmd_test(loaded: &mut LoadedProgram, o: &Opts) -> i32 {
         iterations,
         &workdir,
         o.agent,
+        o.blame,
     );
     if o.agent {
         for line in &outcome.lines {
