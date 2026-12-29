@@ -49,6 +49,27 @@ def dev_tools():
              "lock_spec": {"type": "boolean", "default": False},
              "target": s},
              "required": ["symbol", "replacement"]}},
+        {"name": "rift_tx",
+         "description": "Atomic multi-symbol transaction: apply every {symbol, replacement, expect_hash?} patch in memory, verify the WHOLE program (Tier-0 check of all modules together, so signature changes + caller updates land or fail as one), then write all touched files only when verification passes. verify_mode: 'check' (default), 'test' (check + run test/prop/verify suites in memory before writing), 'prove' (check + Tier-2 obligations of patched symbols), 'none' (blind write). lock_spec=true refuses patches that change locked req/ens/@total/@verify/@equiv headers (E092). On any failure nothing is written and the store rolls back: {ok:false, rolled_back:true, diagnostics:[...]}.",
+         "inputSchema": {"type": "object", "properties": {
+             "patches": {"type": "array", "items": {"type": "object", "properties": {
+                 "symbol": s,
+                 "replacement": {**s, "description": "Full replacement source text for the symbol"},
+                 "expect_hash": s}, "required": ["symbol", "replacement"]}},
+             "verify_mode": {"type": "string", "enum": ["check", "test", "prove", "none"], "default": "check"},
+             "lock_spec": {"type": "boolean", "default": False},
+             "filter": s,
+             "target": s},
+             "required": ["patches"]}},
+        {"name": "rift_equiv",
+         "description": "Differential equivalence of two fns: Tier-1 fuzz (identical inputs to fresh identical machines; greedy-shrunk counterexample on divergence) plus optional Tier-2 Z3 prove (prove=true runs it first; a refuted counterexample must reproduce under the interpreter). Returns {ok, old, new, status: proved|equivalent|divergent|refuted|error, tier2, iterations, skipped, counterexample, old_outcome, new_outcome}.",
+         "inputSchema": {"type": "object", "properties": {
+             "old": s, "new": s,
+             "prove": {"type": "boolean", "default": False},
+             "iterations": {"type": "integer", "default": 200},
+             "seed": {"type": "integer", "default": 0},
+             "target": s},
+             "required": ["old", "new"]}},
         {"name": "rift_check",
          "description": "Parse + Tier-0 check; returns NDJSON-shaped diagnostics. With auto_fix=true, applies safe checker fixes (E201 effect tags) + fmt, writes, and re-checks (applied count + remaining diagnostics in the result). With include_slice=true and symbol set, failures include that symbol's slice.",
          "inputSchema": {"type": "object", "properties": {
@@ -147,6 +168,8 @@ class DevMcp:
             "rift_impact": self._impact,
             "rift_slice": self._slice,
             "rift_patch": self._patch,
+            "rift_tx": self._tx,
+            "rift_equiv": self._equiv,
             "rift_check": self._check,
             "rift_mutate": self._mutate,
             "rift_test": self._test,
@@ -446,6 +469,282 @@ class DevMcp:
             return {"ok": False, "id": "E091", "msg": str(e).strip("'")}
         except ValueError as e:
             return {"ok": False, "id": "E000", "msg": str(e)}
+
+    def _equiv(self, args):
+        from .cli import emit_diags, load_program
+        from .equiv import resolve_qname, run_equiv
+        from .interp import Machine
+        from .rir import lower_program
+        from .runtime import Ctx
+        target = self._target(args)
+        try:
+            prog, checker, files, root, diags, filemap = load_program(target)
+        except Exception as e:
+            return {"ok": False, "status": "error", "error": str(e)}
+        if diags:
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                emit_diags(diags, filemap, True)
+            dobjs = [json.loads(x) for x in buf.getvalue().splitlines() if x.strip()]
+            return {"ok": False, "status": "error", "diagnostics": dobjs}
+        old_q = resolve_qname(prog, args.get("old", "") or "")
+        new_q = resolve_qname(prog, args.get("new", "") or "")
+        if old_q is None or new_q is None:
+            bad = args.get("old", "") if old_q is None else args.get("new", "")
+            return {"ok": False, "status": "error",
+                    "error": f"equiv target '{bad}' not found"}
+        fns = lower_program(prog, checker)
+
+        def make_machine(s):
+            ctx = Ctx(fuel=10_000_000, seed=int(s), deterministic=True,
+                      fs_root=os.getcwd(), net_allowed=False)
+            return Machine(prog, fns, ctx, enforce_contracts=True)
+
+        payload = run_equiv(make_machine, prog, old_q, new_q,
+                            prove=bool(args.get("prove", False)),
+                            iterations=int(args.get("iterations", 200) or 200),
+                            seed=int(args.get("seed", 0) or 0))
+        result = {"ok": payload["status"] in ("proved", "equivalent")}
+        result.update(payload)
+        return result
+
+    def _tx_prepare(self, store):
+        # Whole-program build from in-memory store texts, mirroring
+        # loader merge (imports/items extended per file in store
+        # order). Returns (prog, checker, filemap, error_dict|None).
+        from .lexer import LexError
+        from .parser import ParseError, parse_source
+        from .types import prepare_program
+        meta = {}
+        for it in store.items.values():
+            meta[it.abspath] = (it.module, it.file)
+        modules = {}
+        filemap = {}
+        for ap, text in store.files.items():
+            if ap not in meta:
+                continue
+            module, display = meta[ap]
+            filemap.setdefault(module, display)
+            try:
+                fast = parse_source(text, module, display)
+            except (LexError, ParseError) as e:
+                return None, None, filemap, {
+                    "id": e.code, "msg": e.msg,
+                    "loc": f"{display}:{e.span.line}:{e.span.col}"}
+            if module in modules:
+                modules[module].imports.extend(fast.imports)
+                modules[module].items.extend(fast.items)
+            else:
+                modules[module] = fast
+        prog, checker = prepare_program(modules)
+        return prog, checker, filemap, None
+
+    def _tx_run_tests(self, prog, checker, args):
+        # In-memory test/prop/verify run over a prepared program
+        # (mirrors cmd_test's per-kind loop and failure shapes).
+        from .fuzz import run_prop, run_verify
+        from .interp import Machine, RiftTrap
+        from .rir import lower_program
+        from .runtime import Ctx
+        fns = lower_program(prog, checker)
+        filt = args.get("filter")
+
+        def make_machine(seed):
+            return Machine(prog, fns,
+                           Ctx(fuel=10_000_000, seed=int(seed),
+                               deterministic=True, fs_root=os.getcwd(),
+                               net_allowed=False),
+                           enforce_contracts=True)
+
+        passed = failed = 0
+        failures = []
+        for mod, f in sorted(prog.modules.items()):
+            for it in f.items:
+                if type(it).__name__ != "FnDef" or it.kind not in ("test", "prop", "verify"):
+                    continue
+                qname = f"{mod}::{it.name}"
+                label = it.title or it.name
+                if filt and filt not in label and filt not in qname:
+                    continue
+                failure = None
+                try:
+                    machine = make_machine(0)
+                    if it.kind == "test":
+                        machine.call(qname, [])
+                    elif it.kind == "prop":
+                        ptys = [checker.tyref_to_ty(pp.ty) if pp.ty is not None else ("any",)
+                                for pp in it.params]
+                        res = run_prop(make_machine, prog, qname,
+                                       iterations=200, seed=0, decl=it,
+                                       param_tys=ptys)
+                        if not res["ok"]:
+                            failure = res.get("error", "prop failed")
+                            failures.append({"test": qname, "kind": "prop",
+                                             "pass": False, "msg": failure,
+                                             "counterexample": res.get("counterexample", [])})
+                    elif it.kind == "verify":
+                        res = run_verify(make_machine, qname)
+                        if not res["ok"]:
+                            failure = res.get("error", "verify failed")
+                            failures.append({"test": qname, "kind": "verify",
+                                             "pass": False, "msg": failure,
+                                             "seed": res.get("seed")})
+                except RiftTrap as t:
+                    failure = f"{t.code}: {t.msg}"
+                    failures.append({"test": qname, "kind": it.kind,
+                                     "pass": False, "id": t.code,
+                                     "msg": t.msg,
+                                     "bindings": t.detail.get("bindings", {})})
+                if failure is None:
+                    passed += 1
+                else:
+                    failed += 1
+        return {"ok": failed == 0, "passed": passed, "failed": failed,
+                "total": passed + failed, "failures": failures}
+
+    def _tx(self, args):
+        # Atomic multi-symbol transaction: apply all patches in
+        # memory, verify the whole program, write only on success;
+        # any failure rolls the store back and writes nothing.
+        from .cli import _firewall_diags, _spec_lock_diags, _target_dir, emit_diags
+        from .lexer import LexError
+        from .parser import ParseError
+        target = self._target(args)
+        patches = args.get("patches") or []
+        mode = args.get("verify_mode") or "check"
+        if mode not in ("check", "test", "prove", "none"):
+            return {"ok": False, "error": f"bad verify_mode '{mode}'"}
+        if not isinstance(patches, list) or not patches:
+            return {"ok": False, "error": "rift_tx needs a non-empty patches list"}
+        store = self._store(target)
+        resolved = {}
+        seen = []
+        for p in patches:
+            if not isinstance(p, dict) or not p.get("symbol"):
+                return {"ok": False, "error": "each tx patch needs a symbol"}
+            try:
+                item = store.resolve(p["symbol"])
+            except KeyError as e:
+                return {"ok": False, "id": "E090", "msg": str(e).strip("'")}
+            if item is None:
+                return {"ok": False, "id": "E090",
+                        "msg": f"E091: symbol '{p['symbol']}' not found"}
+            if item.symbol in seen:
+                return {"ok": False, "error": f"duplicate symbol '{item.symbol}' in tx"}
+            seen.append(item.symbol)
+            resolved[item.symbol] = item
+        verify = mode != "none"
+        saved_files = dict(store.files) if verify else None
+        saved_items = dict(store.items) if verify else None
+
+        def rollback():
+            if saved_files is not None:
+                store.files.clear()
+                store.files.update(saved_files)
+                store.items.clear()
+                store.items.update(saved_items)
+
+        def fail(payload):
+            payload.setdefault("applied", [])
+            payload["rolled_back"] = verify
+            return payload
+
+        def agent_diags(vdiags, filemap):
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                emit_diags(vdiags, filemap, True)
+            return [json.loads(x) for x in buf.getvalue().splitlines() if x.strip()]
+
+        hashes = {}
+        touched = []
+        try:
+            for p in patches:
+                h = store.patch(p["symbol"], p.get("replacement", ""),
+                                expect_hash=p.get("expect_hash"), write=False)
+                it = store.resolve(p["symbol"])
+                hashes[it.symbol] = h
+                if it.abspath not in touched:
+                    touched.append(it.abspath)
+        except KeyError as e:
+            rollback()
+            return fail({"ok": False, "id": "E090", "msg": str(e).strip("'")})
+        except (LexError, ParseError) as e:
+            rollback()
+            loc = ""
+            try:
+                loc = f"{resolved[seen[0]].file}:{e.span.line}:{e.span.col}"
+            except Exception:
+                pass
+            return fail({"ok": False, "diagnostics": [
+                {"id": e.code, "msg": e.msg, "loc": loc}]})
+        if not verify:
+            for ap in touched:
+                with open(ap, "w", encoding="utf-8") as fh:
+                    fh.write(store.files[ap])
+            return {"ok": True, "applied": seen, "hashes": hashes,
+                    "diagnostics": [], "rolled_back": False}
+        prog, checker, filemap, perr = self._tx_prepare(store)
+        if perr is not None:
+            rollback()
+            return fail({"ok": False, "diagnostics": [perr]})
+        if args.get("lock_spec"):
+            sds = _spec_lock_diags(prog, _target_dir(target))
+            if sds:
+                rollback()
+                return fail({"ok": False,
+                             "diagnostics": agent_diags(sds, filemap)})
+        vdiags = checker.check_program()
+        if vdiags:
+            vdiags = list(vdiags) + _firewall_diags(prog, target)
+        if vdiags:
+            rollback()
+            return fail({"ok": False, "diagnostics": agent_diags(vdiags, filemap)})
+        result = {"ok": True, "applied": seen, "hashes": hashes,
+                  "diagnostics": []}
+        if mode == "prove":
+            from .prove import prove_program
+            pdiags = []
+            psummary = {}
+            for entry in prove_program(prog, only_marked=True):
+                if entry["symbol"] not in seen:
+                    continue
+                psummary[entry["symbol"]] = entry["status"]
+                if entry["status"] not in ("proved", "skipped"):
+                    for ob in entry.get("detail", []):
+                        if ob.get("status") == "refuted":
+                            d = {"id": "E221" if ob.get("kind") == "termination" else "E230",
+                                 "sym": entry["symbol"], "kind": ob.get("kind"),
+                                 "line": ob.get("line"), "msg": ob.get("msg"),
+                                 "counterexample": ob.get("counterexample") or {}}
+                            if ob.get("fix"):
+                                d["fix"] = ob["fix"]
+                            pdiags.append(d)
+            result["prove"] = psummary
+            if pdiags:
+                rollback()
+                return fail({**result, "ok": False, "diagnostics": pdiags})
+        if mode == "test":
+            t = self._tx_run_tests(prog, checker, args)
+            result["test"] = t
+            if not t.get("ok", False):
+                rollback()
+                return fail({**result, "ok": False})
+        backups = {ap: saved_files[ap] for ap in touched}
+        try:
+            for ap in touched:
+                with open(ap, "w", encoding="utf-8") as fh:
+                    fh.write(store.files[ap])
+        except OSError as e:
+            for ap, text in backups.items():
+                try:
+                    with open(ap, "w", encoding="utf-8") as fh:
+                        fh.write(text)
+                except OSError:
+                    pass
+            rollback()
+            return fail({"ok": False, "error": f"tx write failed: {e}"})
+        result["rolled_back"] = False
+        return result
 
     def _test(self, args):
         from .cli import cmd_test

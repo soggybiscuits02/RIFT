@@ -14,7 +14,7 @@ use crate::rng::PyRandom;
 use crate::trap::RiftTrap;
 use crate::val::{fmt_value, py_str, Value};
 
-fn bounds(ty: &Ty) -> (i128, i128) {
+pub(crate) fn bounds(ty: &Ty) -> (i128, i128) {
     match ty {
         Ty::Refined(base, (lo, hi), _, _) if matches!(**base, Ty::Int(..)) => (*lo, *hi),
         Ty::Int(signed, bits) => {
@@ -181,7 +181,7 @@ pub fn gen_value(ty: &Ty, rng: &mut PyRandom, prog: &Prog, depth: usize) -> Valu
     }
 }
 
-fn shrink_candidates(v: &Value, ty: Option<&Ty>, prog: &Prog) -> Vec<Value> {
+pub(crate) fn shrink_candidates(v: &Value, ty: Option<&Ty>, prog: &Prog) -> Vec<Value> {
     match v {
         Value::Bool(_) => vec![Value::Bool(false)],
         Value::Int(x) => {
@@ -275,7 +275,7 @@ fn shrink_candidates(v: &Value, ty: Option<&Ty>, prog: &Prog) -> Vec<Value> {
     }
 }
 
-fn reqs_hold(decl: &FnDef, env: &[(String, Value)], sym: &str) -> bool {
+pub(crate) fn reqs_hold(decl: &FnDef, env: &[(String, Value)], sym: &str) -> bool {
     for r in &decl.reqs {
         match eval_contract(r, env, sym, "req") {
             Ok(_) => {}

@@ -10,7 +10,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use rift_core::ast::{Attr, CasePayload, Expr, ExprItem, FnDef, Param, Stmt, TyRef};
+use rift_core::ast::{Attr, CasePayload, Expr, ExprItem, ExprValue, FnDef, Param, Stmt, TyRef};
 use rift_core::fmt::format_expr;
 use rift_core::json::Json;
 use rift_core::types::Prog;
@@ -2500,6 +2500,271 @@ pub struct ProveEntry {
     pub term_obligations: usize,
 }
 
+pub struct EquivOutcome {
+    pub old: String,
+    pub new: Option<String>,
+    pub status: String,
+    pub counterexample: Option<Json>,
+    pub counterexample_args: Vec<Json>,
+    pub unsupported: i64,
+}
+
+fn equiv_ref_qname(mod_name: &str, decl: &FnDef) -> Option<String> {
+    for a in &decl.attrs {
+        if a.name != "equiv" {
+            continue;
+        }
+        let refr = if a.args.len() == 1 {
+            a.args[0].clone()
+        } else if a.args.len() == 2 {
+            format!("{}::{}", a.args[0], a.args[1])
+        } else {
+            return None;
+        };
+        return Some(if refr.contains("::") {
+            refr
+        } else {
+            format!("{}::{}", mod_name, refr)
+        });
+    }
+    None
+}
+
+fn rename_vars_expr(e: &mut Expr, map: &HashMap<String, String>) {
+    if e.kind == "var" {
+        let slot = match &mut e.value {
+            ExprValue::Name(s) => Some(s),
+            ExprValue::Str(s) => Some(s),
+            _ => None,
+        };
+        if let Some(s) = slot {
+            if let Some(n) = map.get(s.as_str()) {
+                let n = n.clone();
+                *s = n;
+            }
+        }
+    }
+    if let Some(a) = &mut e.a {
+        rename_vars_expr(a, map);
+    }
+    if let Some(b) = &mut e.b {
+        rename_vars_expr(b, map);
+    }
+    for item in &mut e.items {
+        match item {
+            ExprItem::Expr(x) => rename_vars_expr(x, map),
+            ExprItem::Pair(x, y) => {
+                rename_vars_expr(x, map);
+                rename_vars_expr(y, map);
+            }
+            ExprItem::Case(c) => match &mut c.payload {
+                CasePayload::Expr(x) => rename_vars_expr(x, map),
+                CasePayload::Block(stmts) => {
+                    for s in stmts.iter_mut() {
+                        rename_vars_stmt(s, map);
+                    }
+                }
+            },
+        }
+    }
+    if let Some(body) = &mut e.body {
+        rename_vars_expr(body, map);
+    }
+}
+
+fn rename_vars_stmt(s: &mut Stmt, map: &HashMap<String, String>) {
+    if let Some(x) = &mut s.expr {
+        rename_vars_expr(x, map);
+    }
+    if let Some(x) = &mut s.cond {
+        rename_vars_expr(x, map);
+    }
+    if let Some(x) = &mut s.target {
+        rename_vars_expr(x, map);
+    }
+    for t in &mut s.then {
+        rename_vars_stmt(t, map);
+    }
+    for t in &mut s.els {
+        rename_vars_stmt(t, map);
+    }
+    for c in &mut s.cases {
+        match &mut c.payload {
+            CasePayload::Expr(x) => rename_vars_expr(x, map),
+            CasePayload::Block(stmts) => {
+                for t in stmts.iter_mut() {
+                    rename_vars_stmt(t, map);
+                }
+            }
+        }
+    }
+}
+
+fn uniquify_smt_names(
+    texts: &[String],
+    taken: &std::collections::HashSet<String>,
+    keep: &std::collections::HashSet<String>,
+) -> Vec<String> {
+    fn is_ident(c: char) -> bool {
+        c.is_ascii_alphanumeric() || c == '_'
+    }
+    let mut names: Vec<&String> = taken
+        .iter()
+        .filter(|n| !keep.contains(*n))
+        .collect();
+    names.sort();
+    texts
+        .iter()
+        .map(|text| {
+            let mut out = text.clone();
+            for name in names.iter() {
+                let pat: Vec<char> = name.chars().collect();
+                if pat.is_empty() {
+                    continue;
+                }
+                let bytes: Vec<char> = out.chars().collect();
+                let mut res = String::with_capacity(out.len());
+                let mut i = 0;
+                while i < bytes.len() {
+                    if i + pat.len() <= bytes.len()
+                        && bytes[i..i + pat.len()] == pat[..]
+                        && (i == 0 || !is_ident(bytes[i - 1]))
+                        && (i + pat.len() >= bytes.len()
+                            || !is_ident(bytes[i + pat.len()]))
+                    {
+                        res.extend(pat.iter());
+                        res.push_str("__n");
+                        i += pat.len();
+                    } else {
+                        res.push(bytes[i]);
+                        i += 1;
+                    }
+                }
+                out = res;
+            }
+            out
+        })
+        .collect()
+}
+
+/// Tier-2 differential equivalence for one pair (mirrors Python
+/// `prove.prove_equiv`): symexec both fns over shared inputs (new
+/// fn's params renamed to the old fn's), then ask the solver for a
+/// model of (both reqs AND old(x) != new(x)).
+pub fn prove_equiv(prog: &Prog, old_q: &str, new_q: &str, bv: bool) -> EquivOutcome {
+    let mut out = EquivOutcome {
+        old: old_q.to_string(),
+        new: Some(new_q.to_string()),
+        status: "unknown".to_string(),
+        counterexample: None,
+        counterexample_args: Vec::new(),
+        unsupported: 0,
+    };
+    if !smt::solver_available() {
+        out.status = "solver-missing".to_string();
+        return out;
+    }
+    let old_decl = prog.fns.get(old_q).and_then(|s| s.decl.clone());
+    let new_decl = prog.fns.get(new_q).and_then(|s| s.decl.clone());
+    let (old_decl, mut nd) = match (old_decl, new_decl) {
+        (Some(o), Some(n)) if o.params.len() == n.params.len() => (o, n),
+        _ => {
+            out.status = "unsupported".to_string();
+            return out;
+        }
+    };
+    let mut mapping: HashMap<String, String> = HashMap::new();
+    for (op, np) in old_decl.params.iter().zip(nd.params.iter_mut()) {
+        mapping.insert(np.name.clone(), op.name.clone());
+        np.name = op.name.clone();
+    }
+    for e in nd.reqs.iter_mut().chain(nd.enss.iter_mut()) {
+        rename_vars_expr(e, &mapping);
+    }
+    for s in nd.body.iter_mut() {
+        rename_vars_stmt(s, &mapping);
+    }
+    let sxo = run_symexec(&old_decl, bv, false);
+    let sxn = run_symexec(&nd, bv, false);
+    out.unsupported = sxo.unsupported + sxn.unsupported;
+    let (reso, resn) = match (&sxo.res, &sxn.res) {
+        (Some(a), Some(b)) if sxo.res_known && sxn.res_known => (a.clone(), b.clone()),
+        _ => {
+            out.status = "unsupported".to_string();
+            return out;
+        }
+    };
+    if reso.1 != resn.1 || sxo.res_len.is_some() || sxn.res_len.is_some() {
+        out.status = "unsupported".to_string();
+        return out;
+    }
+    let mut shared: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for p in &old_decl.params {
+        shared.insert(p.name.clone());
+        shared.insert(format!("len__{}", p.name));
+    }
+    let drop_prefixes: Vec<String> = shared
+        .iter()
+        .map(|p| format!("(declare-const {} ", p))
+        .collect();
+    let n_declares_raw: Vec<String> = sxn
+        .declares
+        .iter()
+        .filter(|d| !drop_prefixes.iter().any(|p| d.starts_with(p.as_str())))
+        .cloned()
+        .collect();
+    let mut old_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for d in &sxo.declares {
+        if let Some(rest) = d.strip_prefix("(declare-const ") {
+            if let Some(name) = rest.split_whitespace().next() {
+                old_names.insert(name.to_string());
+            }
+        }
+    }
+    let mut n_texts: Vec<String> = Vec::new();
+    n_texts.extend(n_declares_raw.iter().cloned());
+    n_texts.extend(sxn.entry_asserts.iter().cloned());
+    n_texts.extend(sxn.req_asserts.iter().cloned());
+    n_texts = uniquify_smt_names(&n_texts, &old_names, &shared);
+    let n_declares = &n_texts[..n_declares_raw.len()];
+    let n_entry =
+        &n_texts[n_declares_raw.len()..n_declares_raw.len() + sxn.entry_asserts.len()];
+    let n_req = &n_texts[n_declares_raw.len() + sxn.entry_asserts.len()..];
+    let n_res = uniquify_smt_names(&[resn.0.clone()], &old_names, &shared)[0].clone();
+    let mut lines: Vec<String> = vec![
+        format!("(set-option :timeout {})", smt::TIMEOUT_MS),
+        format!("(set-logic {})", if bv { "QF_BV" } else { "QF_LIA" }),
+    ];
+    lines.extend(sxo.declares.iter().cloned());
+    lines.extend(n_declares.iter().cloned());
+    for a in sxo
+        .entry_asserts
+        .iter()
+        .chain(sxo.req_asserts.iter())
+        .chain(n_entry.iter())
+        .chain(n_req.iter())
+    {
+        lines.push(format!("(assert {})", a));
+    }
+    lines.push(format!("(assert (not (= {} {})))", reso.0, n_res));
+    lines.push("(check-sat)".to_string());
+    let text = lines.join("\n") + "\n";
+    let (status, model) = smt::solve_query(&text, smt::TIMEOUT_MS);
+    out.status = status.clone();
+    if status == "refuted" {
+        let cx = counterexample(model.as_ref(), &sxo, bv);
+        let mut args: Vec<Json> = Vec::new();
+        for p in &old_decl.params {
+            args.push(cx.get(&p.name).cloned().unwrap_or(Json::Null));
+        }
+        out.counterexample_args = args;
+        out.counterexample = Some(cx);
+    } else if status == "proved" && out.unsupported > 0 {
+        out.status = "unsupported".to_string();
+    }
+    out
+}
+
 pub fn proven_results(prog: &Prog) -> Vec<ProveEntry> {
     if !smt::solver_available() {
         return Vec::new();
@@ -2521,7 +2786,8 @@ pub fn prove_program(prog: &Prog, only_marked: bool) -> Vec<ProveEntry> {
             decl.attrs.iter().map(|a| (a.name.as_str(), a)).collect();
         let is_verify = attrs.contains_key("verify");
         let is_total = attrs.contains_key("total");
-        if only_marked && !is_verify && !is_total {
+        let is_equiv = attrs.contains_key("equiv");
+        if only_marked && !is_verify && !is_total && !is_equiv {
             continue;
         }
         let mut issues: Vec<String> = Vec::new();
@@ -2594,6 +2860,47 @@ pub fn prove_program(prog: &Prog, only_marked: bool) -> Vec<ProveEntry> {
             }
         } else if !issues.is_empty() {
             entry.status = "failed".to_string();
+        }
+        if is_equiv {
+            let mod_name = qname.split("::").next().unwrap_or("");
+            let ref_q = equiv_ref_qname(mod_name, &decl);
+            let bv_eq = is_verify
+                && attrs
+                    .get("verify")
+                    .map(|a| a.args.iter().any(|x| x == "bv"))
+                    .unwrap_or(false);
+            let eq = match &ref_q {
+                Some(rq) => prove_equiv(prog, &qname, rq, bv_eq),
+                None => EquivOutcome {
+                    old: qname.clone(),
+                    new: None,
+                    status: "unsupported".to_string(),
+                    counterexample: None,
+                    counterexample_args: Vec::new(),
+                    unsupported: 0,
+                },
+            };
+            entry.unsupported += eq.unsupported;
+            let status_eq = eq.status.clone();
+            entry.detail.push(OblResult {
+                kind: "equiv".to_string(),
+                line: decl.span.line as i64,
+                msg: format!(
+                    "equivalent to {}",
+                    ref_q.as_deref().unwrap_or("None")
+                ),
+                status: eq.status.clone(),
+                fix: None,
+                counterexample: eq.counterexample.clone(),
+            });
+            entry.obligations = entry.detail.len();
+            if entry.status != "failed" {
+                let mut agg = aggregate(&entry.detail, entry.unsupported).to_string();
+                if agg == "proved" && status_eq == "unsupported" {
+                    agg = "unsupported".to_string();
+                }
+                entry.status = agg;
+            }
         }
         results.push(entry);
     }

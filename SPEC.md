@@ -235,8 +235,8 @@ extern fn db_open(path: str, out: Ptr) -> i32 !Unsafe
 | Tier | Trigger | Engine | Cost target |
 |---|---|---|---|
 | 0 | `rift check` | HM inference + interval/length lattice + effect/taint flow + `~T`/`own` rules | linear, no solver |
-| 1 | `rift test` | `prop` fuzzing from signatures + req filtering + delta-shrinking; `verify` bounded exploration over seeded trajectories; contract enforcement at every call boundary | bounded iterations |
-| 2 | `rift check --prove` | `@verify` (QF_LIA) / `@verify(bv)` (QF_BV, exact 64-bit) -> SMT-LIB2 via z3/bitwuzla/cvc5 binary or the `z3` Python package; `@total(dec x)` = termination (direct self-calls decrease `x`, whiles decrease `x` or raise a counter to its bound; `E221`) + panic-freedom on the modelled subset | opt-in only |
+| 1 | `rift test` | `prop` fuzzing from signatures + req filtering + delta-shrinking; `verify` bounded exploration over seeded trajectories; contract enforcement at every call boundary; `equiv` differential fuzzing (old vs new fn on identical seeded machines, req-filtered inputs, shrunk counterexamples) | bounded iterations |
+| 2 | `rift check --prove` | `@verify` (QF_LIA) / `@verify(bv)` (QF_BV, exact 64-bit) -> SMT-LIB2 via z3/bitwuzla/cvc5 binary or the `z3` Python package; `@total(dec x)` = termination (direct self-calls decrease `x`, whiles decrease `x` or raise a counter to its bound; `E221`) + panic-freedom on the modelled subset; `@equiv(ref)` = value-equivalence to `ref` over shared inputs (both bodies symbolically executed over the same params; `sat` refutes with a counterexample that must reproduce under the interpreter) | opt-in only |
 
 Contracts are enforced at runtime on every call boundary when
 contracts are enabled (`run`/`test`/`mcp`): violated `req` is `E171`,
@@ -259,6 +259,16 @@ counterexample model (params and `<param>_len`), `unknown` yields
 `E232` — never a silent pass. Constructs outside the modelled subset
 (loop bodies, user calls, struct fields) count as `unsupported` and
 downgrade the fn status instead of being dropped.
+
+`@equiv(ref)` on a fn declares it equivalent to `ref` (same module, or
+`mod::fn`); the checker requires the target to exist with matching
+arity and concrete parameter types (`E186` / `E187` otherwise).
+`rift check --prove` discharges it as a Tier-2 obligation alongside
+`@verify`. `rift equiv old new [--prove]` (CLI exit 0/1/2 =
+equivalent-or-proved / divergent-or-refuted / unresolved-error) and
+the `rift_equiv` tool run first-class equivalence: Tier-2 proof when
+`--prove` is set (falling back to fuzz when the modelled subset
+cannot decide), else Tier-1 differential fuzzing.
 
 ## 7. Errors and the agent protocol
 
@@ -290,6 +300,7 @@ patch|record|replay|mcp|spec|eval|migrate|import-py|import-ts`.
   or `replay` it fails loudly with `E095` — threaded execution opts
   out of deterministic replay by design.
 - `test [file] [filter] [--iterations=N]` — `test`/`prop`/`verify`.
+- `equiv <old> <new> [--all] [--prove] [--fuel=N] [--iterations=N] [--seed=N]` — differential equivalence of two fns (or, with `--all`, every `@equiv` pair in the program): Tier-1 fuzz feeds identical req-valid inputs to fresh identical seeded machines and greedily shrinks any divergence (value, trap code, or captured output); `--prove` first tries the Tier-2 SMT proof and only believes a refutation that reproduces under the interpreter. Exit 0 = equivalent/proved, 1 = divergent/refuted, 2 = unresolved (unsupported / solver-missing) or error; `--agent` emits one JSON object.
 - `bindgen <header.h> [-o OUT]` — generate `extern fn` declarations
   from simple C prototypes (unsupported constructs → TODO comments).
 - `build [--release] [--wasm] [-o OUT] [--threaded] [--link-obj=FILE]... [--link=LIB]...`
@@ -321,7 +332,7 @@ patch|record|replay|mcp|spec|eval|migrate|import-py|import-ts`.
   written only when clean, else NDJSON diagnostics;
   `verify_mode="test"|"prove"` folds test/SMT verification into the
   patch call; `include_slice` attaches the symbol slice to failures),
-  `rift_check`, `rift_test`, `rift_impact` (reverse call graph:
+  `rift_tx` (atomic multi-symbol transaction: every patch applied in memory, the WHOLE program Tier-0 checked together so signature changes + caller updates land or fail as one, files written only when verification passes — on any failure nothing is written and the store rolls back (`rolled_back:true`); `verify_mode="test"` runs the suites in memory before writing, `"prove"` Tier-2-checks patched symbols, `lock_spec` refuses locked-header changes with `E092`), `rift_equiv` (differential equivalence of two fns: Tier-1 fuzz plus optional Tier-2 `prove`; shrunk counterexamples with old/new outcomes), `rift_check`, `rift_test`, `rift_impact` (reverse call graph:
   direct/transitive dependents + affected tests). Any MCP-capable
   agent harness gets map/slice context budgeting and verified edits
   without shelling out. `rift map`/`rift impact` CLI mirror the tools.
@@ -370,6 +381,7 @@ All three backends (interpreter, native, WASI) agree exactly:
   unary `-` of `INT64_MIN`, and `INT64_MIN / -1` trap `E152`.
   Division/modulo by zero traps `E152`. Division truncates toward
   zero; `%` takes the dividend's sign.
+- Function calls and struct construction are arity-checked at Tier-0 (`E128` on too few / too many arguments) on every backend.
 - Call depth is bounded at 1000 nested calls (`E163`); unbounded
   recursion traps instead of crashing the host.
 - Runtime traps print to stderr as `ERROR <code> <msg> (at <sym>)`
@@ -429,3 +441,4 @@ backend and asserts byte-identical stdout and trap lines.
 7. `rift build` (default) produces a native ELF via gcc; `--zipapp`
    produces a self-contained interpreter executable (Python runtime
    bundled by the zipapp format) for instant distribution.
+8. **Equivalence checking** (`@equiv`, `rift equiv`, `rift_equiv`): Tier-1 fuzz is bounded (`--iterations`, default 200), so `equivalent` is strong evidence, not a proof — only `tier2="proved"` is a proof. Tier-2 covers the same modelled symexec subset as `@verify`: calls between the two fns, division, and other unmodelled constructs yield `unsupported` (with `--prove`, the verdict then falls back to fuzz). A Tier-2 `refuted` counterexample is believed only after it reproduces under the interpreter with both fns' `req`s satisfied.

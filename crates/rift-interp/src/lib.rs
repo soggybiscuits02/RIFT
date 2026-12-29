@@ -8,6 +8,7 @@
 //! generator-based engine frame for frame.
 
 pub mod contracts;
+pub mod equiv;
 pub mod fuzz;
 pub mod machine;
 pub mod mutate;

@@ -966,6 +966,107 @@ def cmd_test(args):
     return 0 if passed == total else 1
 
 
+def _equiv_human(p):
+    old, new = p["old"], p["new"]
+    st = p["status"]
+    if st == "proved":
+        return f"proved {old} == {new} [tier2]"
+    if st == "equivalent":
+        return (f"equivalent {old} == {new} "
+                f"[fuzz {p['iterations']} trials, {p['skipped']} skipped]")
+    if st in ("divergent", "refuted"):
+        cx = ", ".join(p["counterexample"] or [])
+        head = (f"DIVERGENT {old} != {new}" if st == "divergent"
+                else f"REFUTED {old} != {new}")
+        return "\n".join([f"{head} at ({cx})",
+                           f"  old: {p['old_outcome']}",
+                           f"  new: {p['new_outcome']}"])
+    return f"error {old} == {new}: {p.get('error', 'unknown equiv failure')}"
+
+
+def cmd_equiv(args):
+    """`rift equiv <target> <old> <new> [--all] [--prove]`: Tier-1
+    differential fuzz (default) and/or Tier-2 Z3 proof that two fns
+    agree on every input satisfying both reqs. Exit 0 equivalent /
+    proved, 1 divergent / refuted, 2 unresolved pair or error."""
+    agent = agent_on(args)
+    loaded = _load_or_report(args.target, agent)
+    if loaded is None:
+        return 2
+    prog, checker, files, root, diags, filemap = loaded
+    if diags:
+        emit_diags(diags, filemap, agent)
+        return 2
+    from .equiv import resolve_qname, run_equiv
+    from .interp import Machine
+    from .rir import lower_program
+    from .runtime import Ctx
+    iterations = getattr(args, "iterations", 200) or 200
+    seed = getattr(args, "seed", 0) or 0
+    pairs = []
+    if getattr(args, "all", False):
+        for mod in sorted(prog.modules):
+            for it in prog.modules[mod].items:
+                if type(it).__name__ != "FnDef":
+                    continue
+                for a in it.attrs:
+                    if a.name == "equiv":
+                        if len(a.args) == 1:
+                            ref = a.args[0]
+                        elif len(a.args) == 2:
+                            ref = f"{a.args[0]}::{a.args[1]}"
+                        else:
+                            ref = None
+                        if ref:
+                            rq = ref if "::" in ref else f"{mod}::{ref}"
+                            pairs.append((f"{mod}::{it.name}", rq))
+                        break
+    else:
+        old_q = resolve_qname(prog, getattr(args, "old", "") or "")
+        new_q = resolve_qname(prog, getattr(args, "new", "") or "")
+        if old_q is None or new_q is None:
+            bad = (getattr(args, "old", "") if old_q is None
+                   else getattr(args, "new", ""))
+            if agent:
+                print(json.dumps({"status": "error",
+                                  "error": f"equiv target '{bad}' not found"},
+                                 separators=(",", ":")))
+            else:
+                eprint(f"error: equiv target '{bad}' not found")
+            return 2
+        pairs = [(old_q, new_q)]
+    if not pairs:
+        if agent:
+            print(json.dumps({"status": "error",
+                              "error": "no @equiv pairs found"},
+                             separators=(",", ":")))
+        else:
+            eprint("error: no @equiv pairs found (use --all or pass <old> <new>)")
+        return 2
+    fns = lower_program(prog, checker)
+    fuel = parse_int_reward(getattr(args, "fuel", None)) or 10_000_000
+
+    def make_machine(s):
+        ctx = Ctx(fuel=fuel, seed=int(s), deterministic=True,
+                  fs_root=os.getcwd(), net_allowed=False)
+        return Machine(prog, fns, ctx, enforce_contracts=True)
+
+    worst = 0
+    for old_q, new_q in pairs:
+        payload = run_equiv(make_machine, prog, old_q, new_q,
+                            prove=bool(getattr(args, "prove", False)),
+                            iterations=iterations, seed=seed)
+        if agent:
+            print(json.dumps(payload, separators=(",", ":")))
+        else:
+            print(_equiv_human(payload))
+        if payload["status"] in ("divergent", "refuted"):
+            worst = max(worst, 1)
+        elif payload["status"] == "error":
+            worst = max(worst, 2)
+    return worst
+
+
 def cmd_fmt(args):
     agent = agent_on(args)
     targets = args.files or ["."]
@@ -1171,7 +1272,7 @@ def cmd_build(args):
     if marked:
         from .prove import proven_results
         for r in proven_results(prog):
-            if r["status"] == "proved":
+            if r["status"] == "proved" and r["symbol"] in marked:
                 proven.add(r["symbol"])
             if r.get("total") == "proved":
                 total_fns.add(r["symbol"])
@@ -1432,6 +1533,7 @@ def build_parser():
     sp.add_argument("target", nargs="?"); sp.add_argument("filter", nargs="?")
     sp.add_argument("--fuel"); sp.add_argument("--iterations", type=int, default=200)
     sp.set_defaults(fn=cmd_test)
+    sp = sub.add_parser("equiv", parents=[common]); sp.add_argument("target", nargs="?"); sp.add_argument("old", nargs="?"); sp.add_argument("new", nargs="?"); sp.add_argument("--all", action="store_true", help="verify every @equiv pair in the program"); sp.add_argument("--prove", action="store_true", help="Tier-2 Z3 proof first (fuzz fallback)"); sp.add_argument("--fuel"); sp.add_argument("--iterations", type=int, default=200); sp.add_argument("--seed", type=int, default=0); sp.set_defaults(fn=cmd_equiv)
     sp = sub.add_parser("build", parents=[common])
     sp.add_argument("target", nargs="?"); sp.add_argument("-o", "--out")
     sp.add_argument("--release", action="store_true", help="release profile: -O3, no fuel/depth metering; Tier-2-proved fns also skip overflow/div checks"); sp.add_argument("--wasm", action="store_true")

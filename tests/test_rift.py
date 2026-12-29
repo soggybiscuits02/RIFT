@@ -19,6 +19,7 @@ from rift.runtime import Ctx, RiftTrap
 from rift.types import prepare_program
 
 LAUNCHER = os.path.join(ROOT, "rift")
+RIFTD_BIN = os.path.join(ROOT, "target", "release", "riftd")
 
 
 def compile_src(src, module="main"):
@@ -1077,6 +1078,460 @@ verify "async increments compose":
             self.assertIn("E170", r2.stderr)
 
 
+
+def _equiv_machine(src):
+    prog, chk, diags = compile_src(src)
+    assert not diags, [d.id for d in diags]
+    fns = lower_program(prog, chk)
+
+    def make_machine(seed):
+        return Machine(prog, fns, Ctx(fuel=1_000_000, seed=seed,
+                                      deterministic=True),
+                       enforce_contracts=True)
+    return make_machine, prog
+
+
+class TestEquiv(unittest.TestCase):
+    def test_fuzz_divergent_shrunk(self):
+        from rift.equiv import run_equiv_fuzz
+        mm, prog = _equiv_machine('''
+fn pos_or_zero(x: i64) -> i64:
+  if x > 5:
+    ret 1
+  ret 0
+
+fn always_zero(x: i64) -> i64:
+  ret 0
+''')
+        r = run_equiv_fuzz(mm, prog, "main::pos_or_zero",
+                           "main::always_zero", iterations=200, seed=0)
+        self.assertEqual(r["status"], "divergent")
+        self.assertEqual(r["counterexample"], ["6"])
+        self.assertEqual(r["old_outcome"], "1")
+        self.assertEqual(r["new_outcome"], "0")
+
+    def test_fuzz_trap_divergence(self):
+        from rift.equiv import run_equiv_fuzz
+        mm, prog = _equiv_machine('''
+fn raw_div(x: i64) -> i64:
+  ret 10 / x
+
+fn safe_div(x: i64) -> i64:
+  if x == 0:
+    ret 0
+  ret 10 / x
+''')
+        r = run_equiv_fuzz(mm, prog, "main::raw_div", "main::safe_div",
+                           iterations=200, seed=0)
+        self.assertEqual(r["status"], "divergent")
+        self.assertEqual(r["counterexample"], ["0"])
+        self.assertTrue(r["old_outcome"].startswith("trap E152"))
+        self.assertEqual(r["new_outcome"], "0")
+
+    def test_fuzz_req_domain_equivalent(self):
+        from rift.equiv import run_equiv_fuzz
+        mm, prog = _equiv_machine('''
+fn f(x: i64) -> i64:
+  req x > 0
+  ret x * 2
+
+fn g(x: i64) -> i64:
+  req x > 0
+  if x <= 0:
+    ret -1
+  ret x + x
+''')
+        r = run_equiv_fuzz(mm, prog, "main::f", "main::g",
+                           iterations=200, seed=0)
+        self.assertEqual(r["status"], "equivalent")
+        self.assertGreaterEqual(r["skipped"], 1)
+
+    def test_tier2_proved(self):
+        from rift.equiv import run_equiv
+        from rift.prove import solver_available
+        if not solver_available():
+            self.skipTest("no SMT solver")
+        mm, prog = _equiv_machine('''
+fn inc_v1(x: i64) -> i64:
+  ret x + 1
+
+fn inc_v2(x: i64) -> i64:
+  ret 1 + x
+''')
+        r = run_equiv(mm, prog, "main::inc_v1", "main::inc_v2", prove=True)
+        self.assertEqual(r["status"], "proved")
+        self.assertEqual(r["tier2"], "proved")
+        self.assertTrue(r["ok"] if "ok" in r else True)
+
+    def test_tier2_refuted_shrunk(self):
+        from rift.equiv import run_equiv
+        from rift.prove import solver_available
+        if not solver_available():
+            self.skipTest("no SMT solver")
+        mm, prog = _equiv_machine('''
+fn inc_v1(x: i64) -> i64:
+  ret x + 1
+
+fn inc_bad(x: i64) -> i64:
+  ret x + 2
+''')
+        r = run_equiv(mm, prog, "main::inc_v1", "main::inc_bad", prove=True)
+        self.assertEqual(r["status"], "refuted")
+        self.assertEqual(r["tier2"], "refuted")
+        self.assertEqual(r["counterexample"], ["0"])
+
+    def test_tier2_unsupported_falls_back_to_fuzz(self):
+        from rift.equiv import run_equiv
+        from rift.prove import solver_available
+        if not solver_available():
+            self.skipTest("no SMT solver")
+        mm, prog = _equiv_machine('''
+fn wrap_v1(x: i64) -> [i64]:
+  ret [x]
+
+fn wrap_v2(x: i64) -> [i64]:
+  ret [x + 0]
+''')
+        r = run_equiv(mm, prog, "main::wrap_v1", "main::wrap_v2", prove=True)
+        self.assertEqual(r["tier2"], "unsupported")
+        self.assertEqual(r["status"], "equivalent")
+
+    def test_equiv_attr_unknown_target_e186(self):
+        codes, _ = TestChecker().codes('''
+@equiv(nope)
+fn f(x: i64) -> i64:
+  ret x
+''')
+        self.assertEqual(codes, ["E186"])
+
+    def test_equiv_attr_arity_mismatch_e187(self):
+        codes, _ = TestChecker().codes('''
+fn g(x: i64, y: i64) -> i64:
+  ret x + y
+
+@equiv(g)
+fn f(x: i64) -> i64:
+  ret x
+''')
+        self.assertEqual(codes, ["E187"])
+
+    def test_equiv_attr_self_e187(self):
+        codes, _ = TestChecker().codes('''
+@equiv(f)
+fn f(x: i64) -> i64:
+  ret x
+''')
+        self.assertEqual(codes, ["E187"])
+
+    def test_equiv_attr_ok(self):
+        codes, _ = TestChecker().codes('''
+fn g(x: i64) -> i64:
+  ret x + 1
+
+@equiv(g)
+fn f(x: i64) -> i64:
+  ret 1 + x
+''')
+        self.assertEqual(codes, [])
+
+    def test_equiv_cli_agent(self):
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "main.rf"), "w") as fh:
+                fh.write("fn a(x: i64) -> i64:\n  ret x + 1\n\n"
+                         "fn b(x: i64) -> i64:\n  ret 1 + x\n")
+            import contextlib
+            import io
+            import types as _types
+            from rift.cli import cmd_equiv
+            ns = _types.SimpleNamespace(
+                target=d, old="a", new="b", all=False, prove=False,
+                fuel=None, iterations=50, seed=0, agent=True)
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = cmd_equiv(ns)
+            self.assertEqual(rc, 0)
+            obj = json.loads(buf.getvalue().strip().splitlines()[0])
+            self.assertEqual(obj["status"], "equivalent")
+            self.assertEqual(obj["old"], "main::a")
+
+
+class TestArity(unittest.TestCase):
+    def test_call_too_few_args_e128(self):
+        codes, _ = TestChecker().codes('''
+fn f(a: i64, b: i64) -> i64:
+  ret a + b
+
+fn main() !IO:
+  print(f(1))
+''')
+        self.assertEqual(codes, ["E128"])
+
+    def test_call_too_many_args_e128(self):
+        codes, _ = TestChecker().codes('''
+fn f(a: i64, b: i64) -> i64:
+  ret a + b
+
+fn main() !IO:
+  print(f(1, 2, 3))
+''')
+        self.assertEqual(codes, ["E128"])
+
+    def test_struct_ctor_arity_e128(self):
+        codes, _ = TestChecker().codes('''
+type P:
+  x: i64
+  y: i64
+
+fn main() !IO:
+  print(P(1))
+''')
+        self.assertEqual(codes, ["E128"])
+
+
+class TestTx(unittest.TestCase):
+    SRC = '''fn bonus(x: i64) -> i64:
+  ret x / 10
+
+fn total_v1(x: i64) -> i64:
+  ret x + bonus(x)
+
+fn main() !IO:
+  print(total_v1(100))
+
+test "total":
+  assert total_v1(100) == 110
+'''
+
+    def _setup(self, d, src=None):
+        p = os.path.join(d, "main.rf")
+        with open(p, "w") as fh:
+            fh.write(src or self.SRC)
+        return p
+
+    def test_tx_atomic_commit(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._setup(d)
+            from rift.devmcp import DevMcp
+            dev = DevMcp(d)
+            r = dev.call("rift_tx", {"target": d, "patches": [
+                {"symbol": "bonus",
+                 "replacement": "fn bonus(x: i64, rate: i64) -> i64:\n"
+                                "  ret x * rate / 100"},
+                {"symbol": "total_v1",
+                 "replacement": "fn total_v1(x: i64) -> i64:\n"
+                                "  ret x + bonus(x, 10)"}]})
+            self.assertTrue(r["ok"], r)
+            self.assertEqual(r["applied"], ["main::bonus", "main::total_v1"])
+            self.assertFalse(r["rolled_back"])
+            self.assertIn("rate", open(p).read())
+
+    def test_tx_rollback_on_cascade(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._setup(d)
+            before = open(p).read()
+            from rift.devmcp import DevMcp
+            dev = DevMcp(d)
+            r = dev.call("rift_tx", {"target": d, "patches": [
+                {"symbol": "bonus",
+                 "replacement": "fn bonus(x: i64, rate: i64) -> i64:\n"
+                                "  ret x * rate / 100"}]})
+            self.assertFalse(r["ok"], r)
+            self.assertTrue(r["rolled_back"])
+            self.assertEqual(r["applied"], [])
+            ids = [x.get("id") for x in r.get("diagnostics", [])]
+            self.assertIn("E128", ids)
+            self.assertEqual(open(p).read(), before)
+            m = dev.call("rift_map", {"target": d})
+            self.assertIn("fn bonus(x: i64)", str(m))
+
+    def test_tx_test_mode_rollback(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._setup(d)
+            before = open(p).read()
+            from rift.devmcp import DevMcp
+            dev = DevMcp(d)
+            r = dev.call("rift_tx", {"target": d, "verify_mode": "test",
+                                     "patches": [
+                {"symbol": "bonus",
+                 "replacement": "fn bonus(x: i64) -> i64:\n  ret x / 5"}]})
+            self.assertFalse(r["ok"], r)
+            self.assertTrue(r["rolled_back"])
+            self.assertFalse(r["test"]["ok"])
+            self.assertEqual(open(p).read(), before)
+
+    def test_tx_lock_spec_blocks_weakening(self):
+        with tempfile.TemporaryDirectory() as d:
+            src = '''@verify
+fn clamped(x: i64) -> i64:
+  req x >= 0
+  ens res >= 0
+  ret x
+
+fn main() !IO:
+  print(clamped(3))
+'''
+            p = self._setup(d, src)
+            before = open(p).read()
+            from rift.cli import _spec_lock_diags, load_program
+            prog, _c, _f, _r, _dg, _fm = load_program(d)
+            _spec_lock_diags(prog, d)  # create .rift-spec.lock
+            from rift.devmcp import DevMcp
+            dev = DevMcp(d)
+            r = dev.call("rift_tx", {"target": d, "lock_spec": True,
+                                     "patches": [
+                {"symbol": "clamped",
+                 "replacement": "@verify\nfn clamped(x: i64) -> i64:\n"
+                                "  req x >= 0\n  ens res >= -100\n  ret x"}]})
+            self.assertFalse(r["ok"], r)
+            self.assertTrue(r["rolled_back"])
+            ids = [x.get("id") for x in r.get("diagnostics", [])]
+            self.assertIn("E092", ids)
+            self.assertEqual(open(p).read(), before)
+
+    def test_tx_rejects_empty_and_duplicate(self):
+        with tempfile.TemporaryDirectory() as d:
+            self._setup(d)
+            from rift.devmcp import DevMcp
+            dev = DevMcp(d)
+            r = dev.call("rift_tx", {"target": d, "patches": []})
+            self.assertFalse(r["ok"])
+            r = dev.call("rift_tx", {"target": d, "patches": [
+                {"symbol": "bonus", "replacement": "fn bonus(x: i64) -> i64:\n  ret x"},
+                {"symbol": "bonus", "replacement": "fn bonus(x: i64) -> i64:\n  ret x"}]})
+            self.assertFalse(r["ok"])
+            self.assertIn("duplicate", r.get("error", ""))
+
+    def test_tx_prove_mode_rollback(self):
+        from rift.prove import solver_available
+        if not solver_available():
+            self.skipTest("no SMT solver")
+        with tempfile.TemporaryDirectory() as d:
+            src = '''@verify(bv)
+fn sat_add(a: u64, b: u64) -> u64:
+  ens res >= a
+  ret a + b
+
+fn main() !IO:
+  print(sat_add(1, 2))
+'''
+            p = self._setup(d, src)
+            before = open(p).read()
+            from rift.devmcp import DevMcp
+            dev = DevMcp(d)
+            r = dev.call("rift_tx", {"target": d, "verify_mode": "prove",
+                                     "patches": [
+                {"symbol": "sat_add",
+                 "replacement": "@verify(bv)\nfn sat_add(a: u64, b: u64) -> u64:\n"
+                                "  ens res >= a\n  ret a - b"}]})
+            self.assertFalse(r["ok"], r)
+            self.assertTrue(r["rolled_back"])
+            self.assertEqual(open(p).read(), before)
+
+
+@unittest.skipUnless(os.path.exists(RIFTD_BIN), "rust riftd binary required")
+class TestRiftdTxEquiv(unittest.TestCase):
+    """Rust riftd parity for slice-9 tools (rift_tx / rift_equiv):
+    same payloads and statuses as the Python DevMcp."""
+
+    SRC = """\
+fn bonus(x: i64) -> i64:
+  ret x / 10
+
+fn total_v1(x: i64) -> i64:
+  ret x + bonus(x)
+
+fn main() !IO:
+  print(total_v1(100))
+
+test "total":
+  assert total_v1(100) == 110
+"""
+
+    def _daemon(self, d):
+        import socket
+        import time as _time
+        sock = os.path.join(d, "riftd.sock")
+        proc = subprocess.Popen([RIFTD_BIN, "daemon", sock, d],
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL)
+        self.addCleanup(lambda: (proc.terminate(), proc.wait()))
+        for _ in range(100):
+            if os.path.exists(sock):
+                break
+            _time.sleep(0.05)
+
+        def call(tool, args):
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.connect(sock)
+            s.sendall((json.dumps({"id": 1, "tool": tool,
+                                    "arguments": args}) + "\n").encode())
+            buf = b""
+            while not buf.endswith(b"\n"):
+                chunk = s.recv(65536)
+                if not chunk:
+                    break
+                buf += chunk
+            s.close()
+            return json.loads(buf)["result"]
+
+        return call
+
+    def _proj(self, d, src=None):
+        with open(os.path.join(d, "main.rf"), "w") as fh:
+            fh.write(src if src is not None else self.SRC)
+
+    def test_equiv_divergent_and_equivalent(self):
+        with tempfile.TemporaryDirectory() as d:
+            self._proj(d)
+            call = self._daemon(d)
+            r = call("rift_equiv", {"target": d, "old": "bonus",
+                                     "new": "total_v1", "iterations": 50})
+            self.assertEqual(r["status"], "divergent", r)
+            self.assertEqual(r["counterexample"], ["1"])
+            self.assertFalse(r["ok"])
+            r = call("rift_equiv", {"target": d, "old": "bonus",
+                                     "new": "bonus", "iterations": 30})
+            self.assertEqual(r["status"], "equivalent", r)
+            self.assertTrue(r["ok"])
+
+    def test_equiv_prove_refuted(self):
+        from rift.prove import solver_available
+        if not solver_available():
+            self.skipTest("z3 solver unavailable")
+        src = (self.SRC.replace("ret x / 10", "ret x + 1")
+               .replace("ret x + bonus(x)", "ret x + 2"))
+        with tempfile.TemporaryDirectory() as d:
+            self._proj(d, src)
+            call = self._daemon(d)
+            r = call("rift_equiv", {"target": d, "old": "bonus",
+                                     "new": "total_v1", "prove": True})
+            if r.get("tier2") == "solver-missing":
+                self.skipTest("rust riftd cannot locate libz3")
+            self.assertEqual(r["status"], "refuted", r)
+            self.assertEqual(r["tier2"], "refuted")
+            self.assertEqual(r["counterexample"], ["0"])
+
+    def test_tx_commit_and_cascade_rollback(self):
+        with tempfile.TemporaryDirectory() as d:
+            self._proj(d)
+            path = os.path.join(d, "main.rf")
+            call = self._daemon(d)
+            r = call("rift_tx", {"target": d, "patches": [
+                {"symbol": "bonus",
+                 "replacement": "fn bonus(x: i64) -> i64:\n  ret x / 10 + 0\n"}]})
+            self.assertTrue(r["ok"], r)
+            self.assertEqual(r["applied"], ["main::bonus"])
+            self.assertIn("+ 0", open(path).read())
+            before = open(path).read()
+            r = call("rift_tx", {"target": d, "patches": [
+                {"symbol": "bonus",
+                 "replacement": "fn bonus(x: i64, y: i64) -> i64:\n  ret x / 10 + y\n"}]})
+            self.assertFalse(r["ok"], r)
+            self.assertTrue(r["rolled_back"])
+            self.assertIn("E128", [x["id"] for x in r["diagnostics"]])
+            self.assertEqual(open(path).read(), before)
+
+
 class TestDevMcp(unittest.TestCase):
     """rift dev-mcp: coding tools over MCP stdio for any agent harness."""
 
@@ -1118,7 +1573,8 @@ test "add works":
                              "method": "tools/list"})["result"]["tools"]
                 self.assertEqual([t["name"] for t in tools],
                                  ["rift_map", "rift_impact", "rift_slice",
-                                  "rift_patch", "rift_check", "rift_mutate",
+                                  "rift_patch", "rift_tx", "rift_equiv",
+                                  "rift_check", "rift_mutate",
                                   "rift_test"])
                 r = call("rift_map", {}, 3)
                 self.assertIn("fn add(a: u64, b: u64)", r["content"][0]["text"])

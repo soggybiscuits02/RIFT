@@ -297,6 +297,13 @@ struct LibZ3 {
     get_numeral_int64: unsafe extern "C" fn(Z3Context, Z3Ast, *mut i64) -> i32,
     get_numeral_string: unsafe extern "C" fn(Z3Context, Z3Ast) -> Z3String,
     get_bool_value: unsafe extern "C" fn(Z3Context, Z3Ast) -> i32,
+    model_eval:
+        unsafe extern "C" fn(Z3Context, Z3Model, Z3Ast, i32, *mut Z3Ast) -> i32,
+    get_ast_kind: unsafe extern "C" fn(Z3Context, Z3Ast) -> i32,
+    get_app_decl: unsafe extern "C" fn(Z3Context, Z3Ast) -> Z3FuncDecl,
+    get_decl_kind: unsafe extern "C" fn(Z3Context, Z3FuncDecl) -> i32,
+    get_app_num_args: unsafe extern "C" fn(Z3Context, Z3Ast) -> u32,
+    get_app_arg: unsafe extern "C" fn(Z3Context, Z3Ast, u32) -> Z3Ast,
 }
 
 fn sym(handle: *mut c_void, name: &str) -> *mut c_void {
@@ -450,6 +457,36 @@ fn load_lib(path: &str) -> Option<LibZ3> {
             handle,
             "Z3_get_bool_value",
             unsafe extern "C" fn(Z3Context, Z3Ast) -> i32
+        ),
+        model_eval: fnsym!(
+            handle,
+            "Z3_model_eval",
+            unsafe extern "C" fn(Z3Context, Z3Model, Z3Ast, i32, *mut Z3Ast) -> i32
+        ),
+        get_ast_kind: fnsym!(
+            handle,
+            "Z3_get_ast_kind",
+            unsafe extern "C" fn(Z3Context, Z3Ast) -> i32
+        ),
+        get_app_decl: fnsym!(
+            handle,
+            "Z3_get_app_decl",
+            unsafe extern "C" fn(Z3Context, Z3Ast) -> Z3FuncDecl
+        ),
+        get_decl_kind: fnsym!(
+            handle,
+            "Z3_get_decl_kind",
+            unsafe extern "C" fn(Z3Context, Z3FuncDecl) -> i32
+        ),
+        get_app_num_args: fnsym!(
+            handle,
+            "Z3_get_app_num_args",
+            unsafe extern "C" fn(Z3Context, Z3Ast) -> u32
+        ),
+        get_app_arg: fnsym!(
+            handle,
+            "Z3_get_app_arg",
+            unsafe extern "C" fn(Z3Context, Z3Ast, u32) -> Z3Ast
         ),
     })
 }
@@ -680,6 +717,85 @@ fn solve_query_z3_package(lib_path: &str, text: &str, timeout_ms: i64) -> (Strin
                             model.insert(name, 1);
                         } else if bv == -1 {
                             model.insert(name, 0);
+                        }
+                    }
+                }
+            }
+        }
+        if !model_ast.is_null() {
+            // Harvest consts from the assertions and complete any
+            // the model left unassigned (unconstrained vars have
+            // no const interp); mirrors the Python z3-module path.
+            fn harvest(
+                lib: &LibZ3,
+                ctx: Z3Context,
+                ast: Z3Ast,
+                out: &mut Vec<(String, Z3Ast)>,
+            ) {
+                unsafe {
+                    if ast.is_null() || (lib.get_ast_kind)(ctx, ast) != 1 {
+                        return;
+                    }
+                    let decl = (lib.get_app_decl)(ctx, ast);
+                    // NOTE: do not gate on Z3_get_decl_kind == 0:
+                    // recent libz3 renumbered Z3_OP_UNINTERPRETED
+                    // (49167 in z3 4.15). A 0-arg app that is not
+                    // true/false is a declared const.
+                    if !decl.is_null() && (lib.get_app_num_args)(ctx, ast) == 0
+                    {
+                        let sym = (lib.get_decl_name)(ctx, decl);
+                        let np = (lib.get_symbol_string)(ctx, sym);
+                        if !np.is_null() {
+                            let name = std::ffi::CStr::from_ptr(np)
+                                .to_string_lossy()
+                                .into_owned();
+                            if name != "true" && name != "false"
+                                && !out.iter().any(|(n, _)| n == &name)
+                            {
+                                out.push((name, ast));
+                            }
+                            return;
+                        }
+                    }
+                    let n = (lib.get_app_num_args)(ctx, ast);
+                    for i in 0..n {
+                        let child = (lib.get_app_arg)(ctx, ast, i);
+                        harvest(lib, ctx, child, out);
+                    }
+                }
+            }
+            let mut consts: Vec<(String, Z3Ast)> = Vec::new();
+            let nv = (lib.ast_vector_size)(ctx, vec);
+            for i in 0..nv {
+                let a = (lib.ast_vector_get)(ctx, vec, i);
+                harvest(&lib, ctx, a, &mut consts);
+            }
+            for (name, ast) in &consts {
+                if model.contains_key(name) {
+                    continue;
+                }
+                let mut val: Z3Ast = std::ptr::null_mut();
+                if (lib.model_eval)(ctx, model_ast, *ast, 1, &mut val) != 0
+                    && !val.is_null()
+                {
+                    let sort = (lib.get_sort)(ctx, val);
+                    let kind = (lib.get_sort_kind)(ctx, sort);
+                    if kind == Z3_BV_SORT {
+                        let mut u: u64 = 0;
+                        if (lib.get_numeral_uint64)(ctx, val, &mut u) != 0 {
+                            model.insert(name.clone(), u as i128);
+                        }
+                    } else if kind == Z3_INT_SORT {
+                        let mut v: i64 = 0;
+                        if (lib.get_numeral_int64)(ctx, val, &mut v) != 0 {
+                            model.insert(name.clone(), v as i128);
+                        }
+                    } else if kind == Z3_BOOL_SORT {
+                        let bv = (lib.get_bool_value)(ctx, val);
+                        if bv == 1 {
+                            model.insert(name.clone(), 1);
+                        } else if bv == -1 {
+                            model.insert(name.clone(), 0);
                         }
                     }
                 }
