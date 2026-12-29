@@ -404,6 +404,7 @@ pub fn firewall_diags(dir: &Path, prog: &Prog) -> Vec<Diagnostic> {
                                     need: "pure (no effects)".to_string(),
                                     fix_ins: None,
                                     fix_at: None,
+                                    candidates: Vec::new(),
                                 });
                             }
                         }
@@ -431,6 +432,7 @@ pub fn firewall_diags(dir: &Path, prog: &Prog) -> Vec<Diagnostic> {
                                     need: sorted.join(","),
                                     fix_ins: None,
                                     fix_at: None,
+                                    candidates: Vec::new(),
                                 });
                             }
                         }
@@ -455,6 +457,7 @@ pub fn firewall_diags(dir: &Path, prog: &Prog) -> Vec<Diagnostic> {
                                 need: "@verify or @total".to_string(),
                                 fix_ins: None,
                                 fix_at: None,
+                                candidates: Vec::new(),
                             });
                         }
                     }
@@ -548,6 +551,7 @@ pub fn spec_lock_diags(prog: &Prog, dir: &Path) -> Vec<Diagnostic> {
                     need: h.clone(),
                     fix_ins: None,
                     fix_at: None,
+                    candidates: Vec::new(),
                 });
             }
         }
@@ -572,6 +576,7 @@ pub fn spec_lock_diags(prog: &Prog, dir: &Path) -> Vec<Diagnostic> {
             need: "restore spec".to_string(),
             fix_ins: None,
             fix_at: None,
+            candidates: Vec::new(),
         });
     }
     out

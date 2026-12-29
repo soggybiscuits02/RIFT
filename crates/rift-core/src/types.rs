@@ -454,6 +454,21 @@ impl Checker {
         fix_ins: Option<String>,
         fix_at: Option<i64>,
     ) {
+        self.diag_cands(id, sym, span, msg, have, need, fix_ins, fix_at, Vec::new());
+    }
+
+    pub fn diag_cands(
+        &mut self,
+        id: &str,
+        sym: &str,
+        span: Span,
+        msg: String,
+        have: &str,
+        need: &str,
+        fix_ins: Option<String>,
+        fix_at: Option<i64>,
+        candidates: Vec<String>,
+    ) {
         self.diags.push(Diagnostic {
             id: id.to_string(),
             sym: sym.to_string(),
@@ -463,7 +478,97 @@ impl Checker {
             need: need.to_string(),
             fix_ins,
             fix_at,
+            candidates,
         });
+    }
+
+    /// Did-you-mean names for E104: defined fn short names, current
+    /// module first, deduped, capped.
+    fn fn_candidates(&self, module: Option<&str>) -> Vec<String> {
+        let cur = module
+            .map(|m| m.to_string())
+            .unwrap_or_else(|| self.cur_sym.split("::").next().unwrap_or("").to_string());
+        let mut qs: Vec<&String> = self.prog.fns.keys().collect();
+        qs.sort_by(|a, b| {
+            let ka = (a.split("::").next().unwrap_or("") != cur, a.as_str());
+            let kb = (b.split("::").next().unwrap_or("") != cur, b.as_str());
+            ka.cmp(&kb)
+        });
+        let mut names: Vec<String> = Vec::new();
+        for q in qs {
+            let (mod_name, short) = match q.rsplit_once("::") {
+                Some((m, s)) => (m, s),
+                None => (q.as_str(), q.as_str()),
+            };
+            if module.is_some() && Some(mod_name) != module {
+                continue;
+            }
+            if !names.iter().any(|n| n == short) {
+                names.push(short.to_string());
+            }
+            if names.len() >= 64 {
+                break;
+            }
+        }
+        names
+    }
+
+    fn dotted_candidates(&self, dotted: &str) -> Vec<String> {
+        if let Some((prefix, _)) = dotted.split_once('.') {
+            if self.prog.modules.iter().any(|(m, _)| m == prefix) {
+                return self.fn_candidates(Some(prefix));
+            }
+            let pat = format!("std::{}.", prefix);
+            let mut std: Vec<String> = self
+                .prog
+                .fns
+                .keys()
+                .filter(|q| q.starts_with(&pat))
+                .map(|q| {
+                    q.rsplit_once("::")
+                        .map(|(_, s)| s.to_string())
+                        .unwrap_or_else(|| q.clone())
+                })
+                .collect();
+            if !std.is_empty() {
+                std.sort();
+                std.dedup();
+                return std;
+            }
+        }
+        self.fn_candidates(None)
+    }
+
+    /// Valid method names on a closed user type (struct/enum).
+    fn method_candidates(&self, ot: &Ty) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for (q, sig) in &self.prog.fns {
+            if let Some(p0) = sig.params.first() {
+                if self.resolve(&p0.1) == *ot {
+                    out.push(q.rsplit("::").next().unwrap_or(q).to_string());
+                }
+            }
+        }
+        let tname = match ot {
+            Ty::Struct(n) => Some(n.clone()),
+            Ty::Enum(n, _) if n != "inline" => Some(n.clone()),
+            _ => None,
+        };
+        if let Some(tn) = &tname {
+            for (m, _) in DERIVE_METHOD_SUFFIX {
+                if DERIVE_STATIC_METHODS.contains(&m) {
+                    continue;
+                }
+                if self.derive_sig(tn, m).is_some()
+                    && !out.iter().any(|x| x == m)
+                {
+                    out.push(m.to_string());
+                }
+            }
+        }
+        out.sort();
+        out.dedup();
+        out
     }
 
     pub fn tyref_to_ty(&mut self, tr: Option<&TyRef>, mod_generic: Option<&HashMap<String, Ty>>) -> Ty {
@@ -1934,7 +2039,7 @@ impl Checker {
                                 }
                             }
                             None => {
-                                self.diag(
+                                self.diag_cands(
                                     "E103",
                                     &cur,
                                     target.span,
@@ -1943,6 +2048,7 @@ impl Checker {
                                     "",
                                     None,
                                     None,
+                                    fields.iter().map(|(n, _)| n.clone()).collect(),
                                 );
                             }
                         }
@@ -2725,17 +2831,26 @@ impl Checker {
                     }
                 }
                 let modname = cur.split("::").next().unwrap_or("").to_string();
-                let mut fnames: Vec<String> = self
-                    .prog
-                    .fns
-                    .keys()
-                    .filter(|q| q.starts_with(&format!("{}::", modname)))
-                    .cloned()
+                let mut cand_names: Vec<String> = cands
+                    .iter()
+                    .map(|c| c.split(':').next().unwrap_or("").to_string())
                     .collect();
-                fnames.sort();
+                let mut fnames: Vec<String> = self.prog.fns.keys().cloned().collect();
+                fnames.sort_by(|a, b| {
+                    let ka = (a.split("::").next().unwrap_or("") != modname, a.clone());
+                    let kb = (b.split("::").next().unwrap_or("") != modname, b.clone());
+                    ka.cmp(&kb)
+                });
                 for q in &fnames {
                     if cands.len() >= 24 {
                         break;
+                    }
+                    let eff_ok = match self.prog.fns.get(q) {
+                        Some(sig) => sig.effects.iter().all(|e| allowed.contains(e)),
+                        None => true,
+                    };
+                    if !eff_ok {
+                        continue;
                     }
                     let ok = match &expected {
                         None => true,
@@ -2752,9 +2867,10 @@ impl Checker {
                     };
                     if ok {
                         cands.push(q.clone());
+                        cand_names.push(q.clone());
                     }
                 }
-                self.diag(
+                self.diag_cands(
                     "E183",
                     &cur,
                     sp,
@@ -2767,6 +2883,7 @@ impl Checker {
                     &exp_s,
                     None,
                     None,
+                    cand_names,
                 );
                 ValInfo::of(T_ANY)
             }
@@ -3005,7 +3122,7 @@ impl Checker {
                                     return ValInfo::of_taint(fty, "arc", &base.taint);
                                 }
                                 None => {
-                                    self.diag(
+                                    self.diag_cands(
                                         "E103",
                                         &cur,
                                         sp,
@@ -3014,6 +3131,7 @@ impl Checker {
                                         "known field",
                                         None,
                                         None,
+                                        fields.iter().map(|(n, _)| n.clone()).collect(),
                                     );
                                     return ValInfo::of_taint(T_ANY, "arc", &base.taint);
                                 }
@@ -3472,7 +3590,7 @@ impl Checker {
                 }
                 return ValInfo::of(Ty::Struct(name));
             }
-            self.diag(
+            self.diag_cands(
                 "E104",
                 &cur,
                 sp,
@@ -3481,6 +3599,7 @@ impl Checker {
                 "defined fn",
                 None,
                 None,
+                self.fn_candidates(None),
             );
             for a in expr.expr_items() {
                 self.check_expr(a, env, allowed, true);
@@ -3568,7 +3687,7 @@ impl Checker {
         let sig = match sig {
             Some(s) => s,
             None => {
-                self.diag(
+                self.diag_cands(
                     "E104",
                     &cur,
                     sp,
@@ -3577,6 +3696,7 @@ impl Checker {
                     "defined fn",
                     None,
                     None,
+                    self.dotted_candidates(dotted),
                 );
                 for a in expr.expr_items() {
                     self.check_expr(a, env, allowed, true);
@@ -4105,6 +4225,23 @@ impl Checker {
                 ValInfo::of_taint(T_ANY, "arc", &taint)
             }
             _ => {
+                if matches!(ot, Ty::Struct(_))
+                    || matches!(&ot, Ty::Enum(n, _) if n != "inline")
+                {
+                    let cands = self.method_candidates(&ot);
+                    let hs = ty_str(&ot);
+                    self.diag_cands(
+                        "E104",
+                        &cur,
+                        sp,
+                        format!("'{}' has no method '{}'", hs, method),
+                        &hs,
+                        "known method",
+                        None,
+                        None,
+                        cands,
+                    );
+                }
                 for a in expr.expr_items() {
                     self.check_expr(a, env, allowed, true);
                 }

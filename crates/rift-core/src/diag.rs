@@ -19,6 +19,7 @@ pub struct Diagnostic {
     pub need: String,
     pub fix_ins: Option<String>,
     pub fix_at: Option<i64>,
+    pub candidates: Vec<String>,
 }
 
 impl Diagnostic {
@@ -39,6 +40,7 @@ impl Diagnostic {
             need: need.to_string(),
             fix_ins: None,
             fix_at: None,
+            candidates: Vec::new(),
         }
     }
 
@@ -61,6 +63,7 @@ impl Diagnostic {
             need: need.to_string(),
             fix_ins: Some(fix_ins.to_string()),
             fix_at: Some(fix_at),
+            candidates: Vec::new(),
         }
     }
 
@@ -89,6 +92,17 @@ impl Diagnostic {
                     ),
                     ("ins".into(), Json::Str(ins.clone())),
                 ]),
+            ));
+        }
+        if !self.candidates.is_empty() {
+            pairs.push((
+                "candidates".into(),
+                Json::Array(
+                    self.candidates
+                        .iter()
+                        .map(|c| Json::Str(c.clone()))
+                        .collect(),
+                ),
             ));
         }
         Json::Object(pairs)

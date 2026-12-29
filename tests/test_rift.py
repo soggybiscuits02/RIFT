@@ -1532,6 +1532,112 @@ test "total":
             self.assertEqual(open(path).read(), before)
 
 
+class TestDidYouMean(unittest.TestCase):
+    """Did-you-mean candidates on Tier-0 diagnostics (v0.4 #2): E103
+    no-field, E104 unknown fn/method, and typed-hole candidate lists
+    carry the exact valid set in the agent NDJSON."""
+
+    SRC = """\
+type Point:
+  x: i64
+  y: i64
+
+fn dist2(p: Point) -> i64:
+  ret p.x * p.x + p.y * p.y
+
+fn main() !IO:
+  let p = Point(1, 2)
+  print(p.z)
+  print(dist(p))
+  print(p.lenght())
+  let q: Point = ???
+  print(q)
+"""
+
+    def _by_id(self, src):
+        _, _, diags = compile_src(src)
+        out = {}
+        for dg in diags:
+            out.setdefault(dg.id, []).append(dg)
+        return out
+
+    def test_field_candidates(self):
+        by = self._by_id(self.SRC)
+        e103 = [d for d in by["E103"] if "has no field" in d.msg][0]
+        self.assertEqual(e103.candidates, ["x", "y"])
+        agent = json.loads(e103.to_agent("main.rf"))
+        self.assertEqual(agent["candidates"], ["x", "y"])
+
+    def test_unknown_function_candidates(self):
+        by = self._by_id(self.SRC)
+        e104 = [d for d in by["E104"] if "unknown function" in d.msg][0]
+        self.assertIn("dist2", e104.candidates)
+        self.assertIn("clock.now", e104.candidates)
+        self.assertEqual(e104.candidates[0], "dist2")  # current module first
+
+    def test_unknown_method_candidates(self):
+        by = self._by_id(self.SRC)
+        e104 = [d for d in by["E104"] if "has no method" in d.msg][0]
+        self.assertEqual(e104.candidates, ["dist2"])
+
+    def test_hole_candidates_effect_filtered(self):
+        by = self._by_id(self.SRC)
+        hole = by["E183"][0]
+        self.assertIn("p", hole.candidates)
+        # fs.read needs !FS; main only allows !IO here
+        self.assertNotIn("std::fs.read", hole.candidates)
+
+    def test_clean_diags_have_no_candidates_key(self):
+        _, _, diags = compile_src("fn main() -> i64:\n  ret 1\n")
+        for dg in diags:
+            self.assertNotIn("candidates",
+                             json.loads(dg.to_agent("main.rf")))
+
+    @unittest.skipUnless(os.path.exists(RIFTD_BIN),
+                         "rust riftd binary required")
+    def test_rust_parity_candidates(self):
+        import socket
+        import time as _time
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "main.rf"), "w") as fh:
+                fh.write(self.SRC)
+            sock = os.path.join(d, "riftd.sock")
+            proc = subprocess.Popen([RIFTD_BIN, "daemon", sock, d],
+                                    stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL)
+            self.addCleanup(lambda: (proc.terminate(), proc.wait()))
+            for _ in range(100):
+                if os.path.exists(sock):
+                    break
+                _time.sleep(0.05)
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.connect(sock)
+            s.sendall((json.dumps({"id": 1, "tool": "rift_check",
+                                    "arguments": {"target": d}})
+                       + "\n").encode())
+            buf = b""
+            while not buf.endswith(b"\n"):
+                chunk = s.recv(65536)
+                if not chunk:
+                    break
+                buf += chunk
+            s.close()
+            r = json.loads(buf)["result"]
+            objs = [json.loads(x) for x in r["diagnostics"]]
+
+            def cands(pred):
+                return [o.get("candidates") for o in objs if pred(o)][0]
+
+            self.assertEqual(
+                cands(lambda o: "has no field" in o.get("msg", "")),
+                ["x", "y"])
+            self.assertEqual(
+                cands(lambda o: "has no method" in o.get("msg", "")),
+                ["dist2"])
+            self.assertIn("std::json.decode",
+                          cands(lambda o: o.get("id") == "E183"))
+
+
 class TestDevMcp(unittest.TestCase):
     """rift dev-mcp: coding tools over MCP stdio for any agent harness."""
 

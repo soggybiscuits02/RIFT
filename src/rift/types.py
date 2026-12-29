@@ -32,6 +32,7 @@ class Diagnostic:
     need: str = ""
     fix_ins: str = None
     fix_at: int = None
+    candidates: list = None
 
     def to_agent(self, file: str) -> str:
         d = {"id": self.id, "loc": f"{file}:{self.span.line}:{self.span.col}",
@@ -40,6 +41,8 @@ class Diagnostic:
             d["fix"] = {"line": self.span.line, "col": self.span.col,
                         "offset": self.fix_at if self.fix_at is not None else self.span.start,
                         "ins": self.fix_ins}
+        if self.candidates:
+            d["candidates"] = self.candidates
         return json.dumps(d, separators=(",", ":"), ensure_ascii=False)
 
     def human(self, file: str) -> str:
@@ -310,8 +313,55 @@ class Checker:
             return ("result", self.resolve(t[1]), self.resolve(t[2]))
         return t
 
-    def diag(self, id_, sym, span, msg, have="", need="", fix_ins=None, fix_at=None):
-        self.diags.append(Diagnostic(id_, sym, span, msg, have, need, fix_ins, fix_at))
+    def diag(self, id_, sym, span, msg, have="", need="", fix_ins=None, fix_at=None,
+             candidates=None):
+        self.diags.append(Diagnostic(id_, sym, span, msg, have, need, fix_ins, fix_at,
+                                     candidates))
+
+    def _fn_candidates(self, module=None):
+        """Did-you-mean names for E104: defined fn short names, current
+        module first, deduped, capped -- the exact callable set an
+        agent can pick from instead of re-hallucinating."""
+        cur = module or (self.cur_sym.split("::")[0] if "::" in self.cur_sym else None)
+        names = []
+        seen = set()
+        for q in sorted(self.prog.fns,
+                        key=lambda q: (q.split("::")[0] != cur, q)):
+            mod, _, short = q.rpartition("::")
+            if module is not None and mod != module:
+                continue
+            if short not in seen:
+                seen.add(short)
+                names.append(short)
+            if len(names) >= 64:
+                break
+        return names
+
+    def _dotted_candidates(self, dotted):
+        if "." in dotted:
+            prefix = dotted.split(".", 1)[0]
+            if prefix in self.prog.modules:
+                return self._fn_candidates(prefix)
+            std = sorted({q.rpartition("::")[2] for q in self.prog.fns
+                          if q.startswith(f"std::{prefix}.")})
+            if std:
+                return std
+        return self._fn_candidates()
+
+    def _method_candidates(self, ot):
+        """Valid method names on a closed user type (struct/enum):
+        user fns taking it as first param + instance derive methods."""
+        out = set()
+        for q, sig in self.prog.fns.items():
+            if sig.params and self.resolve(sig.params[0][1]) == ot:
+                out.add(q.rpartition("::")[2])
+        if ot[1] != "inline":
+            for method in DERIVE_METHOD_SUFFIX:
+                if method in DERIVE_STATIC_METHODS:
+                    continue
+                if self._derive_sig(ot[1], method) is not None:
+                    out.add(method)
+        return sorted(out)
 
     # ------------------------------------------------------------ types
     def tyref_to_ty(self, tr, mod_generic=None):
@@ -927,7 +977,8 @@ class Checker:
                                   have="~T", need="owned value")
                 else:
                     self.diag("E103", self.cur_sym, target.span,
-                              f"'{bt[1]}' has no field '{target.value}'")
+                              f"'{bt[1]}' has no field '{target.value}'",
+                              candidates=[f for f, _ in self.prog.struct_fields[bt[1]]])
         elif target.kind == "index":
             self.check_expr(target, env, allowed)  # bounds etc. (value discarded)
 
@@ -1129,17 +1180,21 @@ class Checker:
                 if len(cands) >= 12:
                     break
             modname = self.cur_sym.split("::")[0]
-            for q in sorted(self.prog.fns):
+            cand_names = [c.split(":")[0] for c in cands]
+            fn_qs = sorted(self.prog.fns,
+                           key=lambda q: (q.split("::")[0] != modname, q))
+            for q in fn_qs:
                 if len(cands) >= 24:
                     break
-                if not q.startswith(modname + "::"):
-                    continue
                 sig = self.prog.fns[q]
+                if any(eff not in allowed for eff in sig.effects):
+                    continue
                 if expected is None or self.resolve(sig.ret) == T_ANY or self.resolve(expected) == T_ANY or self.resolve(sig.ret) == self.resolve(expected):
                     cands.append(q)
+                    cand_names.append(q)
             self.diag("E183", self.cur_sym, sp,
                       f"typed hole: expected {exp_s}, candidates: {', '.join(cands)}",
-                      have="???", need=exp_s)
+                      have="???", need=exp_s, candidates=cand_names)
             return ValInfo.of(T_ANY)
         if k == "list":
             elem = self.fresh()
@@ -1180,7 +1235,8 @@ class Checker:
                     return out
                 self.diag("E103", self.cur_sym, sp,
                           f"'{bt[1]}' has no field '{expr.value}'",
-                          have=bt[1], need="known field")
+                          have=bt[1], need="known field",
+                          candidates=[f for f, _ in self.prog.struct_fields[bt[1]]])
                 return ValInfo.of(T_ANY, taint=base.taint)
             if bt[0] == "enum":
                 return ValInfo.of(bt, taint=base.taint)
@@ -1418,7 +1474,8 @@ class Checker:
                         self.unify(self.cur_sym, av.ty, fields[i][1], span_of(a, sp))
                 return ValInfo.of(("struct", name))
             self.diag("E104", self.cur_sym, sp, f"unknown function '{name}'",
-                      have="none", need="defined fn")
+                      have="none", need="defined fn",
+                      candidates=self._fn_candidates())
             for a in expr.items:
                 self.check_expr(a, env, allowed)
             return ValInfo.of(self.fresh())
@@ -1459,7 +1516,8 @@ class Checker:
             return out
         if sig is None:
             self.diag("E104", self.cur_sym, sp, f"unknown function '{dotted}'",
-                      have="none", need="defined fn")
+                      have="none", need="defined fn",
+                      candidates=self._dotted_candidates(dotted))
             for a in expr.items:
                 self.check_expr(a, env, allowed)
             return ValInfo.of(self.fresh())
@@ -1729,7 +1787,15 @@ class Checker:
             for a in expr.items:
                 self.check_expr(a, env, allowed)
             return ValInfo.of(T_ANY, taint=taint)
-        # unknown method: check args, return any (Tier-0 lenient for std growth)
+        # unknown method: on closed user types (struct/enum) an
+        # unresolved method is a hallucination -- diagnose with the
+        # exact valid set. Other receiver kinds stay lenient
+        # (Tier-0 std growth: checker method tables lag the runtime).
+        if ot[0] == "struct" or (ot[0] == "enum" and ot[1] != "inline"):
+            self.diag("E104", self.cur_sym, sp,
+                      f"'{ty_str(ot)}' has no method '{method}'",
+                      have=ty_str(ot), need="known method",
+                      candidates=self._method_candidates(ot))
         for a in expr.items:
             self.check_expr(a, env, allowed)
         return ValInfo.of(T_ANY, taint=taint)
