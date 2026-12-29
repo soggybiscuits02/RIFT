@@ -109,40 +109,14 @@ impl<'a> CGen<'a> {
             }
             "dictlit" => {
                 let pairs = crate::iarr(inst, "pairs");
-                let consts = self.consts.clone();
-                let all_str = pairs.iter().all(|p| {
-                    let kk = p.as_array().and_then(|a| a.first());
-                    match kk.and_then(|k| k.as_int().map(|i| i as i64)) {
-                        Some(k) => matches!(consts.get(&k), Some(Json::Str(_))),
-                        None => false,
-                    }
-                });
-                if all_str {
-                    let mut vals: Vec<String> = Vec::new();
-                    let mut names: Vec<String> = Vec::new();
-                    for p in pairs {
-                        let pair = p.as_array().expect("dictlit pair");
-                        let kk = pair[0].as_int().unwrap_or(0) as i64;
-                        let vv = pair[1].as_int().unwrap_or(0) as i64;
-                        vals.push(format!("v{}", vv));
-                        let cs = match consts.get(&kk) {
-                            Some(Json::Str(s)) => s.clone(),
-                            _ => String::new(),
-                        };
-                        names.push(format!("(char*){}", c_str(&cs)));
-                    }
-                    l.push(format!(
-                        "    {{ Val *__fvals[] = {{{}}}; char *__fnames[] = {{{}}}; v{} = mk_struct(\"dict\", __fnames, __fvals, {}); }}",
-                        vals.join(", "),
-                        names.join(", "),
-                        dst,
-                        pairs.len()
-                    ));
-                } else {
-                    self.errors
-                        .push(format!("dictlit with dynamic keys in {}", qname));
-                    l.push(format!("    v{} = mk_none();", dst));
+                let mut sets = String::new();
+                for p in pairs.iter() {
+                    let pair = p.as_array().expect("dictlit pair");
+                    let kk = pair[0].as_int().unwrap_or(0) as i64;
+                    let vv = pair[1].as_int().unwrap_or(0) as i64;
+                    sets.push_str(&format!(" dict_set(v{}, v{}, v{});", dst, kk, vv));
                 }
+                l.push(format!("    {{ v{} = mk_dict();{} }}", dst, sets));
             }
             "structlit" => {
                 let fields = crate::iarr(inst, "fields");
@@ -172,19 +146,22 @@ impl<'a> CGen<'a> {
                 ));
             }
             "indexget" => {
+                let elided = matches!(ig(inst, "elided"), Some(Json::Bool(true)));
                 l.push(format!(
-                    "    v{} = index_get(v{}, v{}, {});",
+                    "    v{} = index_get(v{}, v{}, {}, {});",
                     dst,
                     ii(inst, "arr"),
                     ii(inst, "idx"),
-                    sym
+                    sym,
+                    if elided { 1 } else { 0 }
                 ));
             }
             "indexset" => {
                 l.push(format!(
-                    "    {{ Val *__a = v{}; Val *__i = v{}; if (!__a || __a->tag != T_LIST || !__i || __i->tag != T_INT || __i->i < 0 || __i->i >= __a->len) trap_now(\"E150\", \"index out of bounds\", {}); __a->elems[__i->i] = v{}; }}",
+                    "    {{ Val *__a = v{}; Val *__i = v{}; if (__a && __a->tag == T_DICT) dict_set(__a, __i, v{}); else if (!__a || __a->tag != T_LIST || !__i || __i->tag != T_INT || __i->i < 0 || __i->i >= __a->len) trap_now(\"E150\", \"index out of bounds\", {}); else __a->elems[__i->i] = v{}; }}",
                     ii(inst, "arr"),
                     ii(inst, "idx"),
+                    ii(inst, "val"),
                     sym,
                     ii(inst, "val")
                 ));
@@ -285,6 +262,12 @@ impl<'a> CGen<'a> {
                             dst, a_s, bb_s
                         ));
                     }
+                    "in" => {
+                        l.push(format!(
+                            "    v{} = mk_bool(val_in({}, {}, {}));",
+                            dst, bb_s, a_s, sym
+                        ));
+                    }
                     _ => {
                         self.errors.push(format!("binop '{}' in {}", b, qname));
                         l.push(format!("    v{} = mk_none();", dst));
@@ -371,8 +354,12 @@ impl<'a> CGen<'a> {
                 l.push(format!("    v{} = mk_none();", dst));
             }
             "resultunwrap" => {
-                self.errors.push(format!("resultunwrap in {}", qname));
-                l.push(format!("    v{} = mk_none();", dst));
+                l.push(format!(
+                    "    {{ int __e = 0; v{} = result_unwrap(v{}, &__e); if (__e) return v{}; }}",
+                    dst,
+                    ii(inst, "src"),
+                    dst
+                ));
             }
             "mockbegin" => {
                 let cap = match ig(inst, "cap") {
@@ -631,12 +618,13 @@ impl<'a> CGen<'a> {
         };
         let args = reg_list(inst, "args");
         let prop = matches!(ig(inst, "propagate"), Some(Json::Bool(true)));
+        let pres = matches!(ig(inst, "presult"), Some(Json::Bool(true)));
         let typeargs = crate::iarr(inst, "typeargs");
         let short: &str = callee.strip_prefix("std::").unwrap_or(&callee);
         if self.has_fn(&callee) {
             return vec![
                 format!("    v{} = {}({});", dst, sy(&callee), args.join(", ")),
-                format!("    {}", self.err_check(&format!("v{}", dst), prop)),
+                format!("    {}", self.err_check(&format!("v{}", dst), prop, pres)),
             ];
         }
         let a0 = args.first().cloned().unwrap_or_else(|| "mk_none()".to_string());
@@ -665,7 +653,7 @@ impl<'a> CGen<'a> {
             "fs.read" => {
                 return vec![
                     format!("    v{} = fs_read({}->s, {});", dst, a0, sym),
-                    format!("    {}", self.err_check(&format!("v{}", dst), prop)),
+                    format!("    {}", self.err_check(&format!("v{}", dst), prop, pres)),
                 ];
             }
             "fs.write" => {
@@ -673,7 +661,7 @@ impl<'a> CGen<'a> {
                 return vec![
                     format!("    if (mock_depth2[0] > 0) {{ field_set(mock_stack[0][mock_depth2[0]-1], {}->s, {}, {}); v{} = mk_none(); }}", args[0], a1, sym, dst),
                     format!("    else {{ FILE *__f = fopen({}->s, \"w\"); if (!__f) {{ v{} = trap_fallible_ret(\"E904\", \"!FS write failed\", {}); }} else {{ char __b[4096]; fmt_val({}, __b, sizeof(__b)); fputs(__b, __f); fclose(__f); v{} = mk_none(); }} }}", args[0], dst, sym, a1, dst),
-                    format!("    {}", self.err_check(&format!("v{}", dst), prop)),
+                    format!("    {}", self.err_check(&format!("v{}", dst), prop, pres)),
                 ];
             }
             "fs.exists" => {
@@ -686,7 +674,7 @@ impl<'a> CGen<'a> {
             "net.get" | "net.post" | "http.get" | "http.post" => {
                 return vec![
                     format!("    if (mock_depth2[1] > 0) {{ v{} = mock_str_result(mock_lookup(1, {}->s), \"Net\", {}->s, {}); }} else {{ v{} = trap_fallible_ret(\"E903\", \"capability !Net denied (native backend)\", {}); }}", dst, a0, a0, sym, dst, sym),
-                    format!("    {}", self.err_check(&format!("v{}", dst), prop)),
+                    format!("    {}", self.err_check(&format!("v{}", dst), prop, pres)),
                 ];
             }
             "clock.now" => {
@@ -741,7 +729,7 @@ impl<'a> CGen<'a> {
                 };
                 return vec![
                     format!("    v{} = json_decode({}->s, {}, {});", dst, a0, c_str(&tname), sym),
-                    format!("    {}", self.err_check(&format!("v{}", dst), prop)),
+                    format!("    {}", self.err_check(&format!("v{}", dst), prop, pres)),
                 ];
             }
             _ => {}
@@ -757,9 +745,20 @@ impl<'a> CGen<'a> {
             if q.ends_with(&format!("::{}", shortname)) {
                 return vec![
                     format!("    v{} = {}({});", dst, sy(q), args.join(", ")),
-                    format!("    {}", self.err_check(&format!("v{}", dst), prop)),
+                    format!("    {}", self.err_check(&format!("v{}", dst), prop, pres)),
                 ];
             }
+        }
+        if short == "Ok" || short == "Err" {
+            return vec![
+                format!(
+                    "    v{} = mk_result({}, {});",
+                    dst,
+                    if short == "Ok" { 1 } else { 0 },
+                    a0
+                ),
+                format!("    {}", self.err_check(&format!("v{}", dst), prop, pres)),
+            ];
         }
         self.errors.push(format!("call to '{}' in {}", callee, qname));
         vec![format!("    v{} = mk_none();", dst)]
@@ -800,9 +799,10 @@ impl<'a> CGen<'a> {
                 )];
             }
             "contains" => {
+                let a0 = args.first().cloned().unwrap_or_else(|| "mk_none()".to_string());
                 return vec![format!(
-                    "    {{ int __f = 0; if ({}->tag == T_LIST) for (long k = 0; k < {}->len; k++) if (val_eq({}->elems[k], {})) __f = 1; if ({}->tag == T_STR) __f = strstr({}->s, {}->s) != NULL; v{} = mk_bool(__f); }}",
-                    obj, obj, obj, args[0], obj, obj, args[0], dst
+                    "    v{} = mk_bool(val_in({}, {}, {}));",
+                    dst, obj, a0, sym
                 )];
             }
             "sum" => {
@@ -819,8 +819,8 @@ impl<'a> CGen<'a> {
             }
             "keys" => {
                 return vec![format!(
-                    "    {{ Val *__l = mk_list(NULL, 0); for (long k = 0; k < {}->len; k++) list_push(__l, mk_str({}->fnames[k])); v{} = __l; }}",
-                    obj, obj, dst
+                    "    {{ Val *__l = mk_list(NULL, 0); if ({} && {}->tag == T_DICT) {{ for (long k = 0; k < {}->len; k++) list_push(__l, {}->dkeys[k]); }} else if ({} && {}->tag == T_STRUCT) {{ for (long k = 0; k < {}->len; k++) list_push(__l, mk_str({}->fnames[k])); }} v{} = __l; }}",
+                    obj, obj, obj, obj, obj, obj, obj, obj, dst
                 )];
             }
             "values" => {
@@ -836,7 +836,10 @@ impl<'a> CGen<'a> {
                         dst, obj, sym
                     )];
                 }
-                return vec![format!("    v{} = mk_none();", dst)];
+                return vec![format!(
+                    "    {{ Val *__r = NULL; if ({} && {}->tag == T_DICT) __r = dict_get({}, {}); else if ({} && {}->tag == T_STRUCT && {}->tag == T_STR) {{ for (long k = 0; k < {}->len; k++) if (!strcmp({}->fnames[k], {}->s)) {{ __r = {}->elems[k]; break; }} }} v{} = __r ? __r : mk_none(); }}",
+                    obj, obj, obj, args[0], obj, obj, args[0], obj, obj, args[0], obj, dst
+                )];
             }
             "set" => {
                 return vec![format!(
@@ -871,6 +874,36 @@ impl<'a> CGen<'a> {
                 return vec![format!(
                     "    {{ Val *__l = mk_list(NULL, 0); const char *__sep = {}->s; const char *__cur = {}->s; if (!__sep || !*__sep) {{ v{} = __l; }} else {{ while (1) {{ const char *__hit = strstr(__cur, __sep); if (!__hit) {{ list_push(__l, mk_strn(__cur, strlen(__cur))); break; }} list_push(__l, mk_strn(__cur, (size_t)(__hit - __cur))); __cur = __hit + strlen(__sep); }} v{} = __l; }} }}",
                     args[0], obj, dst, dst
+                )];
+            }
+            "insert" => {
+                let a0 = args.first().cloned().unwrap_or_else(|| "mk_none()".to_string());
+                let a1 = args.get(1).cloned().unwrap_or_else(|| "mk_bool(1)".to_string());
+                return vec![format!(
+                    "    {{ int __ex = 0; if ({} && {}->tag == T_DICT) __ex = dict_set({}, {}, {}); else trap_now(\"E153\", \"insert on non-dict\", {}); v{} = mk_bool(!__ex); }}",
+                    obj, obj, obj, a0, a1, sym, dst
+                )];
+            }
+            "remove" => {
+                let a0 = args.first().cloned().unwrap_or_else(|| "mk_none()".to_string());
+                return vec![format!(
+                    "    {{ int __ex = 0; if ({} && {}->tag == T_DICT) __ex = dict_del({}, {}); else trap_now(\"E153\", \"remove on non-dict\", {}); v{} = mk_bool(__ex); }}",
+                    obj, obj, obj, a0, sym, dst
+                )];
+            }
+            "is_ok" | "is_err" | "unwrap_or" => {
+                let a0 = args.first().cloned().unwrap_or_else(|| "mk_none()".to_string());
+                let tail = match m {
+                    "is_ok" => format!("v{} = mk_bool(__t == 1);", dst),
+                    "is_err" => format!("v{} = mk_bool(__t == 0);", dst),
+                    _ => format!(
+                        "{{ Val *__v = dict_get_str({}, \"value\"); v{} = (__t == 1 && __v) ? __v : {}; }}",
+                        obj, dst, a0
+                    ),
+                };
+                return vec![format!(
+                    "    {{ int __t = result_tag({}); if (__t < 0) trap_now(\"E153\", \"{} on non-Result\", {}); {} }}",
+                    obj, m, sym, tail
                 )];
             }
             _ => {}

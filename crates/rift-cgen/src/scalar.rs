@@ -521,7 +521,8 @@ impl<'a> CGen<'a> {
                             _ => String::new(),
                         };
                         let propagate = matches!(ig(inst, "propagate"), Some(Json::Bool(true)));
-                        if !eligible.contains(&callee) || propagate {
+                        let presult = matches!(ig(inst, "presult"), Some(Json::Bool(true)));
+                        if !eligible.contains(&callee) || propagate || presult {
                             return None;
                         }
                         let csig = match self.prog.fns.get(&callee) {

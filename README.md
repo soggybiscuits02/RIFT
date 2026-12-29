@@ -193,7 +193,7 @@ More examples (contracts, derives, `par`, async, FFI): [`examples/`](examples/).
 - [x] Native `req`/`ens`/`old()` contracts and golden-corpus oracle
 - [x] Tier-2 `@verify` / `@verify(bv)` / `@total(dec x)` on the modelled subset
 - [x] `extern fn` FFI, `rift bindgen`, threaded `par`, mutation testing, multi-format tool export
-- [ ] Rust port crate-by-crate (M0–M4 in [RUST_PORT.md](RUST_PORT.md)), gated on the golden oracle
+- [x] Rust port crate-by-crate (M0–M4 + mutate + prover in [RUST_PORT.md](RUST_PORT.md)), gated on the golden oracle
 - [ ] Live-LLM agent eval harness (Track 3)
 - [ ] Unboxed slice/struct specialization for vectorizable hot loops
 - [ ] Full SMT: loop invariants, interprocedural summaries, array contents, mutual `@total`
