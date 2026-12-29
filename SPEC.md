@@ -20,7 +20,8 @@ so under *v0.1 limitations*.
 - **20 hard keywords** (cannot be identifiers):
   `fn let mut type enum if else for in match ret use pub test prop req ens with as await`
 - **Contextual keywords** (act as keywords only in their slot):
-  `where own verify old` (+ parser-contextual `while`, `assert`).
+  `where own verify old extern async par` (+ parser-contextual
+  `while`, `assert`).
 - Sigils: `?` propagate/optional, `!` effect or force-unwrap, `@`
   attribute/capability, `~` borrow view, `..`/`..=` ranges.
 - No semicolons. Blocks open with `:` + newline + indent; they close
@@ -172,24 +173,81 @@ vtable (see ARCHITECTURE.md), which is also what makes sandboxed
 denial (`E903`), deterministic `record`/`replay` (`.rlog`), and
 MCP `@tool` firewalls possible without recompiling.
 
+### FFI: `extern fn`
+
+Native code is imported, never assumed. A declaration at column 0:
+
+```
+extern fn cos(x: f64) -> f64 !Unsafe
+@sym("sqlite3_open")   # optional: C symbol differs from the Rift name
+extern fn db_open(path: str, out: Ptr) -> i32 !Unsafe
+```
+
+- `extern` is a contextual keyword (like `async`); the declaration
+  has no body and no contracts. Every `extern fn` **must** declare
+  `!Unsafe` — a missing gate is `E201` with fix `!Unsafe` inserted,
+  so `rift sandbox`/`rift mcp` can never silently invoke native
+  symbols (`!Unsafe` is denied by default, `E903`, unless granted).
+- `@secret` parameters cannot cross the boundary (`E210`; pass
+  `redact(...)` output instead), and `~T` borrows are rejected.
+- Link with `rift build --link-obj foo.o --link sqlite3` (same flags
+  on `rift run --native/--threaded`). Both are native-only: with
+  `--wasm` they fail loudly with `E095`.
+- The interpreter never calls native code: an unmocked `extern fn`
+  traps `E904`. Tests may supply a fake:
+  `with Unsafe.mock({"cos": |x: f64| 42.0}): ...`.
+- Marshalling (C11): `i64/u64/i32/u32` ↔ exact-width C ints (narrowing
+  args are range-checked, `E152`); `f64/f32` ↔ `double/float`;
+  `bool` ↔ `_Bool`; omitted `->` ↔ `void`; `str` params are
+  NUL-terminated UTF-8 (interior NUL traps `E153`), `str` returns are
+  copied (`NULL` traps `E153`); return-only `str?` maps `NULL` to
+  `None`; `Ptr`/`Ptr?` ↔ `void*` opaque handles (no arithmetic, no
+  dereference; `Ptr` traps on `NULL`, `Ptr?` maps `NULL` to `None`).
+  Other types (lists, structs, `str?` params, `i64?` returns) are
+  rejected at Tier-0 with `E101`. `rift bindgen <header.h>` generates
+  declarations from simple C prototypes (function pointers, varargs,
+  and struct-by-value become `# TODO(rift-bindgen)` comments, never
+  guessed signatures); double-pointer out-params (e.g.
+  `sqlite3_open(const char*, sqlite3**)`) need a tiny C shim exposing
+  handle-returning wrappers, which bindgen then binds directly.
+
 ## 6. Verification tiers
 
 | Tier | Trigger | Engine | Cost target |
 |---|---|---|---|
 | 0 | `rift check` | HM inference + interval/length lattice + effect/taint flow + `~T`/`own` rules | linear, no solver |
 | 1 | `rift test` | `prop` fuzzing from signatures + req filtering + delta-shrinking; `verify` bounded exploration over seeded trajectories; contract enforcement at every call boundary | bounded iterations |
-| 2 | `rift check --prove` | `@verify` functions -> SMT-LIB2 (z3/bitwuzla/cvc5 if on PATH); `@total(dec …)` termination variant required (`E220`) | opt-in only |
+| 2 | `rift check --prove` | `@verify` (QF_LIA) / `@verify(bv)` (QF_BV, exact 64-bit) -> SMT-LIB2 via z3/bitwuzla/cvc5 binary or the `z3` Python package; `@total(dec …)` termination variant required (`E220`) | opt-in only |
 
 Contracts are enforced at runtime on every call boundary when
 contracts are enabled (`run`/`test`/`mcp`): violated `req` is `E171`,
 violated `ens` is `E172`, both with captured bindings.
 
+`old(e)` inside `ens` reads a pre-call snapshot: `e` is evaluated at
+call entry (collections shallow-copied, so body mutation cannot
+rewrite it) and stored in the contract environment. `old()` outside
+`ens`, or nested `old(old(...))`, is `E168`.
+
+Tier-2 (`@verify`) models bodies by straight-line symbolic execution
+(let/assign/ret/assert, simple `if`s, early returns): integer mode
+is QF_LIA with explicit `len__x` length variables (literals, `push`
++1, `pop` guarded −1, clamped `xs.slice(lo, hi)`); `@verify(bv)` is
+QF_BV over 64-bit words with narrow-type range assertions. Every
+`ens`, `assert`, index, overflow (`+ - *`, `INT_MIN / -1`) and
+division-by-zero becomes an individual obligation under a 2s solver
+timeout: `unsat` proves it, `sat` yields `E230` with the filtered
+counterexample model (params and `<param>_len`), `unknown` yields
+`E232` — never a silent pass. Constructs outside the modelled subset
+(loop bodies, user calls, struct fields) count as `unsupported` and
+downgrade the fn status instead of being dropped.
+
 ## 7. Errors and the agent protocol
 
 Codes: `E001–E099` lex/parse/stale-hash (`E090`), `E100–E199`
-type/refinement/ownership (`E112` bounds, `E121` immutable assign,
+type/refinement/ownership (`E112` bounds, `E121` immutable assign, `E168` `old()` misuse,
 `E140` borrow escape, `E141` use-after-move), `E200–E299`
-effect/taint/contract (`E201`, `E210`, `E220`), `E900–E999` runtime
+effect/taint/contract (`E201`, `E210`, `E220`, `E230` SMT
+counterexample, `E232` SMT unknown), `E900–E999` runtime
 sandbox (`E901` fuel, `E902` mem, `E903` cap-denied, `E904` io-fail,
 `E905` mock-miss).
 
@@ -204,10 +262,18 @@ One binary: `rift init|check|run|build|test|sandbox|fmt|map|slice|
 patch|record|replay|mcp|spec|eval|migrate|import-py|import-ts`.
 
 - `check [--prove] [--emit-smt]` — Tier-0 (+Tier-2 obligations).
-- `run|record|replay|sandbox [--fuel=N] [--mem=BYTES] [--allow=fs:PATH] [--allow=net:HOST] [--seed=N]`
+- `run|record|replay|sandbox [--fuel=N] [--mem=BYTES] [--allow=fs:PATH] [--allow=net:HOST] [--seed=N] [--native] [--threaded] [--link-obj=FILE]... [--link=LIB]...`
+  `--threaded` lowers `par` to real pthreads (native only, implies
+  `--native` on `run`); combined with `--wasm`, `--trace`, `record`,
+  or `replay` it fails loudly with `E095` — threaded execution opts
+  out of deterministic replay by design.
 - `test [file] [filter] [--iterations=N]` — `test`/`prop`/`verify`.
-- `build [--release] [--wasm] [-o OUT]` — self-contained executable
-  zipapp (native) or RIR component JSON (`--wasm`).
+- `bindgen <header.h> [-o OUT]` — generate `extern fn` declarations
+  from simple C prototypes (unsupported constructs → TODO comments).
+- `build [--release] [--wasm] [-o OUT] [--threaded] [--link-obj=FILE]... [--link=LIB]...`
+  — self-contained executable zipapp (native) or RIR component JSON
+  (`--wasm`). `--link-obj`/`--link` wire native objects/libraries
+  into `extern fn` calls (native only).
 - `fmt [--check] [--stdout]` — canonical, idempotent.
 - `map` — ~signature skeleton. `slice <sym>` — self-contained buffer
   (target + transitive types + callee signatures). `patch <sym>
@@ -216,10 +282,16 @@ patch|record|replay|mcp|spec|eval|migrate|import-py|import-ts`.
   writing (NDJSON diagnosis + exit 1, file untouched, on error).
 - `mcp [--schema]` — `@tool` pub functions as MCP tools over stdio.
 - `dev-mcp [target]` — MCP server exposing the coding loop itself:
-  `rift_map`, `rift_slice`, `rift_patch` (verify-first: Tier-0 checked
-  in memory, written only when clean, else NDJSON diagnostics),
-  `rift_check`, `rift_test`. Any MCP-capable agent harness gets
-  map/slice context budgeting and verified edits without shelling out.
+  `rift_map` (scoped: `level="modules"` one count line per module,
+  `module=`/`query=` filters — O(modules) discovery, not O(repo)),
+  `rift_slice`, `rift_patch` (verify-first: Tier-0 checked in memory,
+  written only when clean, else NDJSON diagnostics;
+  `verify_mode="test"|"prove"` folds test/SMT verification into the
+  patch call; `include_slice` attaches the symbol slice to failures),
+  `rift_check`, `rift_test`, `rift_impact` (reverse call graph:
+  direct/transitive dependents + affected tests). Any MCP-capable
+  agent harness gets map/slice context budgeting and verified edits
+  without shelling out. `rift map`/`rift impact` CLI mirror the tools.
 - `daemon <socket> [target]` — the same handlers served by a
   persistent warm process over a unix socket (newline JSON); per-call
   latency ~1ms with no interpreter respawn or reindexing.
@@ -240,6 +312,19 @@ patch|record|replay|mcp|spec|eval|migrate|import-py|import-ts`.
 - Ranges are lazy. Integer division truncates. `for` over a list
   binds elements; over `0..n` binds indices (bounds proven for
   `req i < xs.len()`-style headers).
+- `par` is sequential-by-default on every backend (branch order,
+  100% interp == native == WASI parity, deterministic `.rlog`
+  replay). `--threaded` (native builds only) extracts each branch
+  to its own pthread with per-thread fuel/memory state merged at
+  join, and `Mutex` becomes a real `pthread_mutex_t`; branch-order
+  observability (e.g. result ordering) then follows the OS schedule,
+  while Tier-0 `E150`/`E151` still guarantee data-race-free,
+  lock-order-safe programs, so mutex-guarded results are identical.
+  Traps inside a worker (`E901` fuel, `E902` memory, `E152`
+  arithmetic, …) are recorded in the branch header and re-trapped
+  deterministically at join in branch order: same ERROR line, same
+  exit code, prior stdout flushed — workers never abort the process.
+  Contract traps from workers propagate the same way.
 - Modules are flat and order-independent: a directory is a namespace,
   files in a directory share a module, visibility is `pub` or private,
   and calls resolve by short name across modules.
@@ -259,6 +344,17 @@ All three backends (interpreter, native, WASI) agree exactly:
   denied, `E152` arithmetic, `E163` depth, ...).
 - Fuel/memory limits are enforced identically (`--fuel`/`--mem`;
   `RIFT_FUEL`/`RIFT_MEM` env vars in native/WASI binaries).
+- `req`/`ens` contracts are enforced at every call on all backends
+  (violation: `E171` "req violated" / `E172` "ens violated");
+  `old(e)` snapshots are taken (shallow-copied) at entry before the
+  body runs. Native lowering covers straight-line contract
+  expressions on regular fns; `async` fns and contracts containing
+  `if`/`match` expressions remain interpreter-enforced (explicit
+  subset, never silent). Performance: scalar-signature functions
+  (`i64/u64/f64/bool` params+return, scalar-only bodies) compile to
+  unboxed C helpers behind the usual `Val*` wrapper — semantics
+  identical, measured native fib22×30 ≈ 5.6ms vs raw C ≈ 2ms
+  (sandbox, best-of-5 incl. startup; see bench/RESULTS.md).
 
 `tests/test_backends.py` runs the same programs on every available
 backend and asserts byte-identical stdout and trap lines.
@@ -273,8 +369,9 @@ backend and asserts byte-identical stdout and trap lines.
    `wasm32-wasi`). The native/WASI subset is explicit: constructs
    outside it fail codegen with `E300` instead of silently changing
    semantics. Cranelift/LLVM remain roadmap for the Rust port.
-2. **Tier-2 SMT**: linear integer arithmetic over params (+ `res`
-   for single-`ret` bodies). Full functional translation is roadmap.
+2. **Tier-2 SMT** covers the modelled subset above; full functional
+   translation (loops with invariants, interprocedural summaries,
+   array contents beyond lengths) is roadmap.
 3. `@derive(...)` supports `Eq`, `Hash`, `Json`, `Cli` on struct
    types (see §3). `Sql` and other traits, and `@derive` on
    enums/aliases, are rejected with `E180`.

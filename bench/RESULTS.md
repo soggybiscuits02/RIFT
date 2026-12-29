@@ -5,9 +5,9 @@ Best of 5 runs, wall-clock including process start.
 
 | backend | time (ms) | output |
 |---|---:|---|
-| interpreter (`rift run`) | 11974.2 | `531330` |
-| native (RIR -> C -> gcc -O2) | 369.5 | `531330` |
-| WASI under Node (preview1) | 2411.9 | `531330` |
+| interpreter (`rift run`) | 10993.8 | `531330` |
+| native (RIR -> C -> gcc -O2) | 5.6 | `531330` |
+| WASI under Node (preview1) | 38.0 | `531330` |
 
 Overflow program traps identically on the interpreter: `ERROR E152 integer overflow (at overflow::main)`
 (cross-backend tests assert the native/WASI trap lines match byte-for-byte).
@@ -25,17 +25,20 @@ token-cost proxy (approx tokens = chars / 4).
 
 | metric | best wall time (ms) |
 |---|---:|
-| edit -> NDJSON diagnosis (`patch --verify --agent`, bad edit) | 77.4 |
-| `rift run examples/hello.rf` (startup+run) | 79.4 |
-| `rift sandbox examples/hello.rf` (startup+run) | 80.3 |
+| edit -> NDJSON diagnosis (`patch --verify --agent`, bad edit) | 73.4 |
+| `rift run examples/hello.rf` (startup+run) | 72.6 |
+| `rift sandbox examples/hello.rf` (startup+run) | 72.8 |
 
-## Agent eval (tooling differential)
+## Agent eval (tooling differential, v3)
 
-`bench/agent_eval.py` runs the same scripted editor strategy on 6
-fix-it tasks through two toolings: RIFT (`map`/`slice`/`patch --verify`/
-agent-mode test, e.g. via `rift dev-mcp`) vs baseline whole-file reads
-+ blind edits + human test output. Totals: **RIFT 2327 tokens / 42
-turns vs baseline 3770 tokens / 36 turns (1.62x fewer tokens)**,
-both 6/6 pass; wall-clock a wash (identical test subprocesses
-dominate). Full table + methodology: `bench/AGENT_EVAL.md`, raw data
-in `bench/agent_eval_results.json`.
+`bench/agent_eval.py` runs the same scripted editor strategy through
+four tracks: warm `rift daemon` (scoped map + `patch verify_mode=test/
+prove` + `include_slice`), cold whole-file baseline, live Python
+(`unittest` subprocesses), and a Rust structural floor (no rustc in
+sandbox — labeled, no wall-clock). 9 RIFT tasks (6 single-file, 1
+Tier-2 `@verify(bv)`, 2 multi-file ~70-fn projects): daemon **2263
+tokens / 37 turns / 366ms** vs baseline **8695 / 70 / 1527ms**
+(3.84x fewer tokens, 1.9x fewer turns, 4.2x faster), both 9/9.
+Multi-file subset: 9.0x fewer tokens (scoped map), single-file:
+2.73x tokens / 9.3x wall. Full tables, methodology, and caveats:
+`bench/AGENT_EVAL.md`; raw data in `bench/agent_eval_results.json`.

@@ -2,5 +2,10 @@
 __pycache__/
 *.pyc
 *.rlog
+*.wasm
+build/
+dist/
+*.egg-info/
+.venv/
 helloapp
 app

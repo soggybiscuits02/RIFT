@@ -10,7 +10,7 @@ import json
 import struct as _struct
 import sys
 
-from .contracts import eval_contract
+from .contracts import _shallow, eval_contract
 from .runtime import Ctx, MockHandler, RiftTrap, fmt_value
 
 sys.setrecursionlimit(100_000)
@@ -77,7 +77,8 @@ class Machine:
         env = {p.name: v for p, v in zip(decl.params, args)}
         for r in decl.reqs:
             eval_contract(r, env, q, "req")
-        old = dict(env)
+        from .contracts import make_old_env
+        old = make_old_env(decl.enss, env, q)
         result = self.call(q, args)
         env2 = dict(env)
         env2["res"] = result
@@ -101,6 +102,27 @@ class Machine:
         Returns the function value via StopIteration.value."""
         ctx = self.ctx
         sym = fn.get("symbol", "?")
+        if fn.get("extern"):
+            # extern fn: native-only. Without an active Unsafe.mock this
+            # is a loud E904, never a silent stub result.
+            fname = sym.rsplit("::", 1)[-1]
+            handler = None
+            for eff, h in reversed(getattr(ctx, "mocks", [])):
+                if eff == "Unsafe":
+                    handler = h
+                    break
+            if handler is None:
+                raise RiftTrap("E904",
+                               f"extern fn '{fname}' requires a native build "
+                               f"(or Unsafe.mock in tests)", sym)
+            fnval = handler.map.get(fn["extern"])
+            if fnval is None:
+                fnval = handler.map.get(fname)
+            if fnval is None:
+                raise RiftTrap("E905",
+                               f"mock !Unsafe miss: no entry for '{fn['extern']}'",
+                               sym, fallible=True)
+            return self._call_value(fnval, list(args), sym, False)
         if self.depth > MAX_DEPTH:
             raise RiftTrap("E163", "call depth exceeded (possible unbounded recursion)", sym)
         self.depth += 1
@@ -292,6 +314,12 @@ class Machine:
                         regs[inst["dst"]] = None
                     elif op == "dup":
                         pass
+                    elif op == "contractcheck":
+                        # native-only guard; interpreter enforces via
+                        # call_checked/_call (keeps one authority)
+                        pass
+                    elif op == "snapcopy":
+                        regs[inst["dst"]] = _shallow(regs.get(inst.get("src")))
                     elif op == "drop":
                         v = inst.get("val")
                         if v in sizes and v not in freed:
@@ -614,10 +642,12 @@ class Machine:
                 env = {pn: v for pn, v in zip(fn.get("params", []), args)}
                 for r in decl.reqs:
                     eval_contract(r, env, qname, "req")
+                from .contracts import make_old_env
+                old_snap = make_old_env(decl.enss, env, qname)
                 result = yield from self.execute_gen(fn, args)
                 env2 = dict(env)
                 env2["res"] = result
-                env2["__old__"] = dict(env)
+                env2["__old__"] = old_snap
                 for e in decl.enss:
                     eval_contract(e, env2, qname, "ens")
                 return result
@@ -712,6 +742,21 @@ class Machine:
                 obj.append(args[0] if args else None)
                 return None
             raise RiftTrap("E153", "push on non-list", sym)
+        if method == "pop":
+            if isinstance(obj, list):
+                return obj.pop() if obj else None
+            if isinstance(obj, str):
+                return obj[-1] if obj else None
+            raise RiftTrap("E153", "pop on non-list", sym)
+        if method == "slice":
+            lo = int(args[0]) if len(args) > 0 else 0
+            hi = int(args[1]) if len(args) > 1 else len(obj)
+            if isinstance(obj, (list, str)):
+                n = len(obj)
+                lo = min(max(lo, 0), n)
+                hi = min(max(hi, 0), n)
+                return obj[lo:hi] if hi > lo else obj[0:0]
+            raise RiftTrap("E153", "slice on non-collection", sym)
         if method == "filter":
             pred = args[0] if args else None
             return [x for x in obj if self._call_value(pred, [x], sym, False)]

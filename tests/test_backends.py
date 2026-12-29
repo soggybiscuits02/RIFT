@@ -50,6 +50,7 @@ const wasi = new WASI({ version: 'preview1', args: process.argv.slice(3) });
 """
 
 
+
 def run_interpreted(src, fuel=10_000_000, mem=10_000_000):
     """Run a .rf source in the interpreter; return (stdout_lines, error_or_None)."""
     with tempfile.TemporaryDirectory() as td:
@@ -323,6 +324,18 @@ fn main() !IO:
             shutil.rmtree(os.path.dirname(path), ignore_errors=True)
 
 
+    def test_slice_pop_agree_everywhere(self):
+        src = """fn main() !IO:
+  mut xs = [1, 2, 3, 4]
+  print(xs.slice(1, 3).len())
+  print(xs.slice(3, 99).len())
+  print(xs.slice(2, 1).len())
+  print(xs.pop())
+  print(xs.len())
+  print(xs.slice(0, 2).sum())
+"""
+        self.assert_all_agree(src, ["2", "1", "0", "4", "3", "3"])
+
 def run_interpreted_fuel(src, fuel):
     f = parse_source(src, "prog", "prog.rf")
     prog, chk = prepare_program({"prog": f})
@@ -339,6 +352,460 @@ def run_interpreted_fuel(src, fuel):
     except RiftTrap as e:
         err = e
     return out, err
+
+
+class TestFFINative(unittest.TestCase):
+    """extern fn marshalling on the native backend (libm + custom .o),
+    interp E904, and threaded-par cross-backend parity."""
+
+    def _csrc(self, src, threaded=False):
+        from rift.cgen import generate_c
+        f = parse_source(src, "prog", "prog.rf")
+        prog, chk = prepare_program({"prog": f})
+        diags = chk.check_program()
+        if diags:
+            raise AssertionError(f"check errors: {[d.id for d in diags]}")
+        fns = lower_program(prog, chk)
+        return generate_c(prog, fns, "prog::main", threaded=threaded)
+
+    def _build_ex(self, src, link_args=(), threaded=False):
+        from rift.cgen import compile_c
+        csrc = self._csrc(src, threaded=threaded)
+        td = tempfile.mkdtemp(prefix="rift-ffi-")
+        out = os.path.join(td, "prog")
+        compile_c(csrc, out, "native", link_args=link_args,
+                  threaded=threaded)
+        os.chmod(out, 0o755)
+        return out
+
+    @unittest.skipUnless(HAS_GCC, "gcc required")
+    def test_libm_cos(self):
+        src = ("extern fn cos(x: f64) -> f64 !Unsafe\n\n"
+               "fn main() !IO,Unsafe:\n  print(cos(0.0))\n")
+        path = self._build_ex(src, link_args=("-lm",))
+        try:
+            lines, err, rc = run_native(path)
+        finally:
+            shutil.rmtree(os.path.dirname(path), ignore_errors=True)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(lines, ["1.0"])
+
+    @unittest.skipUnless(HAS_GCC, "gcc required")
+    def test_custom_object_str_ptr(self):
+        helper_c = r'''
+#include <stddef.h>
+#include <stdlib.h>
+#include <string.h>
+static char buf[128];
+const char *greet(const char *name) {
+    const char *pre = "hello ";
+    size_t n = strlen(pre);
+    memcpy(buf, pre, n); memcpy(buf + n, name, strlen(name) + 1);
+    return buf;
+}
+const char *maybe_greet(const char *name) {
+    if (!name || !*name) return NULL;
+    return greet(name);
+}
+void *box_long(long long v) { long long *p = (long long*)malloc(sizeof(long long)); *p = v; return p; }
+long long unbox_long(void *p) { return *(const long long*)p; }
+void *null_ptr(void) { return NULL; }
+'''
+        src = ("extern fn greet(name: str) -> str !Unsafe\n"
+               "extern fn maybe_greet(name: str) -> str? !Unsafe\n"
+               "extern fn box_long(v: i64) -> Ptr !Unsafe\n"
+               "extern fn unbox_long(p: Ptr) -> i64 !Unsafe\n"
+               "extern fn null_ptr() -> Ptr? !Unsafe\n\n"
+               "fn main() !IO,Unsafe:\n"
+               '  print(greet("rift"))\n'
+               '  print(maybe_greet("ffi"))\n'
+               '  print(maybe_greet(""))\n'
+               "  let p = box_long(123456789)\n"
+               "  print(unbox_long(p))\n"
+               "  print(null_ptr())\n")
+        with tempfile.TemporaryDirectory() as td:
+            cpath = os.path.join(td, "helper.c")
+            opath = os.path.join(td, "helper.o")
+            with open(cpath, "w") as fh:
+                fh.write(helper_c)
+            p = subprocess.run(["gcc", "-c", "-O2", cpath, "-o", opath],
+                               capture_output=True, text=True, timeout=60)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            path = self._build_ex(src, link_args=(opath,))
+            try:
+                lines, err, rc = run_native(path)
+            finally:
+                shutil.rmtree(os.path.dirname(path), ignore_errors=True)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(lines, ["hello rift", "hello ffi", "None",
+                                 "123456789", "None"])
+
+    def test_interp_e904(self):
+        src = ("extern fn cos(x: f64) -> f64 !Unsafe\n\n"
+               "fn main() !IO,Unsafe:\n  print(cos(0.0))\n")
+        _lines, err = run_interpreted(src)
+        self.assertIsNotNone(err)
+        self.assertEqual(err.code, "E904")
+
+    def test_threaded_wasm_and_link_wasi_e095(self):
+        from rift.cgen import CodegenError, compile_c
+        src = ("fn inc(m: Mutex[u64, @lvl(1)]) -> u64:\n"
+               "  m.lock()\n  m.set(m.get() + 1)\n  m.unlock()\n"
+               "  ret m.get()\n\n"
+               "fn main() !IO:\n"
+               "  mut m: Mutex[u64, @lvl(1)] = Mutex(0)\n"
+               "  let rs = par [inc(m), inc(m)]\n  print(rs)\n")
+        csrc_thr = self._csrc(src, threaded=True)
+        with tempfile.TemporaryDirectory() as td:
+            out = os.path.join(td, "x.wasm")
+            with self.assertRaises(CodegenError) as cm:
+                compile_c(csrc_thr, out, "wasi", threaded=True)
+            self.assertIn("E095", str(cm.exception))
+            with self.assertRaises(CodegenError) as cm:
+                compile_c(csrc_thr, out, "wasi", link_args=("foo.o",))
+            self.assertIn("E095", str(cm.exception))
+
+    def test_threaded_par_mutex_parity(self):
+        src = ("fn inc(m: Mutex[u64, @lvl(1)]) -> u64:\n"
+               "  m.lock()\n  m.set(m.get() + 1)\n  m.unlock()\n"
+               "  ret m.get()\n\n"
+               "fn main() !IO:\n"
+               "  mut m: Mutex[u64, @lvl(1)] = Mutex(0)\n"
+               "  let rs = par [inc(m), inc(m), inc(m), inc(m), inc(m)]\n"
+               "  mut total: u64 = 0\n"
+               "  for v in rs:\n"
+               "    total = total + v\n"
+               "  print(total)\n"
+               "  print(m.get())\n")
+        expected = ["15", "5"]
+        # interp + sequential native + WASI: identical order-insensitive
+        # aggregates (sum 1..5 == 15, counter == 5) on every backend.
+        for name, lines, stderr, rc in all_backends(src):
+            self.assertEqual(lines, expected, name)
+            self.assertEqual(rc, 0, f"{name}: {stderr}")
+        # threaded native: real pthreads, same aggregates.
+        if HAS_GCC:
+            path = self._build_ex(src, threaded=True)
+            try:
+                lines, err, rc = run_native(path)
+            finally:
+                shutil.rmtree(os.path.dirname(path), ignore_errors=True)
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(lines, expected)
+
+
+class TestThreadedTraps(unittest.TestCase):
+    """Traps inside --threaded par workers record into the branch arg
+    header and re-trap deterministically at join (branch order):
+    identical ERROR line, prior stdout flushed, rc=1 — never a lost
+    trap or abort() from a worker thread."""
+
+    def _build_threaded(self, src):
+        from rift.cgen import compile_c, generate_c
+        f = parse_source(src, "prog", "prog.rf")
+        prog, chk = prepare_program({"prog": f})
+        diags = chk.check_program()
+        if diags:
+            raise AssertionError(f"check errors: {[d.id for d in diags]}")
+        fns = lower_program(prog, chk)
+        csrc = generate_c(prog, fns, "prog::main", threaded=True)
+        td = tempfile.mkdtemp(prefix="rift-thrtrap-")
+        out = os.path.join(td, "prog")
+        compile_c(csrc, out, "native", threaded=True)
+        os.chmod(out, 0o755)
+        return out
+
+    @unittest.skipUnless(HAS_GCC, "gcc required")
+    def test_divzero_in_worker_propagates(self):
+        src = ("fn boom() -> i64:\n"
+               "  mut z: i64 = 0\n"
+               "  ret 10 / z\n\n"
+               "fn ok() -> i64:\n"
+               "  ret 7\n\n"
+               "fn main() !IO:\n"
+               '  print("before")\n'
+               "  let rs = par [ok(), boom()]\n"
+               "  print(rs)\n"
+               '  print("after")\n')
+        path = self._build_threaded(src)
+        try:
+            lines, err, rc = run_native(path)
+        finally:
+            shutil.rmtree(os.path.dirname(path), ignore_errors=True)
+        self.assertEqual(lines, ["before"])
+        self.assertEqual(rc, 1)
+        self.assertIn("ERROR E152 division by zero (at prog::boom)", err)
+
+    @unittest.skipUnless(HAS_GCC, "gcc required")
+    def test_fuel_exhaustion_in_worker_propagates(self):
+        src = ("fn spin() -> i64:\n"
+               "  mut i: i64 = 0\n"
+               "  while i >= 0:\n"
+               "    i = i + 1\n"
+               "  ret i\n\n"
+               "fn main() !IO:\n"
+               '  print("start")\n'
+               "  let rs = par [spin()]\n"
+               "  print(rs)\n")
+        path = self._build_threaded(src)
+        try:
+            lines, err, rc = run_native(path, env={"RIFT_FUEL": "2000"})
+        finally:
+            shutil.rmtree(os.path.dirname(path), ignore_errors=True)
+        self.assertEqual(lines, ["start"])
+        self.assertEqual(rc, 1)
+        self.assertIn("ERROR E901 fuel exhausted (at prog::spin)", err)
+
+    @unittest.skipUnless(HAS_GCC, "gcc required")
+    def test_mem_limit_in_worker_propagates(self):
+        src = ("type Item:\n"
+               "  a: i64\n"
+               "  b: i64\n\n"
+               "fn grow() -> i64:\n"
+               "  mut s: i64 = 0\n"
+               "  mut i: i64 = 0\n"
+               "  while i < 10000000:\n"
+               "    let it = Item(i, i + 1)\n"
+               "    s = s + it.a\n"
+               "    i = i + 1\n"
+               "  ret s\n\n"
+               "fn main() !IO:\n"
+               '  print("start")\n'
+               "  let rs = par [grow()]\n"
+               "  print(rs)\n")
+        path = self._build_threaded(src)
+        try:
+            lines, err, rc = run_native(path, env={"RIFT_MEM": "100000"})
+        finally:
+            shutil.rmtree(os.path.dirname(path), ignore_errors=True)
+        self.assertEqual(lines, ["start"])
+        self.assertEqual(rc, 1)
+        self.assertIn("ERROR E902 memory limit exceeded (at prog::grow)", err)
+
+
+class TestBindgenSqlite(unittest.TestCase):
+    """Live end-to-end: bindgen-generated bindings over a C shim
+    wrapping the real libsqlite3 (handle-returning API, since FFI v1
+    has no out-params)."""
+
+    SHIM_H = """
+void *sq_open_memory(void);
+int sq_exec(void *db, const char *sql);
+long long sq_query_count(void *db, const char *sql);
+void sq_close(void *db);
+"""
+
+    SHIM_C = r"""
+typedef struct sqlite3 sqlite3;
+typedef struct sqlite3_stmt sqlite3_stmt;
+int sqlite3_open(const char *filename, sqlite3 **ppDb);
+int sqlite3_exec(sqlite3 *db, const char *sql, int (*cb)(void*,int,char**,char**), void *arg, char **errmsg);
+int sqlite3_prepare_v2(sqlite3 *db, const char *zSql, int nByte, sqlite3_stmt **ppStmt, const char **pzTail);
+int sqlite3_step(sqlite3_stmt *stmt);
+long long sqlite3_column_int64(sqlite3_stmt *stmt, int iCol);
+int sqlite3_finalize(sqlite3_stmt *stmt);
+int sqlite3_close(sqlite3 *db);
+void *sq_open_memory(void) { sqlite3 *db = 0; sqlite3_open(":memory:", &db); return db; }
+int sq_exec(void *db, const char *sql) { return sqlite3_exec((sqlite3*)db, sql, 0, 0, 0); }
+long long sq_query_count(void *db, const char *sql) {
+    sqlite3_stmt *st = 0;
+    if (sqlite3_prepare_v2((sqlite3*)db, sql, -1, &st, 0) != 0) return -1;
+    long long v = -1;
+    if (sqlite3_step(st) == 100) v = sqlite3_column_int64(st, 0);
+    sqlite3_finalize(st);
+    return v;
+}
+void sq_close(void *db) { sqlite3_close((sqlite3*)db); }
+"""
+
+    def _find_sqlite(self):
+        import glob as _g
+        for pat in ("/usr/lib/*/libsqlite3.so.0", "/lib/*/libsqlite3.so.0",
+                    "/usr/lib/libsqlite3.so.0", "/lib/libsqlite3.so.0"):
+            hits = _g.glob(pat)
+            if hits:
+                return hits[0]
+        return None
+
+    @unittest.skipUnless(HAS_GCC, "gcc required")
+    def test_bindgen_sqlite_live(self):
+        lib = self._find_sqlite()
+        if not lib:
+            self.skipTest("libsqlite3.so.0 not found")
+        from rift.bindgen import bindgen_header
+        from rift.cgen import compile_c, generate_c
+        with tempfile.TemporaryDirectory() as td:
+            cpath = os.path.join(td, "shim.c")
+            opath = os.path.join(td, "shim.o")
+            with open(cpath, "w") as fh:
+                fh.write(self.SHIM_C)
+            p = subprocess.run(["gcc", "-c", "-O2", cpath, "-o", opath],
+                               capture_output=True, text=True, timeout=60)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            src = bindgen_header(self.SHIM_H, "shim.h") + (
+                "\nfn main() !IO,Unsafe:\n"
+                "  let db = sq_open_memory()\n"
+                '  print(sq_exec(db, "CREATE TABLE t (id INTEGER)"))\n'
+                '  print(sq_exec(db, "INSERT INTO t VALUES (10), (20), (30)"))\n'
+                '  print(sq_query_count(db, "SELECT COUNT(*) FROM t"))\n'
+                '  print(sq_query_count(db, "SELECT SUM(id) FROM t"))\n'
+                "  sq_close(db)\n")
+            f = parse_source(src, "prog", "prog.rf")
+            prog, chk = prepare_program({"prog": f})
+            diags = chk.check_program()
+            self.assertEqual([d.id for d in diags], [])
+            fns = lower_program(prog, chk)
+            csrc = generate_c(prog, fns, "prog::main")
+            out = os.path.join(td, "prog")
+            compile_c(csrc, out, "native", link_args=(opath, lib))
+            os.chmod(out, 0o755)
+            lines, err, rc = run_native(out)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(lines, ["0", "0", "3", "60"])
+
+
+class TestScalarFastPath(unittest.TestCase):
+    """Scalar-signature specialization: eligible fns get unboxed
+    helpers; traps must remain bit-identical across backends."""
+
+    def assert_all_agree(self, src, expected_lines=None):
+        results = {}
+        for name, lines, stderr, rc in all_backends(src):
+            results[name] = (lines, norm_err(stderr, rc), rc)
+        base = results["interp"]
+        for name, (lines, err, rc) in results.items():
+            self.assertEqual(lines, base[0], f"{name} stdout differs")
+            self.assertEqual(err, base[1], f"{name} error differs")
+            if expected_lines is not None:
+                self.assertEqual(lines, expected_lines, f"{name} output")
+        return results
+
+    def test_scalar_recursion_u64(self):
+        src = ("fn count(n: u64) -> u64:\n"
+               "  if n == 0:\n"
+               "    ret 0\n"
+               "  ret count(n - 1) + 1\n\n"
+               "fn main() !IO:\n"
+               "  print(count(100))\n")
+        self.assert_all_agree(src, ["100"])
+
+    def test_scalar_overflow_traps_identically(self):
+        src = ("fn boom(x: i64) -> i64:\n"
+               "  ret x + 1\n\n"
+               "fn main() !IO:\n"
+               "  print(boom(9223372036854775807))\n")
+        res = self.assert_all_agree(src)
+        for name, (_l, err, _rc) in res.items():
+            self.assertTrue(err and err.startswith("ERROR E152 integer overflow"),
+                            f"{name}: {err}")
+
+    def test_scalar_divzero_traps_identically(self):
+        src = ("fn dv(x: i64) -> i64:\n"
+               "  ret 10 / x\n\n"
+               "fn main() !IO:\n"
+               "  print(dv(0))\n")
+        res = self.assert_all_agree(src)
+        for name, (_l, err, _rc) in res.items():
+            self.assertTrue(err and err.startswith("ERROR E152 division by zero"),
+                            f"{name}: {err}")
+
+    def test_scalar_float_and_bool(self):
+        src = ("fn poly(x: f64) -> f64:\n"
+               "  ret x * x + 1.5\n\n"
+               "fn both(a: bool, b: bool) -> bool:\n"
+               "  ret a and b\n\n"
+               "fn main() !IO:\n"
+               "  print(poly(2.0))\n"
+               "  print(both(true, false))\n")
+        self.assert_all_agree(src, ["5.5", "false"])
+
+    def test_scalar_depth_trap(self):
+        src = ("fn down(n: i64) -> i64:\n"
+               "  if n <= 0:\n"
+               "    ret 0\n"
+               "  ret down(n - 1)\n\n"
+               "fn main() !IO:\n"
+               "  print(down(100000))\n")
+        res = self.assert_all_agree(src)
+        for name, (_l, err, _rc) in res.items():
+            self.assertTrue(err and err.startswith("ERROR E163"),
+                            f"{name}: {err}")
+
+
+class TestContractParity(unittest.TestCase):
+    """req/ens/old() lowered to native guards: identical traps and
+    snapshot semantics on interp, native, native-threaded, WASI."""
+
+    def assert_all_agree(self, src, expected_lines=None):
+        results = {}
+        for name, lines, stderr, rc in all_backends(src):
+            results[name] = (lines, norm_err(stderr, rc), rc)
+        base = results["interp"]
+        for name, (lines, err, rc) in results.items():
+            self.assertEqual(lines, base[0], f"{name} stdout differs")
+            self.assertEqual(err, base[1], f"{name} error differs")
+            if expected_lines is not None:
+                self.assertEqual(lines, expected_lines, f"{name} output")
+        return results
+
+    def test_req_violation_e171_everywhere(self):
+        src = ("fn half(x: i64) -> i64:\n"
+               "  req x > 0\n"
+               "  ens res * 2 == x\n"
+               "  ret x / 2\n\n"
+               "fn main() !IO:\n"
+               "  print(half(0 - 3))\n")
+        res = self.assert_all_agree(src)
+        for name, (_l, err, _rc) in res.items():
+            self.assertTrue(err and err.startswith("ERROR E171 req violated"),
+                            f"{name}: {err}")
+
+    def test_ens_violation_e172_everywhere(self):
+        src = ("fn bad(x: i64) -> i64:\n"
+               "  ens res > x\n"
+               "  ret x\n\n"
+               "fn main() !IO:\n"
+               "  print(bad(5))\n")
+        res = self.assert_all_agree(src)
+        for name, (_l, err, _rc) in res.items():
+            self.assertTrue(err and err.startswith("ERROR E172 ens violated"),
+                            f"{name}: {err}")
+
+    def test_old_snapshot_mutation(self):
+        src = ("fn push1(xs: [i64]) -> [i64]:\n"
+               "  ens xs.len() == old(xs).len() + 1\n"
+               "  mut ys = xs\n"
+               "  ys.append(9)\n"
+               "  ret ys\n\n"
+               "fn main() !IO:\n"
+               "  let a = [1, 2]\n"
+               "  print(push1(a).len())\n"
+               "  print(a.len())\n")
+        self.assert_all_agree(src, ["3", "3"])
+
+    @unittest.skipUnless(HAS_GCC, "gcc required")
+    def test_threaded_worker_contract_trap(self):
+        src = ("fn w(x: i64) -> i64:\n"
+               "  req x > 10\n"
+               "  ret x\n\n"
+               "fn main() !IO:\n"
+               '  print("go")\n'
+               "  let rs = par [w(3)]\n"
+               "  print(rs)\n")
+        from rift.cgen import compile_c, generate_c
+        f = parse_source(src, "prog", "prog.rf")
+        prog, chk = prepare_program({"prog": f})
+        self.assertEqual([d.id for d in chk.check_program()], [])
+        fns = lower_program(prog, chk)
+        csrc = generate_c(prog, fns, "prog::main", threaded=True)
+        with tempfile.TemporaryDirectory() as td:
+            out = os.path.join(td, "prog")
+            compile_c(csrc, out, "native", threaded=True)
+            os.chmod(out, 0o755)
+            lines, err, rc = run_native(out)
+        self.assertEqual(lines, ["go"])
+        self.assertEqual(rc, 1)
+        self.assertIn("ERROR E171 req violated (at prog::w)", err)
 
 
 if __name__ == "__main__":

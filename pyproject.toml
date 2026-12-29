@@ -6,6 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "rift-lang"
 version = "0.1.0"
 description = "RIFT — a programming language optimized for AI coding agents"
+license = { text = "MIT" }
 requires-python = ">=3.9"
 dependencies = []
 

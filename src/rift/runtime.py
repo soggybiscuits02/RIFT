@@ -35,9 +35,28 @@ class RiftTrap(Exception):
         return json.dumps(d, separators=(",", ":"), ensure_ascii=False)
 
 
+class PtrVal:
+    """Opaque FFI handle (Ptr). Identity is the address; no arithmetic."""
+    __slots__ = ("addr",)
+
+    def __init__(self, addr=0):
+        self.addr = int(addr)
+
+    def __eq__(self, other):
+        return isinstance(other, PtrVal) and self.addr == other.addr
+
+    def __hash__(self):
+        return hash(("PtrVal", self.addr))
+
+    def __repr__(self):
+        return f"ptr(0x{self.addr:x})"
+
+
 def fmt_value(v, _depth=0) -> str:
     # Tasks are cyclic (slots hold a __task self-reference); never
     # recurse into them, and cap depth for any other cyclic value.
+    if isinstance(v, PtrVal):
+        return f"ptr(0x{v.addr:x})"
     if isinstance(v, dict) and v.get("__type__") == "Task":
         _st = "done" if v.get("done") else f"state={v.get('state', 0)}"
         return f"Task({_st})"
@@ -163,6 +182,8 @@ class Ctx:
 
 
 def jsonable(v):
+    if isinstance(v, PtrVal):
+        return {"__ptr__": v.addr}
     if isinstance(v, tuple) and len(v) == 2 and v[0] == "__enum__":
         return {"__enum__": v[1]}
     if isinstance(v, dict):

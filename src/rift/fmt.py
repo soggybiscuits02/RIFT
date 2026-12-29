@@ -260,6 +260,9 @@ def format_item(it) -> str:
         if it.effects:
             eff = " !" + ",".join(it.effects)
         _async = "async " if getattr(it, "is_async", False) else ""
+        if getattr(it, "is_extern", False):
+            lines.append(f"{pub}extern fn {it.name}{generics}{params}{ret}{eff}")
+            return "\n".join(lines)
         lines.append(f"{pub}{_async}fn {it.name}{generics}{params}{ret}{eff}:")
         for r in it.reqs:
             lines.append(f"  req {format_expr(r, 2)}")

@@ -110,14 +110,15 @@ These are interpreter numbers; the architecture's latency claims
 §10 and are **not** claimed for v0.1. Native codegen exists today:
 RIR -> C -> gcc (native) and the same C via `zig cc` (WASI) —
 `cgen.py`. Measured on `bench/fib.rf` (30 x fib(22), best of 5,
-this sandbox; see `bench/RESULTS.md`): interpreter 11974.2 ms,
-native 369.5 ms, WASI under Node 2411.9 ms — identical output on
+this sandbox; see `bench/RESULTS.md` / `BENCHMARKS.md`): interpreter
+10993.8 ms, native 5.6 ms, WASI under Node 38.0 ms (scalar-specialized
+codegen; raw C ≈2 ms) — identical output on
 all three, and identical trap behaviour per SPEC.md
 "Cross-backend semantics". The same harness (`bench/bench.py`)
 also tracks the agent metrics: context tokens for an edit task
 (raw file vs `rift slice` vs `rift map`, chars as the exact proxy)
 and edit-to-diagnosis latency via `rift patch --verify --agent`
-(bad edit rejected in ~77ms, file untouched — measured in
+(bad edit rejected in ~73ms, file untouched — measured in
 `bench/RESULTS.md`).
 
 ## Roadmap (in order)
@@ -125,12 +126,44 @@ and edit-to-diagnosis latency via `rift patch --verify --agent`
 1. Native codegen v2: RIR → Cranelift (JIT for `run`/`test`,
    object for `build`) in the Rust port. The v0.1 C backend
    (gcc native + zig WASI, `cgen.py`) is the working reference.
+   Interim throughput work in `cgen.py`: `Val` structs bump-allocate
+   from a per-thread arena (generated code never frees `Val`s;
+   memory accounting stays logical), measured 2026-12-29 on this
+   sandbox (best-of-5, bench/fib.rf): native 369.5→240.8ms across
+   machines/runs is NOT the claim — same-machine arena-vs-calloc was
+   ~1.4x, and WASI improved 2411.9→344.5ms in the regenerated table
+   (wasi-libc calloc dominated). **Scalar-signature specialization
+   landed**: fns with all-scalar signatures (`i64/u64/f64/bool`) and
+   scalar-only RIR bodies (conservative eligibility fixpoint; dead
+   blocks excluded via reachability) get unboxed `_s` C helpers with
+   checked arithmetic, behind thin `Val` adapters — measured
+   2026-12-29 (best-of-5 incl. startup): native 240.8→5.6ms, WASI
+   344.5→38.0ms on bench/fib.rf; raw C `-O2` reference ≈2ms.
+   `req`/`ens`/`old()` also lowered to native guards
+   (`contractcheck`/`snapcopy`, spliced at entry/exit; straight-line
+   contract exprs on regular fns), closing the last backend parity
+   hole except `async` + branching contract expressions.
 2. Rust port crate-by-crate per the table above (the Python
    implementation is the reference semantics + test oracle).
-3. SMT: full functional translation for `@verify`; `@total`
-   variant proofs.
-4. Threaded native `par` (pthreads). (`par`/`Mutex[@lvl]` lower
-   with Tier-0 E150/E151 checks and interpreter interleaving
-   exploration; stackless `async` lowers to poll state machines;
-   `@derive` lowers AST-to-AST in `prepare_program`.)
+3. SMT: Tier-2 landed for the modelled subset (`@verify` QF_LIA
+   length/slice axioms + `@verify(bv)` QF_BV overflow obligations,
+   `E230` counterexamples, `E232` timeouts, `old()` snapshots);
+   remaining: full functional translation (loop invariants,
+   interprocedural summaries, array contents), `@total` variant
+   proofs.
+4. Threaded native `par` — **landed** (`--threaded`, native only):
+   cgen extracts each par branch's block range into its own C
+   function run on a pthread (`pthread_create`/`pthread_join`),
+   with a per-branch arg struct (slot pointers + captured registers)
+   and per-thread fuel/memory state merged back at join; `Mutex`
+   becomes a real `pthread_mutex_t`. Sequential remains the default
+   everywhere (deterministic `.rlog` replay); `--threaded` combined
+   with `--wasm`/`--trace`/`record`/`replay` fails loudly (`E095`).
+   Worker traps (`E901`/`E902`/`E152`/…) record into the branch arg
+   header (`tp_on_worker_trap` hook in `trap_now`, `pthread_exit`)
+   and re-trap deterministically at join in branch order.
+   (`par`/`Mutex[@lvl]` lower with Tier-0 E150/E151 checks and
+   interpreter interleaving exploration; stackless `async` lowers
+   to poll state machines; `@derive` lowers AST-to-AST in
+   `prepare_program`.)
 5. `riftd` daemon + LMDB store replacing the file cache.

@@ -41,6 +41,23 @@ def time_runs(cmd, reps):
     return best * 1000.0, out.strip()
 
 
+AGENT_EVAL_SECTION = '''
+## Agent eval (tooling differential, v3)
+
+`bench/agent_eval.py` runs the same scripted editor strategy through
+four tracks: warm `rift daemon` (scoped map + `patch verify_mode=test/
+prove` + `include_slice`), cold whole-file baseline, live Python
+(`unittest` subprocesses), and a Rust structural floor (no rustc in
+sandbox — labeled, no wall-clock). 9 RIFT tasks (6 single-file, 1
+Tier-2 `@verify(bv)`, 2 multi-file ~70-fn projects): daemon **2263
+tokens / 37 turns / 366ms** vs baseline **8695 / 70 / 1527ms**
+(3.84x fewer tokens, 1.9x fewer turns, 4.2x faster), both 9/9.
+Multi-file subset: 9.0x fewer tokens (scoped map), single-file:
+2.73x tokens / 9.3x wall. Full tables, methodology, and caveats:
+`bench/AGENT_EVAL.md`; raw data in `bench/agent_eval_results.json`.
+'''
+
+
 def main():
     quick = "--quick" in sys.argv
     reps = 3 if quick else 5
@@ -121,7 +138,7 @@ def main():
                f"| edit -> NDJSON diagnosis (`patch --verify --agent`, bad edit) | {patch_ms:.1f} |",
                f"| `rift run examples/hello.rf` (startup+run) | {run_ms:.1f} |",
                f"| `rift sandbox examples/hello.rf` (startup+run) | {sandbox_ms:.1f} |", ""]
-        text = "\n".join(md)
+        text = "\n".join(md) + AGENT_EVAL_SECTION
         print(text)
         if not quick:
             with open(os.path.join(ROOT, "bench", "RESULTS.md"), "w") as fh:

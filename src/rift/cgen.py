@@ -41,9 +41,11 @@ def _sy(qname: str) -> str:
 RUNTIME_C = r"""
 #define _POSIX_C_SOURCE 200809L
 #define _DEFAULT_SOURCE 1
+#define _DEFAULT_SOURCE 1
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <inttypes.h>
 #include <stdint.h>
 #include <stdbool.h>
 #include <math.h>
@@ -51,7 +53,7 @@ RUNTIME_C = r"""
 #include <ctype.h>
 #include <unistd.h>
 
-enum { T_NONE, T_INT, T_FLOAT, T_STR, T_BOOL, T_LIST, T_STRUCT, T_ENUM, T_ERR };
+enum { T_NONE, T_INT, T_FLOAT, T_STR, T_BOOL, T_LIST, T_STRUCT, T_ENUM, T_ERR, T_PTR };
 typedef struct Val Val;
 struct Val {
     int tag;
@@ -61,20 +63,39 @@ struct Val {
     Val **elems;            /* LIST items / STRUCT field values */
     char **fnames;          /* STRUCT field names */
     long len, cap;
+    void *user;             /* PTR payload / threaded Mutex pthread_mutex_t* */
 };
 
-static long long fuel_remaining = -1;
-static long long mem_used = 0;
-static long long mem_limit = -1;
-static int call_depth = 0;
-static const char *trap_code = "", *trap_msg = "", *trap_sym = "";
-static int trap_fallible = 0;
+typedef struct RiftChunk { struct RiftChunk *next; size_t used, cap; } RiftChunk;
+
+/* Per-thread runtime state (threaded mode: _Thread_local; default:
+   single-threaded globals, same storage). Each par branch runs against
+   its own child state; fuel is split so the total budget is preserved,
+   and children merge usage back at join. */
+static _Thread_local long long fuel_remaining = -1;
+static _Thread_local long long mem_used = 0;
+static _Thread_local long long mem_limit = -1;
+static _Thread_local int call_depth = 0;
+static _Thread_local const char *trap_code = "", *trap_msg = "", *trap_sym = "";
+static _Thread_local int trap_fallible = 0;
+static _Thread_local RiftChunk *rift_chunk = NULL;
+static _Thread_local int tp_is_worker = 0;
+static _Thread_local const char *tp_code = "", *tp_msg = "", *tp_sym = "";
+static _Thread_local void *tp_hdr = NULL;
+static void (*tp_on_worker_trap)(void) = NULL;
 
 static void die_trap(void) {
     fprintf(stderr, "ERROR %s %s (at %s)\n", trap_code, trap_msg, trap_sym);
     exit(1);
 }
 static Val *trap_now(const char *code, const char *msg, const char *sym) {
+    if (tp_is_worker && tp_on_worker_trap) {
+        /* threaded par worker: record into the branch arg header and
+           exit the thread; the parent re-traps deterministically at
+           join (first trapping branch, in branch order, wins). */
+        tp_code = code; tp_msg = msg; tp_sym = sym;
+        tp_on_worker_trap();   /* never returns */
+    }
     trap_code = code; trap_msg = msg; trap_sym = sym; trap_fallible = 0;
     die_trap();
     return NULL;
@@ -87,11 +108,34 @@ static Val *trap_fallible_ret(const char *code, const char *msg, const char *sym
 }
 static void clear_trap(void) { trap_fallible = 0; trap_code = ""; trap_msg = ""; trap_sym = ""; }
 
-static Val *box(int tag) { Val *v = (Val*)calloc(1, sizeof(Val)); v->tag = tag; return v; }
+/* Val structs are never freed by generated code (memory accounting
+   is the logical mem_used counter; lists/structs payloads are freed
+   separately), so box() bump-allocates zeroed Vals from a growable
+   arena instead of one calloc per value. Threaded builds give every
+   worker thread its own arena (rift_chunk is _Thread_local there).
+   Arena memory is reclaimed by the OS at process exit. */
+static void *rift_arena_alloc(size_t n) {
+    n = (n + 15) & ~(size_t)15;
+    RiftChunk *ch = rift_chunk;
+    if (!ch || ch->used + n > ch->cap) {
+        size_t cap = (size_t)1 << 20;
+        if (n > cap) cap = n;
+        ch = (RiftChunk*)malloc(sizeof(RiftChunk) + cap);
+        if (!ch) trap_now("E902", "memory limit exceeded", "std::alloc");
+        ch->next = rift_chunk; ch->used = 0; ch->cap = cap;
+        rift_chunk = ch;
+    }
+    void *p = (char*)(ch + 1) + ch->used;
+    ch->used += n;
+    memset(p, 0, n);
+    return p;
+}
+static Val *box(int tag) { Val *v = (Val*)rift_arena_alloc(sizeof(Val)); v->tag = tag; return v; }
 static Val *mk_none(void) { return box(T_NONE); }
 static Val *mk_int(int64_t x) { Val *v = box(T_INT); v->i = x; return v; }
 static Val *mk_float(double x) { Val *v = box(T_FLOAT); v->f = x; return v; }
 static Val *mk_bool(int x) { Val *v = box(T_BOOL); v->i = x ? 1 : 0; return v; }
+static Val *mk_ptr(void *p) { Val *v = box(T_PTR); v->user = p; return v; }
 static Val *mk_strn(const char *s, size_t n) {
     Val *v = box(T_STR); char *p = (char*)malloc(n + 1);
     memcpy(p, s, n); p[n] = 0; v->s = p; v->len = (long)n; return v;
@@ -117,6 +161,16 @@ static void list_push(Val *l, Val *x) {
         l->elems = (Val**)realloc(l->elems, sizeof(Val*) * (size_t)l->cap);
     }
     l->elems[l->len++] = x;
+}
+static Val *snap_copy(Val *v) {
+    if (!v) return v;
+    if (v->tag == T_LIST) {
+        Val *r = mk_list(NULL, 0);
+        for (long k = 0; k < v->len; k++) list_push(r, v->elems[k]);
+        return r;
+    }
+    if (v->tag == T_STRUCT) return mk_struct(v->s, v->fnames, v->elems, v->len);
+    return v;
 }
 
 static int truthy(Val *v) {
@@ -155,6 +209,7 @@ static char *fmt_val(Val *v, char *buf, size_t cap) {
         case T_INT: snprintf(buf, cap, "%lld", (long long)v->i); break;
         case T_FLOAT: fmt_float(v->f, buf, cap); break;
         case T_ENUM: snprintf(buf, cap, "%s", v->s); break;
+        case T_PTR: snprintf(buf, cap, "ptr(%p)", v->user); break;
         case T_STR: snprintf(buf, cap, "%s", v->s); break;
         case T_LIST: {
             size_t o = 0; buf[0] = 0;
@@ -200,6 +255,7 @@ static int val_eq(Val *a, Val *b) {
         case T_NONE: return 1;
         case T_INT: case T_BOOL: return a->i == b->i;
         case T_FLOAT: return a->f == b->f;
+        case T_PTR: return a->user == b->user;
         case T_STR: case T_ENUM: return strcmp(a->s, b->s) == 0;
         case T_LIST:
             if (a->len != b->len) return 0;
@@ -688,6 +744,80 @@ static void init_limits(void) {
 """
 
 
+RUNTIME_THREAD_C = r"""
+__RUNTIME_BASE__
+#include <pthread.h>
+/* Branch arg headers: first member of every ParArg struct. A worker
+   that traps records code/msg/sym here and pthread_exits; the parent
+   re-traps at join in branch order. take/consumed/mem_used mirror the
+   normal fuel+memory merge so the trap path merges identically. */
+typedef struct { const char *code, *msg, *sym; long long take, consumed, mem_used; } ParTrapHdr;
+static void rift_on_worker_trap(void) {
+    ParTrapHdr *h = (ParTrapHdr*)tp_hdr;
+    if (h) {
+        h->code = tp_code; h->msg = tp_msg; h->sym = tp_sym;
+        h->consumed = (h->take < 0) ? 0 : (h->take - fuel_remaining);
+        h->mem_used = mem_used;
+    }
+    pthread_exit(NULL);
+}
+__attribute__((constructor)) static void rift_trap_hook(void) {
+    tp_on_worker_trap = rift_on_worker_trap;
+}
+static Val *mutex_new_val(Val *init, long long level, const char *sym) {
+    char *names[3] = { "value", "locked", "level" };
+    Val *vals[3] = { init, mk_bool(0), mk_int(level) };
+    Val *v = mk_struct("Mutex", names, vals, 3);
+    pthread_mutex_t *mm = (pthread_mutex_t*)malloc(sizeof(pthread_mutex_t));
+    if (!mm || pthread_mutex_init(mm, NULL) != 0)
+        trap_now("E300", "pthread_mutex_init failed", sym);
+    v->user = mm;
+    return v;
+}
+static Val *mutex_lock_val(Val *m, const char *sym) {
+    if (!m || m->tag != T_STRUCT || !m->user)
+        trap_now("E166", "lock of non-mutex value", sym);
+    Val *lk = field_get(m, "locked", sym);
+    if (lk && lk->i) trap_now("E166", "mutex already locked (deadlock)", sym);
+    pthread_mutex_lock((pthread_mutex_t*)m->user);
+    field_set(m, "locked", mk_bool(1), sym);
+    return mk_none();
+}
+static Val *mutex_unlock_val(Val *m, const char *sym) {
+    if (!m || m->tag != T_STRUCT || !m->user)
+        trap_now("E166", "unlock of non-mutex value", sym);
+    Val *lk = field_get(m, "locked", sym);
+    if (!lk || !lk->i) trap_now("E166", "unlock of unlocked mutex", sym);
+    field_set(m, "locked", mk_bool(0), sym);
+    pthread_mutex_unlock((pthread_mutex_t*)m->user);
+    return mk_none();
+}
+"""
+
+_THREAD_GLOBALS = """static _Thread_local long long fuel_remaining = -1;
+static _Thread_local long long mem_used = 0;
+static _Thread_local long long mem_limit = -1;
+static _Thread_local int call_depth = 0;
+static _Thread_local const char *trap_code = "", *trap_msg = "", *trap_sym = "";
+static _Thread_local int trap_fallible = 0;
+static _Thread_local RiftChunk *rift_chunk = NULL;
+static _Thread_local int tp_is_worker = 0;
+static _Thread_local const char *tp_code = "", *tp_msg = "", *tp_sym = "";
+static _Thread_local void *tp_hdr = NULL;
+static void (*tp_on_worker_trap)(void) = NULL;"""
+_PLAIN_GLOBALS = """static long long fuel_remaining = -1;
+static long long mem_used = 0;
+static long long mem_limit = -1;
+static int call_depth = 0;
+static const char *trap_code = "", *trap_msg = "", *trap_sym = "";
+static int trap_fallible = 0;
+static RiftChunk *rift_chunk = NULL;
+static int tp_is_worker = 0;
+static const char *tp_code = "", *tp_msg = "", *tp_sym = "";
+static void *tp_hdr = NULL;
+static void (*tp_on_worker_trap)(void) = NULL;"""
+
+
 def _c_str(s: str) -> str:
     return json.dumps(s, ensure_ascii=False)
 
@@ -722,9 +852,10 @@ def _ty_spec(ty):
 
 
 class CGen:
-    def __init__(self, prog, fns):
+    def __init__(self, prog, fns, threaded=False):
         self.prog = prog
         self.fns = fns
+        self.threaded = threaded
         self.errors = []
         self.structs_c = self._struct_tables()
 
@@ -749,17 +880,28 @@ class CGen:
     def generate(self, entry_qname):
         if entry_qname not in self.fns:
             raise CodegenError(f"E300: entry function '{entry_qname}' not in RIR")
-        out = [RUNTIME_C, self.structs_c]
+        if self.threaded:
+            runtime = RUNTIME_THREAD_C.replace("__RUNTIME_BASE__", RUNTIME_C)
+        else:
+            runtime = RUNTIME_C.replace(_THREAD_GLOBALS, _PLAIN_GLOBALS)
+        out = [runtime, self.structs_c]
+        self.scalar = self._compute_scalar()
         # forward declarations
         for qname, fn in sorted(self.fns.items()):
             params = ", ".join("Val *a%d" % i for i in range(len(fn.get("params", []))))
             out.append(f"static Val *{_sy(qname)}_impl({params});")
             out.append(f"static Val *{_sy(qname)}({params});")
+            if qname in self.scalar:
+                meta = self.scalar[qname]
+                cps = ", ".join(_SCALAR_CTYPE[k] for k in meta["params"]) or "void"
+                out.append(f"static {_SCALAR_CTYPE[meta['ret']]} {_sy(qname)}_s({cps});")
         _pollers = sorted(q for q in self.fns if q.endswith("__poll"))
         if _pollers:
             out.append("\n".join(self._task_helpers(_pollers)))
         for qname, fn in sorted(self.fns.items()):
             out.append(self._wrapper(qname, fn))
+            if qname in self.scalar:
+                out.append(self._scalar_impl(qname, fn, self.scalar[qname]))
             out.append(self._impl(qname, fn))
         out.append("int main(void) {")
         out.append("    init_limits();")
@@ -847,7 +989,378 @@ class CGen:
             "}",
         ])
 
+    def _ffi_impl(self, qname, fn):
+        """Marshalling wrapper for an extern fn: RIFT Val* calling
+        convention (the _impl signature) -> C11 types -> C symbol."""
+        sig = self.prog.fns.get(qname)
+        csym = fn["extern"]
+        sym = _c_str(qname)
+        params = ", ".join("Val *a%d" % i for i in range(len(fn.get("params", []))))
+        lines = [f"static Val *{_sy(qname)}_impl({params}) {{"]
+        ctypes = []
+        for i, (_pn, pty, _own, _sec) in enumerate(sig.params):
+            ct = _ffi_ctype(pty)
+            ctypes.append(ct)
+            lines.extend(_ffi_unmarshal(i, pty, sym))
+        ret_ty = sig.ret
+        cret = _ffi_ctype(ret_ty)
+        lines.append(f"    extern {cret} {csym}({', '.join(ctypes) if ctypes else 'void'});")
+        call_args = ", ".join(f"c{i}" for i in range(len(sig.params)))
+        if cret == "void":
+            lines.append(f"    {csym}({call_args});")
+            lines.append("    return mk_none();")
+        else:
+            lines.append(f"    {cret} __r = {csym}({call_args});")
+            lines.append(f"    {_ffi_marshal_return(ret_ty, sym)}")
+        lines.append("}")
+        return "\n".join(lines)
+
+# ------------------------------------------------------------ scalar fast-path
+    def _compute_scalar(self):
+        eligible = set()
+        for qname, sig in self.prog.fns.items():
+            if qname not in self.fns or self.fns[qname].get("extern"):
+                continue
+            if _scalar_sig_type(sig.ret) is None:
+                continue
+            if any(_scalar_sig_type(p[1]) is None for p in sig.params):
+                continue
+            eligible.add(qname)
+        metas = {}
+        changed = True
+        while changed:
+            changed = False
+            for qname in list(eligible):
+                meta = self._scalar_check(qname, eligible)
+                if meta is None:
+                    eligible.discard(qname)
+                    metas.pop(qname, None)
+                    changed = True
+                else:
+                    metas[qname] = meta
+        return metas
+
+    def _scalar_check(self, qname, eligible):
+        sig = self.prog.fns.get(qname)
+        fn = self.fns.get(qname)
+        if sig is None or fn is None or fn.get("extern"):
+            return None
+        decl = sig.decl
+        if decl is not None and (decl.reqs or decl.enss
+                                 or getattr(decl, "is_async", False)):
+            return None
+        pk = [_scalar_sig_type(p[1]) for p in sig.params]
+        rk = _scalar_sig_type(sig.ret)
+        if rk is None or any(k is None for k in pk):
+            return None
+        param_slots = fn.get("param_slots", [])
+        if len(param_slots) != len(pk):
+            return None
+        slottypes = dict(zip(param_slots, pk))
+        regtypes = {}
+
+        def set_reg(r, t):
+            if not isinstance(r, int):
+                return False
+            old = regtypes.get(r)
+            if old is None:
+                regtypes[r] = t
+                return True
+            return False
+
+        reach = _reachable_blocks(fn)
+        insts = [inst for b in reach for inst in fn["blocks"][str(b)]["insts"]]
+        for _ in range(len(insts) + len(fn["blocks"]) + 4):
+            changed = False
+            for inst in insts:
+                op = inst.get("op")
+                if op == "const":
+                    v = inst.get("val")
+                    if isinstance(v, bool):
+                        t = "bool"
+                    elif isinstance(v, (int, float)):
+                        t = ("const", v)
+                    else:
+                        return None
+                    r = inst.get("dst")
+                    if r in regtypes and regtypes[r] != t:
+                        return None
+                    if set_reg(r, t):
+                        changed = True
+                elif op == "load":
+                    st = slottypes.get(inst.get("slot"))
+                    if st is None:
+                        continue
+                    r = inst.get("dst")
+                    if r in regtypes and regtypes[r] != st:
+                        return None
+                    if set_reg(r, st):
+                        changed = True
+                elif op == "store":
+                    st = regtypes.get(inst.get("src"))
+                    if st is None:
+                        continue
+                    slot = inst.get("slot")
+                    cur = slottypes.get(slot)
+                    if isinstance(st, tuple):
+                        ck = _sc_const_kind(st[1])
+                        if ck is None:
+                            return None
+                        if cur is None:
+                            slottypes[slot] = ck
+                            changed = True
+                        elif _sc_unify_kind(cur, st[1]) is None:
+                            return None
+                    else:
+                        if cur is None:
+                            slottypes[slot] = st
+                            changed = True
+                        elif cur != st:
+                            return None
+                elif op == "binop":
+                    ta = regtypes.get(inst.get("a"))
+                    tb = regtypes.get(inst.get("b"))
+                    if ta is None or tb is None:
+                        continue
+                    bop = inst.get("bin")
+                    if bop in _CMP_OPS:
+                        if _sc_unify(ta, tb) is None:
+                            return None
+                        t = "bool"
+                    elif bop in ("and", "or"):
+                        ka = ta if not isinstance(ta, tuple) else "bool"
+                        kb = tb if not isinstance(tb, tuple) else "bool"
+                        if ka != "bool" or kb != "bool":
+                            return None
+                        t = "bool"
+                    elif bop in ("+", "-", "*", "/", "%"):
+                        t = _sc_unify(ta, tb)
+                        if t not in ("i64", "u64", "f64"):
+                            return None
+                    else:
+                        return None
+                    r = inst.get("dst")
+                    if r in regtypes and regtypes[r] != t:
+                        return None
+                    if set_reg(r, t):
+                        changed = True
+                elif op == "unop":
+                    ta = regtypes.get(inst.get("a"))
+                    if ta is None:
+                        continue
+                    k = ta if not isinstance(ta, tuple) \
+                        else _sc_const_kind(ta[1])
+                    if inst.get("un") == "!":
+                        if k != "bool":
+                            return None
+                        t = "bool"
+                    elif inst.get("un") == "-":
+                        if k not in ("i64", "f64"):
+                            return None
+                        t = k
+                    else:
+                        return None
+                    r = inst.get("dst")
+                    if r in regtypes and regtypes[r] != t:
+                        return None
+                    if set_reg(r, t):
+                        changed = True
+                elif op == "call":
+                    callee = inst.get("callee") or ""
+                    if callee not in eligible or inst.get("propagate"):
+                        return None
+                    csig = self.prog.fns.get(callee)
+                    if csig is None:
+                        return None
+                    cpk = [_scalar_sig_type(p[1]) for p in csig.params]
+                    crk = _scalar_sig_type(csig.ret)
+                    args = inst.get("args", [])
+                    if crk is None or len(args) != len(cpk):
+                        return None
+                    ready = True
+                    for a, want in zip(args, cpk):
+                        ta = regtypes.get(a)
+                        if ta is None:
+                            ready = False
+                            break
+                        if isinstance(ta, tuple):
+                            if _sc_unify_kind(want, ta[1]) is None:
+                                return None
+                        elif ta != want:
+                            return None
+                    if not ready:
+                        continue
+                    r = inst.get("dst")
+                    if r in regtypes and regtypes[r] != crk:
+                        return None
+                    if set_reg(r, crk):
+                        changed = True
+                elif op in ("fueltick", "drop", "dup"):
+                    pass
+                else:
+                    return None
+            if not changed:
+                break
+        # final validation: every referenced slot typed, every inst
+        # operand typed, every term's value typed compatibly
+        referenced_slots = set(param_slots)
+        for blk in fn["blocks"].values():
+            for inst in blk["insts"]:
+                if inst.get("slot"):
+                    referenced_slots.add(inst["slot"])
+        for slot in referenced_slots:
+            if slot not in slottypes:
+                return None
+
+        def t_of(reg):
+            return regtypes.get(reg)
+
+        def kind_matches(reg, want):
+            t = t_of(reg)
+            if t is None:
+                return False
+            if isinstance(t, tuple):
+                return _sc_unify_kind(want, t[1]) is not None
+            return t == want
+
+        for b in reach:
+            blk = fn["blocks"][str(b)]
+            for inst in blk["insts"]:
+                op = inst.get("op")
+                if op == "binop":
+                    if t_of(inst.get("a")) is None or t_of(inst.get("b")) is None:
+                        return None
+                elif op == "call":
+                    for a in inst.get("args", []):
+                        if t_of(a) is None:
+                            return None
+                    if t_of(inst.get("dst")) is None:
+                        return None
+                elif op == "load":
+                    if t_of(inst.get("dst")) is None:
+                        return None
+                elif op == "store":
+                    if t_of(inst.get("src")) is None:
+                        return None
+            term = blk.get("term") or {}
+            if term.get("kind") == "ret":
+                if not kind_matches(term.get("val"), rk):
+                    return None
+            elif term.get("kind") == "branch":
+                if not kind_matches(term.get("cond"), "bool"):
+                    return None
+        return {"params": pk, "ret": rk, "regtypes": regtypes,
+                "slottypes": slottypes}
+
+    def _scalar_impl(self, qname, fn, meta):
+        sym = _c_str(qname)
+        regtypes = meta["regtypes"]
+        slottypes = meta["slottypes"]
+        pk, rk = meta["params"], meta["ret"]
+        cparams = ", ".join(f"{_SCALAR_CTYPE[k]} a{i}"
+                            for i, k in enumerate(pk)) or "void"
+        lines = [f"static {_SCALAR_CTYPE[rk]} {_sy(qname)}_s({cparams}) {{"]
+        lines.append(f"    if (++call_depth > 1000) trap_now(\"E163\", \"call depth exceeded (possible unbounded recursion)\", {sym});")
+        for slot in sorted(slottypes):
+            lines.append(f"    {_SCALAR_CTYPE[slottypes[slot]]} slot_{sanitize(slot)} = {_sc_zero(slottypes[slot])};")
+        for i, slot in enumerate(fn.get("param_slots", [])):
+            lines.append(f"    slot_{sanitize(slot)} = a{i};")
+        for r in sorted(regtypes):
+            t = regtypes[r]
+            kind = _sc_const_kind(t[1]) if isinstance(t, tuple) else t
+            lines.append(f"    {_SCALAR_CTYPE[kind]} v{r} = {_sc_zero(kind)};")
+        for bid in sorted(_reachable_blocks(fn)):
+            blk = fn["blocks"][str(bid)]
+            lines.append(f"  L{bid}:;")
+            for inst in blk["insts"]:
+                lines.extend(self._scalar_inst(qname, inst, meta))
+            term = blk.get("term") or {"kind": "ret", "val": None}
+            if term.get("kind") == "ret":
+                v = term.get("val")
+                ret = f"({_SCALAR_CTYPE[rk]})v{v}" if v is not None else _sc_zero(rk)
+                lines.append(f"    call_depth--; return {ret};")
+            elif term.get("kind") == "jump":
+                lines.append(f"    goto L{term['to']};")
+            elif term.get("kind") == "branch":
+                lines.append(f"    if (v{term['cond']}) goto L{term['then']}; else goto L{term['else']};")
+        lines.append(f"    call_depth--; return {_sc_zero(rk)};")
+        lines.append("}")
+        return "\n".join(lines)
+
+    def _scalar_inst(self, qname, inst, meta):
+        sym = _c_str(qname)
+        regtypes = meta["regtypes"]
+        slottypes = meta["slottypes"]
+        op = inst.get("op")
+        dst = inst.get("dst")
+        L = []
+        if op == "fueltick":
+            L.append(f"    charge_fuel({inst.get('cost', 1)}, {sym});")
+        elif op == "const":
+            L.append(f"    v{dst} = {_sc_literal(inst.get('val'))};")
+        elif op == "load":
+            L.append(f"    v{dst} = slot_{sanitize(inst['slot'])};")
+        elif op == "store":
+            sk = slottypes[inst["slot"]]
+            L.append(f"    slot_{sanitize(inst['slot'])} = ({_SCALAR_CTYPE[sk]})v{inst['src']};")
+        elif op == "binop":
+            bop = inst["bin"]
+            a, b = inst["a"], inst["b"]
+            if bop in ("and", "or"):
+                cop = "&&" if bop == "and" else "||"
+                L.append(f"    v{dst} = (v{a} {cop} v{b});")
+                return L
+            common = _sc_unify(regtypes[a], regtypes[b])
+            ct = _SCALAR_CTYPE[common]
+            va, vb = f"({ct})v{a}", f"({ct})v{b}"
+            if bop in _CMP_OPS or common == "f64":
+                L.append(f"    v{dst} = ({va} {bop} {vb});")
+            elif bop in ("+", "-", "*"):
+                fnname = {"+": "add", "-": "sub", "*": "mul"}[bop]
+                L.append(f"    {{ {ct} __r; if (__builtin_{fnname}_overflow({va}, {vb}, &__r)) trap_now(\"E152\", \"integer overflow\", {sym}); v{dst} = __r; }}")
+            elif bop in ("/", "%"):
+                L.append(f"    if ({vb} == 0) trap_now(\"E152\", \"division by zero\", {sym});")
+                if common == "i64":
+                    L.append(f"    if ({va} == INT64_MIN && {vb} == -1) trap_now(\"E152\", \"integer overflow\", {sym});")
+                L.append(f"    v{dst} = ({va} {bop} {vb});")
+        elif op == "unop":
+            a = inst["a"]
+            ta = regtypes[a]
+            k = ta if not isinstance(ta, tuple) else _sc_const_kind(ta[1])
+            if inst.get("un") == "!":
+                L.append(f"    v{dst} = !v{a};")
+            elif k == "i64":
+                L.append(f"    if (v{a} == INT64_MIN) trap_now(\"E152\", \"integer overflow\", {sym});")
+                L.append(f"    v{dst} = -v{a};")
+            else:
+                L.append(f"    v{dst} = -v{a};")
+        elif op == "call":
+            callee = inst["callee"]
+            csig = self.prog.fns[callee]
+            cpk = [_scalar_sig_type(p[1]) for p in csig.params]
+            args = ", ".join(f"({_SCALAR_CTYPE[k]})v{a}"
+                             for a, k in zip(inst.get("args", []), cpk))
+            L.append(f"    v{dst} = {_sy(callee)}_s({args});")
+        elif op in ("drop", "dup"):
+            pass
+        return L
+
+    def _scalar_adapter(self, qname, fn, meta):
+        pk, rk = meta["params"], meta["ret"]
+        params = ", ".join("Val *a%d" % i for i in range(len(pk)))
+        args = ", ".join(_sc_unbox(f"a{i}", k) for i, k in enumerate(pk))
+        return "\n".join([
+            f"static Val *{_sy(qname)}_impl({params}) {{",
+            f"    {_SCALAR_CTYPE[rk]} __r = {_sy(qname)}_s({args});",
+            f"    return {_sc_box('__r', rk)};",
+            "}",
+        ])
+
     def _impl(self, qname, fn):
+        if fn.get("extern"):
+            return self._ffi_impl(qname, fn)
+        if qname in getattr(self, "scalar", {}):
+            return self._scalar_adapter(qname, fn, self.scalar[qname])
         sizes = {int(k): v for k, v in fn.get("val_sizes", {}).items()}
         # collect registers + slots (declare all)
         regs = set()
@@ -876,22 +1389,218 @@ class CGen:
             for inst in blk["insts"]:
                 if inst.get("op") == "const" and isinstance(inst.get("dst"), int):
                     self._consts[inst["dst"]] = inst.get("val")
+        skip = {}
+        spawn_info = {}
+        pre = []
+        if self.threaded:
+            pre, skip, spawn_info = self._extract_pars(qname, fn, sizes)
         for bid in sorted(fn["blocks"], key=lambda x: int(x)):
+            if int(bid) in skip:
+                continue
             blk = fn["blocks"][bid]
             lines.append(f"  L{bid}:;")
             for inst in blk["insts"]:
-                lines.extend(self._inst(qname, inst, sizes))
+                if id(inst) in spawn_info:
+                    lines.extend(self._par_spawn_code(qname, spawn_info[id(inst)]))
+                else:
+                    lines.extend(self._inst(qname, inst, sizes))
             term = blk.get("term") or {"kind": "ret", "val": None}
             if term.get("kind") == "ret":
                 v = term.get("val")
                 lines.append(f"    return v{v};" if v is not None else "    return mk_none();")
             elif term.get("kind") == "jump":
-                lines.append(f"    goto L{term['to']};")
+                lines.append(f"    goto L{skip.get(term['to'], term['to'])};")
             elif term.get("kind") == "branch":
-                lines.append(f"    if (truthy(v{term['cond']})) goto L{term['then']}; else goto L{term['else']};")
+                lines.append(f"    if (truthy(v{term['cond']})) goto L{skip.get(term['then'], term['then'])}; else goto L{skip.get(term['else'], term['else'])};")
         lines.append("    return mk_none();")
         lines.append("}")
-        return "\n".join(lines)
+        return "\n".join(pre + lines)
+
+    # ------------------------------------------------------------ threaded par
+    def _extract_pars(self, qname, fn, sizes):
+        """Threaded-par extraction: each par branch block-range becomes
+        its own C function run on a pthread. Validation per site: no
+        `ret` terms inside branches, no control flow escaping the
+        branch ranges, disjoint ranges. Failing sites stay sequential
+        (flow-through in the parent function, results identical)."""
+        from .rir import _defs_uses
+        blocks = fn["blocks"]
+        pre, skip, spawn_info = [], {}, {}
+        par_counter = 0
+
+        def targets(term):
+            k = (term or {}).get("kind")
+            if k == "jump":
+                return [term["to"]]
+            if k == "branch":
+                return [term["then"], term["else"]]
+            return []
+
+        for bid in sorted(blocks, key=lambda x: int(x)):
+            for inst in blocks[bid]["insts"]:
+                if inst.get("op") != "parbegin":
+                    continue
+                tasks = inst.get("tasks") or []
+                join_bb = inst.get("join")
+                if not tasks or join_bb is None:
+                    continue
+                entries = [t["entry"] for t in tasks]
+                branch_sets, ok = [], True
+                for e in entries:
+                    stop_i = (set(entries) - {e}) | {join_bb}
+                    inset, stack = set(), [e]
+                    while stack:
+                        b = stack.pop()
+                        if b in inset or b in stop_i:
+                            continue
+                        if str(b) not in blocks:
+                            ok = False
+                            continue
+                        inset.add(b)
+                        term = blocks[str(b)].get("term") or {}
+                        if term.get("kind") == "ret":
+                            ok = False
+                        stack.extend(targets(term))
+                    for b in inset:
+                        for t in targets(blocks[str(b)].get("term")):
+                            if t not in inset and t not in stop_i:
+                                ok = False
+                    branch_sets.append(inset)
+                seen = set()
+                for sset in branch_sets:
+                    if seen & sset:
+                        ok = False
+                    seen |= sset
+                if not ok or seen & set(skip.keys()):
+                    continue
+                branches = []
+                for bi, inset in enumerate(branch_sets):
+                    stop_i = (set(entries) - {entries[bi]}) | {join_bb}
+                    meta = self._par_branch_fn(qname, blocks, sizes,
+                                               par_counter, bi, inset,
+                                               stop_i, _defs_uses)
+                    branches.append(meta)
+                    pre.append(meta["src"])
+                    for b in inset:
+                        skip[b] = join_bb
+                spawn_info[id(inst)] = {"branches": branches}
+                par_counter += 1
+        return pre, skip, spawn_info
+
+    def _par_branch_fn(self, qname, blocks, sizes, par_idx, bi, inset,
+                       stop, defs_uses):
+        base = _sy(qname)
+        argtype = f"ParArg_{base}_{par_idx}_{bi}"
+        fnname = f"{base}__par{par_idx}_{bi}"
+        slot_names, regs_ref, regs_def = set(), set(), set()
+        for b in inset:
+            blk = blocks[str(b)]
+            for inst in blk["insts"]:
+                defs, uses, _e, _c = defs_uses(inst)
+                regs_def.update(x for x in defs if isinstance(x, int))
+                regs_ref.update(x for x in uses if isinstance(x, int))
+                if inst.get("slot"):
+                    slot_names.add(inst["slot"])
+                for sname in inst.get("slots") or []:
+                    slot_names.add(sname)
+                if inst.get("op") == "drop" and isinstance(inst.get("val"), int):
+                    regs_ref.add(inst["val"])
+                if inst.get("op") == "const":
+                    regs_ref.discard(inst.get("val")) if isinstance(inst.get("val"), int) else None
+            term = blk.get("term") or {}
+            if isinstance(term.get("val"), int):
+                regs_ref.add(term["val"])
+            if isinstance(term.get("cond"), int):
+                regs_ref.add(term["cond"])
+        reg_ins = sorted(regs_ref - regs_def)
+        slot_list = sorted(slot_names)
+        fields = ["ParTrapHdr hdr;"]
+        fields += [f"Val **f_slot_{sanitize(s)};" for s in slot_list]
+        fields += [f"Val *f_v{r};" for r in reg_ins]
+        fields.append("long long mem_limit; int depth;")
+        L = [f"typedef struct {{ {' '.join(fields)} }} {argtype};",
+             f"static void *{fnname}(void *arg) {{",
+             f"    {argtype} *A = ({argtype}*)arg;",
+             "    tp_is_worker = 1; tp_hdr = &A->hdr;",
+             "    fuel_remaining = A->hdr.take;",
+             "    mem_limit = A->mem_limit;",
+             "    mem_used = 0;",
+             "    call_depth = A->depth;"]
+        for s in slot_list:
+            L.append(f"    Val *slot_{sanitize(s)} = *A->f_slot_{sanitize(s)};")
+        for r in reg_ins:
+            L.append(f"    Val *v{r} = A->f_v{r};")
+        for r in sorted((regs_ref | regs_def) - set(reg_ins)):
+            L.append(f"    Val *v{r} = NULL;")
+
+        def exit_lines():
+            out = [f"    *A->f_slot_{sanitize(s)} = slot_{sanitize(s)};"
+                   for s in slot_list]
+            out.append("    A->hdr.consumed = (A->hdr.take < 0) ? 0 : (A->hdr.take - fuel_remaining);")
+            out.append("    A->hdr.mem_used = mem_used;")
+            out.append("    return NULL;")
+            return out
+
+        for b in sorted(inset):
+            blk = blocks[str(b)]
+            L.append(f"  L{b}:;")
+            for inst in blk["insts"]:
+                L.extend(self._inst(qname, inst, sizes))
+            term = blk.get("term") or {}
+            k = term.get("kind")
+            if k == "jump":
+                if term["to"] in stop:
+                    L.extend(exit_lines())
+                else:
+                    L.append(f"    goto L{term['to']};")
+            elif k == "branch":
+                t_then, t_else = term["then"] in stop, term["else"] in stop
+                if t_then and t_else:
+                    L.extend(exit_lines())
+                elif t_then:
+                    L.append(f"    if (!truthy(v{term['cond']})) goto L{term['else']};")
+                    L.extend(exit_lines())
+                elif t_else:
+                    L.append(f"    if (truthy(v{term['cond']})) goto L{term['then']};")
+                    L.extend(exit_lines())
+                else:
+                    L.append(f"    if (truthy(v{term['cond']})) goto L{term['then']}; else goto L{term['else']};")
+            else:
+                L.extend(exit_lines())
+        L.append("    return NULL;")
+        L.append("}")
+        return {"src": "\n".join(L), "fnname": fnname, "argtype": argtype,
+                "slots": slot_list, "reg_ins": reg_ins}
+
+    def _par_spawn_code(self, qname, info):
+        sym = _c_str(qname)
+        L = ["    {"]
+        branches = info["branches"]
+        for i, m in enumerate(branches):
+            L.append(f"    {m['argtype']} A{i}; pthread_t th{i};")
+        for i, m in enumerate(branches):
+            for s in m["slots"]:
+                L.append(f"    A{i}.f_slot_{sanitize(s)} = &slot_{sanitize(s)};")
+            for r in m["reg_ins"]:
+                L.append(f"    A{i}.f_v{r} = v{r};")
+            L.append(f"    A{i}.hdr.code = NULL; A{i}.hdr.take = fuel_remaining;"
+                     f" A{i}.hdr.consumed = 0; A{i}.hdr.mem_used = 0;"
+                     f" A{i}.mem_limit = mem_limit; A{i}.depth = call_depth;")
+        for i, m in enumerate(branches):
+            L.append(f"    pthread_create(&th{i}, NULL, {m['fnname']}, &A{i});")
+        for i, m in enumerate(branches):
+            L.append(f"    pthread_join(th{i}, NULL);")
+        for i, m in enumerate(branches):
+            L.append(f"    if (A{i}.hdr.code) trap_now(A{i}.hdr.code, A{i}.hdr.msg, A{i}.hdr.sym);")
+        cons = " + ".join(f"A{i}.hdr.consumed" for i in range(len(branches)))
+        mems = " + ".join(f"A{i}.hdr.mem_used" for i in range(len(branches)))
+        L.append(f"    if (fuel_remaining >= 0) {{ fuel_remaining -= ({cons});"
+                 f" if (fuel_remaining < 0) trap_now(\"E901\", \"fuel exhausted\", {sym}); }}")
+        L.append(f"    mem_used += ({mems});"
+                 f" if (mem_limit >= 0 && mem_used > mem_limit)"
+                 f" trap_now(\"E902\", \"memory limit exceeded\", {sym});")
+        L.append("    }")
+        return L
 
     def _err_check(self, var, propagate):
         if propagate:
@@ -1069,10 +1778,16 @@ class CGen:
             L.append(f"    v{dst} = task_field_or_none(v{inst['obj']}, \"result\");")
         elif op == "taskawait":
             L.append(f"    v{dst} = task_await(v{inst['obj']}, {sym});")
+        elif op == "mutexnew" and self.threaded:
+            L.append(f"    v{dst} = mutex_new_val(v{inst.get('val')}, {int(inst.get('level', 0))}LL, {sym});")
         elif op == "mutexnew":
             L.append(f"    {{ Val *__vals[] = {{v{inst.get('val')}, mk_bool(0), mk_int({int(inst.get('level', 0))})}};"
                      f" char *__names[] = {{(char*)\"value\", (char*)\"locked\", (char*)\"level\"}};"
                      f" v{dst} = mk_struct(\"Mutex\", __names, __vals, 3); }}")
+        elif op == "lock" and self.threaded:
+            L.append(f"    v{dst} = mutex_lock_val(v{inst['obj']}, {sym});")
+        elif op == "unlock" and self.threaded:
+            L.append(f"    v{dst} = mutex_unlock_val(v{inst['obj']}, {sym});")
         elif op == "lock":
             L.append(f"    {{ Val *__m = v{inst['obj']};"
                      f" if (!__m || __m->tag != T_STRUCT) trap_now(\"E166\", \"lock of non-mutex value\", {sym});"
@@ -1085,6 +1800,12 @@ class CGen:
                      f" Val *__l = field_get(__m, \"locked\", {sym});"
                      f" if (!__l || !__l->i) trap_now(\"E166\", \"unlock of unlocked mutex\", {sym});"
                      f" field_set(__m, \"locked\", mk_bool(0), {sym}); v{dst} = mk_none(); }}")
+        elif op == "contractcheck":
+            kind = inst.get("kind", "req")
+            code = "E171" if kind == "req" else "E172"
+            L.append(f"    if (!truthy(v{inst.get('val')})) trap_now(\"{code}\", \"{kind} violated\", {sym});")
+        elif op == "snapcopy":
+            L.append(f"    v{dst} = snap_copy(v{inst.get('src')});")
         elif op == "parbegin":
             L.append("    /* parbegin: branches execute sequentially in branch order on native/WASI */")
         elif op == "parjoin":
@@ -1192,6 +1913,14 @@ class CGen:
         if method in ("push", "append"):
             return [f"    if ({obj}->tag != T_LIST) trap_now(\"E153\", \"push on non-list\", {sym});"
                     f"    list_push({obj}, {args[0]}); v{dst} = mk_none();"]
+        if method == "pop":
+            return [f"    {{ Val *__r = mk_none(); if ({obj}->tag == T_LIST && {obj}->len > 0) {{ __r = {obj}->elems[{obj}->len - 1]; {obj}->len--; }} v{dst} = __r; }}"]
+        if method == "slice":
+            return [f"    {{ long __lo = {args[0]} ? (long){args[0]}->i : 0; long __hi = {args[1]} ? (long){args[1]}->i : {obj}->len; long __n = {obj}->len;"
+                    f" if (__lo < 0) __lo = 0; if (__lo > __n) __lo = __n; if (__hi < 0) __hi = 0; if (__hi > __n) __hi = __n;"
+                    f" if (__hi < __lo) __hi = __lo;"
+                    f" if ({obj}->tag == T_STR) v{dst} = mk_strn({obj}->s + __lo, __hi - __lo);"
+                    f" else v{dst} = mk_list({obj}->elems + __lo, __hi - __lo); }}"]
         if method == "contains":
             return [f"    {{ int __f = 0; if ({obj}->tag == T_LIST) for (long k = 0; k < {obj}->len; k++) if (val_eq({obj}->elems[k], {args[0]})) __f = 1;"
                     f" if ({obj}->tag == T_STR) __f = strstr({obj}->s, {args[0]}->s) != NULL;"
@@ -1249,8 +1978,226 @@ class CGen:
         return [f"    v{dst} = mk_none();"]
 
 
-def generate_c(prog, fns, entry_qname) -> str:
-    return CGen(prog, fns).generate(entry_qname)
+# ------------------------------------------------------------ scalar fast-path
+# Functions whose signature is all unboxed scalars (i64/u64/f64/bool)
+# and whose RIR body stays within a scalar-safe op set get an unboxed
+# C helper `{sy}_s` plus a thin Val adapter as their _impl. Call
+# sites inside scalar helpers call `_s` directly (0 allocations);
+# Val callers go through the wrapper -> adapter. Eligibility is
+# conservative: any doubt (unknown types, mixed slots, unsafe ops,
+# contracts, propagate calls) falls back to the Val path.
+_SCALAR_CTYPE = {"i64": "int64_t", "u64": "uint64_t", "f64": "double",
+                 "bool": "int"}
+_CMP_OPS = {"==", "!=", "<", "<=", ">", ">="}
+
+
+def _reachable_blocks(fn):
+    """Block ids reachable from fn['entry'] via jump/branch terms.
+    Dead blocks (e.g. fallthrough leftovers) must not poison scalar
+    eligibility or emission."""
+    blocks = fn["blocks"]
+    reach = set()
+    stack = [fn.get("entry", 0)]
+    while stack:
+        b = stack.pop()
+        if b in reach or str(b) not in blocks:
+            continue
+        reach.add(b)
+        term = blocks[str(b)].get("term") or {}
+        if term.get("kind") == "jump":
+            stack.append(term["to"])
+        elif term.get("kind") == "branch":
+            stack.extend([term["then"], term["else"]])
+    return reach
+
+
+def _scalar_sig_type(ty):
+    if ty[0] == "int" and len(ty) > 2 and ty[2] == 64:
+        return "i64" if ty[1] else "u64"
+    if ty[0] == "float" and (len(ty) < 2 or ty[1] == 64):
+        return "f64"
+    if ty[0] == "bool":
+        return "bool"
+    return None
+
+
+def _sc_fits(v, kind):
+    if kind == "i64":
+        return -(2 ** 63) <= v <= 2 ** 63 - 1
+    if kind == "u64":
+        return 0 <= v < 2 ** 64
+    return False
+
+
+def _sc_const_kind(v):
+    if isinstance(v, bool):
+        return "bool"
+    if isinstance(v, int):
+        if _sc_fits(v, "i64"):
+            return "i64"
+        if _sc_fits(v, "u64"):
+            return "u64"
+        return None
+    if isinstance(v, float):
+        return "f64"
+    return None
+
+
+def _sc_unify_kind(kind, v):
+    if kind in ("i64", "u64"):
+        return kind if isinstance(v, int) and not isinstance(v, bool) \
+            and _sc_fits(v, kind) else None
+    if kind == "f64":
+        return "f64" if isinstance(v, (int, float)) \
+            and not isinstance(v, bool) else None
+    if kind == "bool":
+        return "bool" if isinstance(v, bool) else None
+    return None
+
+
+def _sc_unify(ta, tb):
+    ca = isinstance(ta, tuple)
+    cb = isinstance(tb, tuple)
+    if ca and cb:
+        va, vb = ta[1], tb[1]
+        if isinstance(va, float) or isinstance(vb, float):
+            return "f64"
+        if _sc_fits(va, "i64") and _sc_fits(vb, "i64"):
+            return "i64"
+        if _sc_fits(va, "u64") and _sc_fits(vb, "u64"):
+            return "u64"
+        return None
+    if ca:
+        return _sc_unify_kind(tb, ta[1])
+    if cb:
+        return _sc_unify_kind(ta, tb[1])
+    return ta if ta == tb else None
+
+
+def _sc_literal(v):
+    if isinstance(v, bool):
+        return "1" if v else "0"
+    if isinstance(v, int):
+        return f"{v}LL" if -(2 ** 63) <= v <= 2 ** 63 - 1 else f"{v}ULL"
+    r = repr(float(v))
+    return r if ("." in r or "e" in r or "E" in r) else r + ".0"
+
+
+def _sc_unbox(v, kind):
+    if kind == "i64":
+        return f"(int64_t){v}->i"
+    if kind == "u64":
+        return f"(uint64_t){v}->i"
+    if kind == "f64":
+        return f"({v}->tag == T_FLOAT ? {v}->f : (double){v}->i)"
+    return f"({v}->i != 0)"
+
+
+def _sc_box(v, kind):
+    if kind == "i64":
+        return f"mk_int((int64_t)({v}))"
+    if kind == "u64":
+        return f"mk_int((int64_t)(uint64_t)({v}))"
+    if kind == "f64":
+        return f"mk_float((double)({v}))"
+    return f"mk_bool({v})"
+
+
+def _sc_zero(kind):
+    return "0.0" if kind == "f64" else "0"
+
+
+def _ffi_ctype(ty):
+    """RIFT checker type -> C11 type for extern marshalling."""
+    if ty[0] == "opt":
+        return _ffi_ctype(ty[1])
+    if ty[0] == "int":
+        bits = ty[2] if len(ty) > 2 else 64
+        return {(True, 64): "int64_t", (False, 64): "uint64_t",
+                (True, 32): "int32_t", (False, 32): "uint32_t",
+                (True, 16): "int32_t", (False, 16): "uint32_t",
+                (True, 8): "int32_t", (False, 8): "uint32_t"}.get((bool(ty[1]), bits), "int64_t")
+    if ty[0] == "float":
+        return "float" if (len(ty) > 1 and ty[1] == 32) else "double"
+    if ty[0] == "bool":
+        return "_Bool"
+    if ty[0] == "str":
+        return "const char*"
+    if ty[0] == "ptr":
+        return "void*"
+    if ty[0] == "void":
+        return "void"
+    return "int64_t"
+
+
+def _ffi_unmarshal(i, ty, sym):
+    """Val* a<i> -> C local c<i>, with safety checks."""
+    v = f"a{i}"
+    c = f"c{i}"
+    pre = f"    if (!{v}) trap_now(\"E153\", \"ffi argument is None\", {sym});"
+    if ty[0] == "opt":
+        inner = ty[1]
+        if inner[0] == "ptr":
+            return [pre,
+                    f"    void *{c} = ({v}->tag == T_NONE) ? NULL : "
+                    f"({v}->tag == T_PTR ? {v}->user : (trap_now(\"E153\", \"ffi Ptr? argument is not a Ptr\", {sym}), NULL));"]
+        return [pre, f"    {c} = {v}->i;"]  # unreachable (checker rejects)
+    if ty[0] == "int":
+        bits = ty[2] if len(ty) > 2 else 64
+        ct = _ffi_ctype(ty)
+        if bits == 32 and ty[1]:
+            return [f"    if (!{v} || {v}->tag != T_INT || {v}->i < INT32_MIN || {v}->i > INT32_MAX) "
+                    f"trap_now(\"E152\", \"ffi i32 argument out of range\", {sym});",
+                    f"    {ct} {c} = ({ct}){v}->i;"]
+        if bits == 32:
+            return [f"    if (!{v} || {v}->tag != T_INT || {v}->i < 0 || {v}->i > 4294967295LL) "
+                    f"trap_now(\"E152\", \"ffi u32 argument out of range\", {sym});",
+                    f"    {ct} {c} = ({ct}){v}->i;"]
+        return [pre, f"    {ct} {c} = ({ct}){v}->i;"]
+    if ty[0] == "float":
+        ct = _ffi_ctype(ty)
+        return [pre, f"    {ct} {c} = ({ct})({v}->tag == T_FLOAT ? {v}->f : (double){v}->i);"]
+    if ty[0] == "bool":
+        return [pre, f"    _Bool {c} = {v}->i != 0;"]
+    if ty[0] == "str":
+        return [f"    if (!{v} || {v}->tag != T_STR) trap_now(\"E153\", \"ffi str argument is not a string\", {sym});",
+                f"    if (strlen({v}->s) != (size_t){v}->len) trap_now(\"E153\", \"ffi str argument contains interior NUL\", {sym});",
+                f"    const char *{c} = {v}->s;"]
+    if ty[0] == "ptr":
+        return [f"    if (!{v} || {v}->tag != T_PTR) trap_now(\"E153\", \"ffi Ptr argument is not a Ptr\", {sym});",
+                f"    void *{c} = {v}->user;"]
+    return [pre, f"    int64_t {c} = {v}->i;"]
+
+
+def _ffi_marshal_return(ty, sym):
+    """C __r -> Val* return line."""
+    if ty[0] == "opt":
+        inner = ty[1]
+        if inner[0] == "str":
+            return f"    return __r ? mk_str(__r) : mk_none();"
+        if inner[0] == "ptr":
+            return f"    return __r ? mk_ptr(__r) : mk_none();"
+        return "    return mk_none();"
+    if ty[0] == "int":
+        bits = ty[2] if len(ty) > 2 else 64
+        if bits == 64 and not ty[1]:
+            return "    return mk_int((int64_t)(uint64_t)__r);"
+        return "    return mk_int((int64_t)__r);"
+    if ty[0] == "float":
+        return "    return mk_float((double)__r);"
+    if ty[0] == "bool":
+        return "    return mk_bool(__r ? 1 : 0);"
+    if ty[0] == "str":
+        return (f"    if (!__r) trap_now(\"E153\", \"ffi returned NULL for str\", {sym});\n"
+                "    return mk_str(__r);")
+    if ty[0] == "ptr":
+        return (f"    if (!__r) trap_now(\"E153\", \"ffi returned NULL for Ptr\", {sym});\n"
+                "    return mk_ptr(__r);")
+    return "    return mk_none();"
+
+
+def generate_c(prog, fns, entry_qname, threaded=False) -> str:
+    return CGen(prog, fns, threaded=threaded).generate(entry_qname)
 
 
 def find_zig():
@@ -1265,8 +2212,10 @@ def find_zig():
         return None
 
 
-def compile_c(csrc: str, out_path: str, target: str = "native") -> str:
-    """target: 'native' (gcc) or 'wasi' (zig cc). Returns out_path."""
+def compile_c(csrc: str, out_path: str, target: str = "native",
+              link_args=(), threaded=False) -> str:
+    """target: 'native' (gcc) or 'wasi' (zig cc). link_args are extra
+    linker inputs (object paths / -l<lib>). Returns out_path."""
     import os
     import tempfile
     src_path = out_path + ".c"
@@ -1277,8 +2226,15 @@ def compile_c(csrc: str, out_path: str, target: str = "native") -> str:
         if not cc:
             raise CodegenError("E300: native backend needs gcc/cc/clang on PATH")
         cmd = [cc, "-O2", "-std=c11", "-Wall", "-Wextra", "-Wno-unused-parameter",
-               "-Wno-unused-variable", src_path, "-o", out_path, "-lm"]
+               "-Wno-unused-variable", src_path, "-o", out_path]
+        if threaded:
+            cmd.append("-pthread")
+        cmd += list(link_args) + ["-lm"]
     elif target == "wasi":
+        if threaded:
+            raise CodegenError("E095: threaded par not supported on wasm32-wasi")
+        if link_args:
+            raise CodegenError("E095: --link-obj/--link are native-only (not supported for --wasm)")
         zig = find_zig()
         if not zig:
             raise CodegenError("E300: WASI backend needs `zig` (pip install ziglang)")

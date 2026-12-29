@@ -104,6 +104,7 @@ class FnDef:
     kind: str = "fn"                     # fn | test | prop | verify
     title: str = ""                      # original test/prop/verify name
     is_async: bool = False               # async fn -> Task[T] at call sites
+    is_extern: bool = False              # extern fn -> native FFI, no body
 
 
 @dataclass

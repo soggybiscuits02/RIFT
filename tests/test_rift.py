@@ -1089,8 +1089,8 @@ test "add works":
                 tools = rpc({"jsonrpc": "2.0", "id": 2,
                              "method": "tools/list"})["result"]["tools"]
                 self.assertEqual([t["name"] for t in tools],
-                                 ["rift_map", "rift_slice", "rift_patch",
-                                  "rift_check", "rift_test"])
+                                 ["rift_map", "rift_impact", "rift_slice",
+                                  "rift_patch", "rift_check", "rift_test"])
                 r = call("rift_map", {}, 3)
                 self.assertIn("fn add(a: u64, b: u64)", r["content"][0]["text"])
                 r = call("rift_slice", {"symbol": "add"}, 4)
@@ -1136,6 +1136,639 @@ prop "first plus"(x: u64):
                 fh.write(src)
             r = cli(["test", "app.rf"], cwd=d)
             self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+
+
+
+def _solver_or_skip(case):
+    from rift.prove import solver_available
+    if not solver_available():
+        case.skipTest("no SMT solver (z3 binary or python z3 package)")
+
+
+def _prove_entry(src, suffix):
+    from rift.prove import prove_program
+    prog, _chk, _diags = compile_src(src)
+    for entry in prove_program(prog, only_marked=True):
+        if entry["symbol"].endswith(suffix):
+            return entry
+    raise AssertionError(f"no prove entry for {suffix}")
+
+
+class TestOldSnapshots(unittest.TestCase):
+    """old(x): pre-call snapshots, shallow-copied, ens-only (E168)."""
+
+    def test_old_len_survives_body_mutation(self):
+        src = """\
+fn grow(xs: [u64], v: u64) -> u64:
+  req xs.len() < 10
+  ens res == old(xs).len() + 1
+  xs.push(v)
+  ret xs.len()
+
+fn main() !IO:
+  mut ys = [1, 2]
+  print(grow(ys, 9))
+  print(ys.len())
+"""
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "app.rf"), "w") as fh:
+                fh.write(src)
+            r = cli(["run", "app.rf"], cwd=d)
+            self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+            self.assertEqual(r.stdout, "3\n3\n")  # ens held; caller list mutated
+
+    def test_old_general_expr(self):
+        src = """\
+fn bump(x: u64) -> u64:
+  req x < 100
+  ens res == old(x + 1) + 1
+  ret x + 2
+"""
+        _p, _c, diags = compile_src(src)
+        self.assertEqual([d.id for d in diags], [])
+        m, _prog, _fns = machine_for(src)
+        self.assertEqual(m.call_checked("main::bump", [5]), 7)
+
+    def test_old_outside_ens_e168(self):
+        for src in (
+            "fn f(x: u64) -> u64:\n  req old(x) > 0\n  ret x\n",
+            "fn f(x: u64) -> u64:\n  ret old(x)\n",
+            "fn f(x: u64) -> u64:\n  ens res == old(old(x))\n  ret x\n",
+        ):
+            _p, _c, diags = compile_src(src)
+            self.assertIn("E168", [d.id for d in diags], src)
+
+
+class TestTier2Prove(unittest.TestCase):
+    """Tier-2 SMT: lens/slice axioms, @verify(bv), E230/E232."""
+
+    def test_lia_ens_proved(self):
+        _solver_or_skip(self)
+        e = _prove_entry("""\
+@verify
+fn window(xs: [u64], lo: u64, hi: u64) -> [u64]:
+  req lo <= hi
+  req hi <= xs.len()
+  ens res.len() == hi - lo
+  ret xs.slice(lo, hi)
+""", "::window")
+        self.assertEqual(e["status"], "proved", e["detail"])
+        self.assertEqual(e["mode"], "int")
+
+    def test_lia_ens_refuted_counterexample(self):
+        _solver_or_skip(self)
+        e = _prove_entry("""\
+@verify
+fn window(xs: [u64], lo: u64, hi: u64) -> [u64]:
+  req hi <= xs.len()
+  ens res.len() == hi - lo
+  ret xs.slice(lo, hi)
+""", "::window")
+        self.assertEqual(e["status"], "refuted")
+        ce = [o for o in e["detail"] if o["kind"] == "ens"][0]["counterexample"]
+        self.assertIn("xs_len", ce)
+        self.assertGreater(ce["lo"], ce["hi"])  # the only way the ens can fail
+
+    def test_bounds_obligation_refuted(self):
+        _solver_or_skip(self)
+        # Tier-0 also flags this (E112); prove_program is exercised
+        # directly, as `check --prove` gates on Tier-0-clean programs.
+        e = _prove_entry("""\
+@verify
+fn get2(xs: [u64]) -> u64:
+  ens res >= 0
+  ret xs[2]
+""", "::get2")
+        bounds = [o for o in e["detail"] if o["kind"] == "bounds"]
+        self.assertTrue(bounds)
+        self.assertEqual(bounds[0]["status"], "refuted")
+        self.assertIn("xs_len", bounds[0]["counterexample"])
+
+    def test_bv_overflow_proved_and_refuted(self):
+        _solver_or_skip(self)
+        good = _prove_entry("""\
+@verify(bv)
+fn addc(a: u64, b: u64) -> u64:
+  req a <= 100
+  req b <= 100
+  ens res <= 200
+  ret a + b
+""", "::addc")
+        self.assertEqual(good["status"], "proved", good["detail"])
+        self.assertEqual(good["mode"], "bv")
+        bad = _prove_entry("""\
+@verify(bv)
+fn addc(a: u64, b: u64) -> u64:
+  ens res >= a
+  ret a + b
+""", "::addc")
+        self.assertEqual(bad["status"], "refuted")
+        ovf = [o for o in bad["detail"] if o["kind"] == "overflow"][0]
+        ce = ovf["counterexample"]
+        self.assertGreaterEqual(ce["a"] + ce["b"], 1 << 64)
+
+    def test_bv_sdiv_intmin_counterexample(self):
+        _solver_or_skip(self)
+        e = _prove_entry("""\
+@verify(bv)
+fn sdiv(a: i64, b: i64) -> i64:
+  req b != 0
+  ens res == a / b
+  ret a / b
+""", "::sdiv")
+        ovf = [o for o in e["detail"] if o["kind"] == "overflow"]
+        self.assertEqual(len(ovf), 1)
+        self.assertEqual(ovf[0]["counterexample"],
+                         {"a": -9223372036854775808, "b": -1})
+
+    def test_old_len_and_pop_axioms_proved(self):
+        _solver_or_skip(self)
+        e = _prove_entry("""\
+@verify
+fn grow(xs: [u64], v: u64) -> u64:
+  req xs.len() < 10
+  ens res == old(xs).len() + 1
+  xs.push(v)
+  ret xs.len()
+""", "::grow")
+        self.assertEqual(e["status"], "proved", e["detail"])
+        e = _prove_entry("""\
+@verify
+fn popit(xs: [u64]) -> u64:
+  req xs.len() > 0
+  ens res == old(xs).len() - 1
+  xs.pop()
+  ret xs.len()
+""", "::popit")
+        self.assertEqual(e["status"], "proved", e["detail"])
+        e = _prove_entry("""\
+@verify
+fn shrink(xs: [u64]) -> u64:
+  req xs.len() > 0
+  ens res == old(xs).len() - 1
+  let y = xs.pop()
+  ret xs.len()
+""", "::shrink")
+        self.assertEqual(e["status"], "proved", e["detail"])
+
+    def test_branch_and_early_ret_proved(self):
+        _solver_or_skip(self)
+        e = _prove_entry("""\
+@verify
+fn sign(x: i64) -> i64:
+  req x >= -100
+  req x <= 100
+  ens res >= 0
+  if x < 0:
+    ret -x
+  ret x
+""", "::sign")
+        self.assertEqual(e["status"], "proved", e["detail"])
+
+    def test_divzero_refuted(self):
+        _solver_or_skip(self)
+        e = _prove_entry("""\
+@verify
+fn zerodiv(a: u64, b: u64) -> u64:
+  ens res == a / b
+  ret a / b
+""", "::zerodiv")
+        dz = [o for o in e["detail"] if o["kind"] == "divzero"][0]
+        self.assertEqual(dz["status"], "refuted")
+        self.assertEqual(dz["counterexample"]["b"], 0)
+
+    def test_model_value_parsing(self):
+        from rift.prove import _model_pairs, _parse_smt_value
+        text = """(model
+  (define-fun a () Int (- 5))
+  (define-fun b () (_ BitVec 64) #x0000000000000007)
+  (define-fun c () (_ BitVec 64) (_ bv3 64))
+  (define-fun d () Int 42)
+)"""
+        pairs = _model_pairs(text)
+        self.assertEqual(_parse_smt_value(pairs["a"]), -5)
+        self.assertEqual(_parse_smt_value(pairs["b"]), 7)
+        self.assertEqual(_parse_smt_value(pairs["c"]), 3)
+        self.assertEqual(_parse_smt_value(pairs["d"]), 42)
+
+    def test_cli_prove_e230(self):
+        _solver_or_skip(self)
+        src = """\
+@verify
+fn window(xs: [u64], lo: u64, hi: u64) -> [u64]:
+  req hi <= xs.len()
+  ens res.len() == hi - lo
+  ret xs.slice(lo, hi)
+"""
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "app.rf"), "w") as fh:
+                fh.write(src)
+            r = cli(["check", "app.rf", "--prove", "--agent"], cwd=d)
+            self.assertEqual(r.returncode, 1)
+            rows = [json.loads(x) for x in r.stdout.splitlines() if x.startswith("{")]
+            diags = [x for x in rows if x.get("id") == "E230"]
+            self.assertEqual(len(diags), 1)
+            self.assertGreater(diags[0]["counterexample"]["lo"],
+                               diags[0]["counterexample"]["hi"])
+
+
+
+class TestDevMcpV2(unittest.TestCase):
+    """dev-mcp upgrades: verify_mode test/prove, include_slice, freshness."""
+
+    SRC = """\
+fn add(a: u64, b: u64) -> u64:
+  ret a + b
+
+test "add works":
+  assert add(1, 2) == 3
+"""
+
+    def _dev(self, d):
+        from rift.devmcp import DevMcp
+        with open(os.path.join(d, "app.rf"), "w") as fh:
+            fh.write(self.SRC)
+        return DevMcp(d)
+
+    def test_patch_test_mode_and_slice_on_tier0_failure(self):
+        with tempfile.TemporaryDirectory() as d:
+            dev = self._dev(d)
+            # Tier-0 failure: slice of the on-disk symbol rides along,
+            # and the rejected text does not poison the cached store.
+            r = dev.call("rift_patch", {
+                "symbol": "add", "target": d, "include_slice": True,
+                "replacement": "fn add(a: u64, b: u64) -> u64:\n  ret a + \"x\"\n"})
+            self.assertFalse(r["ok"])
+            self.assertEqual(r["diagnostics"][0]["id"], "E101")
+            self.assertIn("ret a + b", r["slice"])
+            self.assertIn("fn add(a: u64, b: u64)", dev.call("rift_map", {"target": d}))
+            # test mode: clean-but-wrong patch applies, tests fail in-call
+            r = dev.call("rift_patch", {
+                "symbol": "add", "target": d, "verify_mode": "test",
+                "include_slice": True,
+                "replacement": "fn add(a: u64, b: u64) -> u64:\n  ret a + b + 100\n"})
+            self.assertFalse(r["ok"])
+            self.assertTrue(r["applied"])
+            self.assertFalse(r["test"]["ok"])
+            self.assertIn("+ 100", r["slice"])
+            # correct patch passes check+test in one call
+            r = dev.call("rift_patch", {
+                "symbol": "add", "target": d, "verify_mode": "test",
+                "replacement": "fn add(a: u64, b: u64) -> u64:\n  ret a + b\n"})
+            self.assertTrue(r["ok"])
+            self.assertTrue(r["test"]["ok"])
+
+    def test_external_edit_freshness(self):
+        import time
+        with tempfile.TemporaryDirectory() as d:
+            dev = self._dev(d)
+            self.assertIn("ret a + b\n", dev.call("rift_slice", {"symbol": "add", "target": d}))
+            time.sleep(0.02)
+            with open(os.path.join(d, "app.rf"), "w") as fh:
+                fh.write(self.SRC.replace("ret a + b", "ret a + b + 5"))
+            sl = dev.call("rift_slice", {"symbol": "add", "target": d})
+            self.assertIn("+ 5", sl)
+
+    def test_patch_prove_mode_e230(self):
+        from rift.prove import solver_available
+        if not solver_available():
+            self.skipTest("no SMT solver")
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "sat.rf"), "w") as fh:
+                fh.write("""\
+@verify(bv)
+fn sat_add(a: u64, b: u64) -> u64:
+  ens res >= a
+  ret a + b
+""")
+            from rift.devmcp import DevMcp
+            dev = DevMcp(d)
+            r = dev.call("rift_patch", {
+                "symbol": "sat_add", "target": d, "verify_mode": "prove",
+                "replacement": """\
+@verify(bv)
+fn sat_add(a: u64, b: u64) -> u64:
+  req a <= 9223372036854775807
+  req b <= 9223372036854775807
+  ens res >= a
+  if a > 9223372036854775807 - b:
+    ret 9223372036854775807
+  ret a + b
+"""})
+            self.assertTrue(r["ok"], r)
+            self.assertEqual(r["prove"]["status"], "proved")
+            r = dev.call("rift_patch", {
+                "symbol": "sat_add", "target": d, "verify_mode": "prove",
+                "replacement": """\
+@verify(bv)
+fn sat_add(a: u64, b: u64) -> u64:
+  req a <= 100
+  ens res >= a
+  ret a + b
+"""})
+            self.assertFalse(r["ok"])
+            ids = [x["id"] for x in r["prove"]["detail"]]
+            self.assertIn("E230", ids)
+            ovf = [x for x in r["prove"]["detail"] if x["kind"] == "overflow"][0]
+            self.assertGreaterEqual(
+                ovf["counterexample"]["a"] + ovf["counterexample"]["b"], 1 << 64)
+
+    def test_daemon_socket_roundtrip(self):
+        import threading
+        import time as _time
+        from rift.devmcp import daemon_call, serve_daemon
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "app.rf"), "w") as fh:
+                fh.write(self.SRC)
+            sock = os.path.join(d, "riftd.sock")
+            th = threading.Thread(target=serve_daemon, args=(sock, d), daemon=True)
+            th.start()
+            for _ in range(100):
+                if os.path.exists(sock):
+                    break
+                _time.sleep(0.05)
+            r = daemon_call(sock, "rift_patch", {
+                "symbol": "add", "verify_mode": "test", "target": d,
+                "replacement": "fn add(a: u64, b: u64) -> u64:\n  ret a + b + 100\n"})
+            self.assertFalse(r["ok"])
+            self.assertFalse(r["test"]["ok"])
+            r = daemon_call(sock, "rift_patch", {
+                "symbol": "add", "verify_mode": "test", "target": d,
+                "replacement": "fn add(a: u64, b: u64) -> u64:\n  ret a + b\n"})
+            self.assertTrue(r["ok"])
+
+    def test_check_include_slice(self):
+        with tempfile.TemporaryDirectory() as d:
+            dev = self._dev(d)
+            with open(os.path.join(d, "app.rf"), "w") as fh:
+                fh.write(self.SRC.replace("ret a + b", "ret a + \"x\""))
+            r = dev.call("rift_check", {"target": d, "symbol": "add",
+                                        "include_slice": True})
+            self.assertFalse(r["ok"])
+            self.assertIn("ret a", r["slice"])
+
+
+
+class TestMapScopeImpact(unittest.TestCase):
+    """Scoped map (modules/query/module) + rift_impact call graph."""
+
+    PROJ = {
+        "ledger.rf": """\
+fn debit(cents: u64, amt: u64) -> u64:
+  if amt <= cents:
+    ret cents - amt
+  ret cents
+
+fn apply_twice(cents: u64) -> u64:
+  ret debit(debit(cents, 10), 5)
+
+test "debit works":
+  assert debit(100, 40) == 60
+""",
+        "api.rf": """\
+fn charge(cents: u64) -> u64:
+  ret apply_twice(cents)
+""",
+    }
+
+    def _proj(self, d):
+        for name, src in self.PROJ.items():
+            with open(os.path.join(d, name), "w") as fh:
+                fh.write(src)
+        from rift.devmcp import DevMcp
+        return DevMcp(d)
+
+    def test_map_scoping(self):
+        with tempfile.TemporaryDirectory() as d:
+            dev = self._proj(d)
+            mods = dev.call("rift_map", {"target": d, "level": "modules"})
+            self.assertEqual(mods, "# mod api: 1 fns, 0 types\n# mod ledger: 3 fns, 0 types")
+            one = dev.call("rift_map", {"target": d, "module": "ledger"})
+            self.assertIn("fn debit", one)
+            self.assertNotIn("charge", one)
+            q = dev.call("rift_map", {"target": d, "query": "DEBIT"})
+            self.assertIn("fn debit", q)
+            self.assertIn('test "debit works"', q)
+            self.assertNotIn("apply_twice", q)
+            full = dev.call("rift_map", {"target": d})
+            self.assertIn("# mod api", full)
+
+    def test_impact(self):
+        with tempfile.TemporaryDirectory() as d:
+            dev = self._proj(d)
+            r = dev.call("rift_impact", {"target": d, "symbol": "debit"})
+            self.assertEqual(r["symbol"], "ledger::debit")
+            self.assertEqual(r["direct"],
+                             ["ledger::apply_twice", "ledger::test_debit_works"])
+            self.assertEqual(r["transitive"], ["api::charge"])
+            self.assertEqual(r["affected_tests"], ["ledger::test_debit_works"])
+            r = dev.call("rift_impact", {"target": d, "symbol": "ledger::debit"})
+            self.assertEqual(r["symbol"], "ledger::debit")
+            r = dev.call("rift_impact", {"target": d, "symbol": "charge"})
+            self.assertEqual(r["direct"], [])
+            r = dev.call("rift_impact", {"target": d, "symbol": "nope"})
+            self.assertEqual(r["id"], "E091")
+
+    def test_cli_map_and_impact(self):
+        with tempfile.TemporaryDirectory() as d:
+            self._proj(d)
+            r = cli(["map", ".", "--level", "modules"], cwd=d)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("# mod ledger: 3 fns, 0 types", r.stdout)
+            r = cli(["impact", "debit", ".", "--agent"], cwd=d)
+            self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+            obj = json.loads(r.stdout.strip().splitlines()[-1])
+            self.assertEqual(obj["affected_tests"], ["ledger::test_debit_works"])
+
+
+class TestUtf8ByteOffsets(unittest.TestCase):
+    """All spans/fix offsets are UTF-8 byte offsets (Rust-port parity)."""
+
+    def test_fix_offset_is_byte_offset(self):
+        src = "# café ☃☃☃\nfn load(p: str) -> str:\n  ret fs.read(p)!\n"
+        _p, _c, diags = compile_src(src)
+        d201 = [d for d in diags if d.id == "E201"]
+        self.assertTrue(d201)
+        fix = json.loads(d201[0].to_agent("app.rf"))["fix"]
+        b = src.encode("utf-8")
+        off = fix["offset"]
+        # insertion point is a byte offset: the byte there is the ':'
+        # of the fn header (inserting " !FS" before it yields !FS effect)
+        self.assertEqual(b[off:off + 1], b":")
+        applied = (b[:off] + fix["ins"].encode() + b[off:]).decode()
+        self.assertIn("-> str !FS:", applied)
+
+    def test_patch_splice_with_unicode(self):
+        src = ("# ünïcode ☃ comment\n"
+               "fn greet() -> str:\n"
+               "  ret \"héllo ☃\"\n\n"
+               "fn main() !IO:\n"
+               "  print(greet())\n")
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "app.rf")
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(src)
+            from rift.devmcp import DevMcp
+            dev = DevMcp(d)
+            r = dev.call("rift_patch", {
+                "symbol": "greet", "target": d,
+                "replacement": "fn greet() -> str:\n  ret \"salut ☃☃\"\n"})
+            self.assertTrue(r["ok"], r)
+            out = cli(["run", "app.rf"], cwd=d)
+            self.assertEqual(out.stdout, "salut ☃☃\n")
+            sl = dev.call("rift_slice", {"symbol": "greet", "target": d})
+            self.assertIn("salut ☃☃", sl)
+
+
+class TestExternFFI(unittest.TestCase):
+    """extern fn FFI: Tier-0 gate (E201/E210/E101), interp E904, mock
+    dispatch, fmt round-trip, CLI E095 guards."""
+
+    def test_missing_unsafe_e201_with_fix(self):
+        _p, _c, diags = compile_src("extern fn cos(x: f64) -> f64\n")
+        e201 = [d for d in diags if d.id == "E201"]
+        self.assertEqual(len(e201), 1)
+        agent = json.loads(e201[0].to_agent("t.rf"))
+        self.assertEqual(agent["fix"]["ins"], " !Unsafe")
+
+    def test_secret_param_e210(self):
+        _p, _c, diags = compile_src(
+            "extern fn leak(@secret k: str) -> str !Unsafe\n")
+        self.assertIn("E210", [d.id for d in diags])
+
+    def test_unmarshallable_types_e101(self):
+        _p, _c, diags = compile_src(
+            "extern fn f(xs: [u64]) -> u64 !Unsafe\n")
+        self.assertIn("E101", [d.id for d in diags])
+        _p, _c, diags = compile_src(
+            "extern fn g(s: str?) -> u64 !Unsafe\n")
+        self.assertIn("E101", [d.id for d in diags])
+        _p, _c, diags = compile_src(
+            "extern fn h() -> i64? !Unsafe\n")
+        self.assertIn("E101", [d.id for d in diags])
+
+    def test_interp_e904_unmocked(self):
+        src = ("extern fn cos(x: f64) -> f64 !Unsafe\n\n"
+               "fn main() !IO,Unsafe:\n  print(cos(0.0))\n")
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "app.rf")
+            with open(path, "w") as fh:
+                fh.write(src)
+            p = cli(["run", path], cwd=td)
+            self.assertEqual(p.returncode, 1)
+            self.assertIn("E904", p.stderr)
+
+    def test_mock_dispatch_in_tests(self):
+        src = ("extern fn cos(x: f64) -> f64 !Unsafe\n\n"
+               'test "mocked cos":\n'
+               '  with Unsafe.mock({"cos": |x: f64| 42.0}):\n'
+               "    assert cos(0.0) == 42.0\n")
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "app.rf")
+            with open(path, "w") as fh:
+                fh.write(src)
+            p = cli(["test", path], cwd=td)
+            self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
+
+    def test_fmt_roundtrip_and_sym_forms(self):
+        canon = ('@sym(my_cos)\n'
+                 'extern fn cos(x: f64) -> f64 !Unsafe\n\n'
+                 'fn main() !IO,Unsafe:\n  print(cos(0.0))\n')
+        self.assertEqual(format_source(canon), canon)
+        # quoted form parses to the same symbol
+        quoted = canon.replace("@sym(my_cos)", '@sym("my_cos")')
+        _p, _c, diags = compile_src(quoted)
+        self.assertEqual([d.id for d in diags], [])
+
+    def test_threaded_wasm_e095_cli(self):
+        src = ("fn inc(m: Mutex[u64, @lvl(1)]) -> u64:\n"
+               "  m.lock()\n  m.set(m.get() + 1)\n  m.unlock()\n"
+               "  ret m.get()\n\n"
+               "fn main() !IO:\n"
+               "  mut m: Mutex[u64, @lvl(1)] = Mutex(0)\n"
+               "  let rs = par [inc(m), inc(m)]\n  print(rs)\n")
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "app.rf")
+            with open(path, "w") as fh:
+                fh.write(src)
+            p = cli(["build", path, "-o", os.path.join(td, "x"),
+                     "--threaded", "--wasm", "--agent"], cwd=td)
+            self.assertEqual(p.returncode, 1)
+            self.assertEqual(json.loads(p.stdout.strip())["id"], "E095")
+
+    def test_threaded_record_replay_e095_cli(self):
+        src = "fn main() !IO:\n  print(1)\n"
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "app.rf")
+            with open(path, "w") as fh:
+                fh.write(src)
+            for cmd in ("record", "replay"):
+                p = cli([cmd, path, "--threaded", "--agent"], cwd=td)
+                self.assertEqual(p.returncode, 1, cmd)
+                self.assertEqual(json.loads(p.stdout.strip())["id"],
+                                 "E095", cmd)
+
+
+class TestBindgen(unittest.TestCase):
+    """rift bindgen: C prototypes -> extern fn decls; unsupported
+    constructs become TODO comments, never guessed signatures."""
+
+    SAMPLE = """
+typedef struct sqlite3 sqlite3;
+typedef unsigned long long myflags;
+double cos(double x);
+char *strdup(const char *s);
+int sqlite3_open(const char *filename, sqlite3 **ppDb);
+int sqlite3_exec(sqlite3 *db, const char *sql, int (*cb)(void*,int,char**,char**), void *arg, char **errmsg);
+const char *sqlite3_errmsg(sqlite3 *db);
+myflags get_flags(void);
+int printf_like(const char *fmt, ...);
+int point_sum(struct Point p);
+void cleanup(void *ptr);
+unsigned char *raw_bytes(const unsigned char *in, size_t len);
+"""
+
+    def test_mapping_and_todos(self):
+        from rift.bindgen import bindgen_header
+        out = bindgen_header(self.SAMPLE, "sample.h")
+        self.assertIn("extern fn cos(x: f64) -> f64 !Unsafe", out)
+        self.assertIn("extern fn strdup(s: str) -> str !Unsafe", out)
+        self.assertIn("extern fn sqlite3_open(filename: str, ppDb: Ptr) -> i32 !Unsafe", out)
+        self.assertIn("extern fn sqlite3_errmsg(db: Ptr) -> str !Unsafe", out)
+        self.assertIn("extern fn get_flags() -> u64 !Unsafe", out)
+        self.assertIn("extern fn cleanup(ptr: Ptr) !Unsafe", out)
+        self.assertIn("extern fn raw_bytes(in_: Ptr, len: u64) -> Ptr !Unsafe", out)
+        # unsupported: fn-pointer param, varargs, struct-by-value
+        self.assertIn("sqlite3_exec skipped", out)
+        self.assertIn("printf_like skipped", out)
+        self.assertIn("point_sum skipped", out)
+        # and the generated bindings pass Tier-0 cleanly
+        _p, _c, diags = compile_src(out)
+        self.assertEqual([d.id for d in diags], [])
+
+    def test_cli_bindgen(self):
+        with tempfile.TemporaryDirectory() as td:
+            hpath = os.path.join(td, "x.h")
+            with open(hpath, "w") as fh:
+                fh.write("double cos(double x);\n")
+            p = cli(["bindgen", hpath], cwd=td)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertIn("extern fn cos(x: f64) -> f64 !Unsafe", p.stdout)
+
+
+class TestGoldenOracle(unittest.TestCase):
+    """tests/golden/corpus.json is the Track-2 differential oracle:
+    fmt text, byte-span tokens, BLAKE2b-16 hashes, ast_projection,
+    NDJSON diagnostics. Fails when the committed golden goes stale."""
+
+    def test_golden_corpus_fresh(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "export_golden", os.path.join(ROOT, "tests", "export_golden.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        with open(mod.GOLDEN_PATH, encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), mod.render())
 
 
 if __name__ == "__main__":

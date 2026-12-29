@@ -1,56 +1,1036 @@
-"""Tier-2 verification: RIR/AST -> SMT-LIB2 obligations for @verify
-functions, checked with an external solver (z3 / bitwuzla) when one is
-available on PATH. Tier-2 is strictly opt-in so `rift check` never
-pays solver latency.
+"""Tier-2 verification: AST -> SMT-LIB2 obligations for @verify fns.
 
-Honest v0.1 scope: linear integer arithmetic over params, req
-consistency, and ens obligations where `ens` mentions only params
-(and `res` when the body is a single top-level `ret expr`). Anything
-outside the translatable subset is counted as `unsupported` rather
-than silently dropped.
+Opt-in (`rift check --prove`); Tier-0 never pays solver latency.
+
+Modes
+-----
+* integer (`@verify`): QF_LIA over params, with explicit length
+  variables for collections (`len__xs >= 0`, literal lengths,
+  push/pop/slice length axioms — quantifier-free, no Z3 hangs).
+* bitvector (`@verify(bv)`): QF_BV, 64-bit words, exact machine
+  arithmetic; +,-,* emit overflow obligations (proved via 128-bit
+  extension), / and % emit divisor-nonzero obligations.
+
+Obligations are checked one at a time under a 2s solver timeout:
+`ens` clauses, `assert` statements, index bounds, arithmetic
+overflow and division-by-zero. Outcomes map to diagnostics:
+proved (unsat), E230 with a counterexample model (sat), E232 on
+solver unknown/timeout — never silently "proved".
+
+Body modelling is a straight-line symbolic execution over the AST
+(let/assign/ret/assert, push/pop/slice, simple ifs). Anything
+outside the translatable subset (loops, user calls, struct fields)
+is counted as `unsupported`, which downgrades the fn status rather
+than being dropped silently. Solvers: z3/bitwuzla/cvc5 binary on
+PATH, else the `z3` Python package if importable.
 """
 from __future__ import annotations
 
+import re
 import shutil
 import subprocess
+
+from .contracts import extract_old_args, old_key
+
+I64_MIN = -9223372036854775808
+I64_MAX = 9223372036854775807
+U64_MASK = (1 << 64) - 1
+TIMEOUT_MS = 2000
 
 
 class _Unsupported(Exception):
     pass
 
 
-def _smt_expr(expr, env, res_expr=None):
-    k = expr.kind
-    if k == "int":
-        return str(expr.value)
-    if k == "var":
-        if expr.value == "res" and res_expr is not None:
-            return _smt_expr(res_expr, env)
-        if expr.value in env:
-            return expr.value
-        raise _Unsupported(expr.value)
-    if k == "paren":
-        return _smt_expr(expr.a, env, res_expr)
-    if k == "unop":
-        inner = _smt_expr(expr.a, env, res_expr)
-        return f"(- {inner})" if expr.value == "-" else f"(not {inner})"
-    if k == "binop":
+# ------------------------------------------------------------------ solver
+def _find_binary():
+    return shutil.which("z3") or shutil.which("bitwuzla") or shutil.which("cvc5")
+
+
+def solver_available():
+    if _find_binary():
+        return True
+    try:
+        import z3  # noqa: F401
+        return True
+    except Exception:
+        return False
+
+
+def _parse_smt_value(tok):
+    """SMT-LIB model value -> int (raw unsigned for bitvectors)."""
+    tok = tok.strip()
+    if tok.startswith("#x") or tok.startswith("#b") or tok[0:1].isdigit():
+        tok = tok.rstrip(")")
+    if tok.startswith("#x"):
+        return int(tok[2:], 16)
+    if tok.startswith("#b"):
+        return int(tok[2:], 2)
+    if tok.startswith("(_ bv"):
+        inner = tok[5:]
+        num = inner.split()[0].rstrip(")")
+        return int(num) & U64_MASK
+    if tok.startswith("(- "):
+        return -int(tok[3:].rstrip(")").strip())
+    return int(tok)
+
+
+def _model_pairs(text):
+    """Yield (name, value_text) from get-model output."""
+    out = {}
+    i = 0
+    while True:
+        j = text.find("(define-fun", i)
+        if j < 0:
+            break
+        s = text[j + len("(define-fun"):]
+        m = re.match(r"\s+(\S+)\s+", s)
+        if not m:
+            break
+        name = m.group(1)
+        s = s[m.end():]
+
+        def take(s):
+            s = s.lstrip()
+            if s.startswith("("):
+                depth = 0
+                k = 0
+                while k < len(s):
+                    if s[k] == "(":
+                        depth += 1
+                    elif s[k] == ")":
+                        depth -= 1
+                        if depth == 0:
+                            return s[:k + 1], s[k + 1:]
+                    k += 1
+                return s, ""
+            parts = s.split(None, 1)
+            return parts[0], (parts[1] if len(parts) > 1 else "")
+
+        _args, s = take(s)          # () arg list
+        _sort, s = take(s)
+        val, s2 = take(s)
+        out[name] = val
+        i = len(text) - len(s2)
+    return out
+
+
+
+def _bv_num(v):
+    """BitVecNumRef -> unsigned int across z3 API versions."""
+    for meth in ("as_unsigned", "as_long"):
+        fn = getattr(v, meth, None)
+        if fn is not None:
+            try:
+                return int(fn())
+            except Exception:
+                pass
+    return int(str(v)) & U64_MASK
+
+
+def solve_query(text, timeout_ms=TIMEOUT_MS):
+    """Solve one query script (declares + asserts + one check-sat).
+
+    Returns (status, model) with status in
+    proved|refuted|unknown|solver-missing; model maps solver var
+    names to raw ints when refuted (bitvector values unsigned)."""
+    binary = _find_binary()
+    if binary:
+        try:
+            p = subprocess.run([binary, "-smt2", "-in"],
+                               input=text + "\n(get-model)\n",
+                               capture_output=True, text=True,
+                               timeout=max(6, timeout_ms // 1000 + 4))
+            out = (p.stdout or "") + (p.stderr or "")
+        except Exception:
+            return "unknown", None
+        first = out.strip().splitlines()[0] if out.strip() else ""
+        if first.startswith("unsat"):
+            return "proved", None
+        if first.startswith("sat"):
+            model = {}
+            for name, val in _model_pairs(out).items():
+                try:
+                    model[name] = _parse_smt_value(val)
+                except Exception:
+                    continue
+            return "refuted", model
+        return "unknown", None
+    try:
+        import z3
+    except Exception:
+        return "solver-missing", None
+    lines = []
+    for ln in text.splitlines():
+        s = ln.strip()
+        if s.startswith("(set-logic") or s.startswith("(set-option") \
+                or s.startswith("(check-sat") or s.startswith("(get-model"):
+            continue
+        lines.append(ln)
+    try:
+        asserts = z3.parse_smt2_string("\n".join(lines))
+        solver = z3.Solver()
+        solver.set("timeout", timeout_ms)
+        try:
+            solver.add(asserts)
+        except Exception:
+            solver.add(list(asserts))
+        r = solver.check()
+        if r == z3.unsat:
+            return "proved", None
+        if r == z3.sat:
+            m = solver.model()
+            model = {}
+            for d in m.decls():
+                try:
+                    v = m[d]
+                    if z3.is_bv_value(v):
+                        model[d.name()] = _bv_num(v)
+                    elif z3.is_int_value(v):
+                        model[d.name()] = v.as_long()
+                    elif z3.is_true(v):
+                        model[d.name()] = 1
+                    elif z3.is_false(v):
+                        model[d.name()] = 0
+                except Exception:
+                    continue
+            return "refuted", model
+        return "unknown", None
+    except Exception:
+        return "unknown", None
+
+
+def solve_smt(smt: str, timeout: int = 10):
+    """Legacy helper: (status, raw) for a whole script."""
+    status, _model = solve_query(smt, timeout_ms=int(timeout * 1000))
+    return status, ""
+
+
+# ------------------------------------------------------------------ litmus
+def _lit(v, bv):
+    if bv:
+        return f"(_ bv{v & U64_MASK} 64)"
+    return str(v)
+
+
+def _ty_is_collection(ty):
+    if ty is None:
+        return False
+    return ty.name in ("list", "str") or ty.name.startswith("[")
+
+
+def _ty_signed(ty):
+    n = (ty.name or "") if ty else ""
+    return n in ("i64", "i32", "i16", "i8") or (n.startswith("i") and n[1:].isdigit())
+
+
+def _ty_prim(ty):
+    return (ty.name or "") if ty else ""
+
+
+class _State:
+    __slots__ = ("scalar", "group_of", "group_len", "group_ver", "elem_memo",
+                 "pending", "_ret", "_poisoned")
+
+    def __init__(self):
+        self.scalar = {}      # name -> (smt, is_bool, signed)
+        self.group_of = {}    # name -> gid  (collection variables)
+        self.group_len = {}   # gid -> smt len expr
+        self.group_ver = {}   # gid -> int (mutation version)
+        self.elem_memo = {}   # (gid, idx_smt, ver) -> smt
+        self.pending = []     # [(cond_smt, res_smt, res_len_smt)]
+        self._ret = None      # (scalar_tuple | "unknown" | None, len_smt|None)
+        self._poisoned = False
+
+    def copy(self):
+        s = _State()
+        s.scalar = dict(self.scalar)
+        s.group_of = dict(self.group_of)
+        s.group_len = dict(self.group_len)
+        s.group_ver = dict(self.group_ver)
+        s.elem_memo = dict(self.elem_memo)
+        s.pending = list(self.pending)
+        s._ret = self._ret
+        s._poisoned = self._poisoned
+        return s
+
+
+class _SymExec:
+    """Symbolic execution of one @verify fn into obligations."""
+
+    def __init__(self, decl, bv):
+        self.decl = decl
+        self.bv = bv
+        self.declares = []
+        self.entry_asserts = []     # len >= 0, narrow ranges, old equalities
+        self.req_asserts = []
+        self.obligations = []       # dicts: kind/line/msg/goal/path/fix
+        self.unsupported = 0
+        self._fresh_n = 0
+        self._gid_n = 0
+        self.old_map = {}           # old_key -> ("scalar", smt) | ("len", smt)
+        self.param_meta = {}        # name -> dict(kind, signed, tyname)
+        self.req_failed = False
+        self._obl_on = True   # overflow/divzero obligations (body only)
+        self.body_failed = False
+        self.res = None             # (smt, is_bool, signed) when scalar
+        self.res_len = None
+        self.res_known = False
+
+    # -------------------------------------------------------------- helpers
+    def fresh(self, prefix, sort=None):
+        self._fresh_n += 1
+        name = f"{prefix}_{self._fresh_n}"
+        sort = sort or ("(_ BitVec 64)" if self.bv else "Int")
+        self.declares.append(f"(declare-const {name} {sort})")
+        return name
+
+    def new_group(self, st, len_smt):
+        self._gid_n += 1
+        gid = f"g{self._gid_n}"
+        st.group_len[gid] = len_smt
+        st.group_ver[gid] = 0
+        return gid
+
+    def declare_param(self, p):
+        name = p.name
+        ty = p.ty
+        tyname = _ty_prim(ty)
+        if _ty_is_collection(ty):
+            self.param_meta[name] = {"kind": "len", "signed": False, "tyname": tyname}
+            return
+        if tyname == "bool":
+            self.param_meta[name] = {"kind": "bool", "signed": False, "tyname": tyname}
+            self.declares.append(f"(declare-const {name} Bool)")
+            return
+        if tyname in ("f64", "float"):
+            self.param_meta[name] = {"kind": "other", "signed": False, "tyname": tyname}
+            return
+        signed = _ty_signed(ty)
+        self.param_meta[name] = {"kind": "int", "signed": signed, "tyname": tyname}
+        sort = "(_ BitVec 64)" if self.bv else "Int"
+        self.declares.append(f"(declare-const {name} {sort})")
+        if self.bv:
+            maxs = {"u8": 255, "u16": 65535, "u32": 4294967295,
+                    "i8": (127, -128), "i16": (32767, -32768),
+                    "i32": (2147483647, -2147483648)}
+            if tyname in ("u8", "u16", "u32"):
+                self.entry_asserts.append(
+                    f"(bvule {name} {_lit(maxs[tyname], True)})")
+            elif tyname in maxs:
+                hi, lo = maxs[tyname]
+                self.entry_asserts.append(
+                    f"(and (bvsle {name} {_lit(hi, True)}) (bvsge {name} {_lit(lo, True)}))")
+        elif tyname in ("u8", "u16", "u32", "u64"):
+            self.entry_asserts.append(f"(>= {name} 0)")
+
+    # ------------------------------------------------------------ lengths
+    def tx_len(self, expr, st, path):
+        """SMT length expression for a collection expression."""
+        if self.bv:
+            raise _Unsupported("len in bv mode")
+        k = expr.kind
+        if k == "paren":
+            return self.tx_len(expr.a, st, path)
+        if k == "var":
+            gid = st.group_of.get(expr.value)
+            if gid is None:
+                raise _Unsupported(f"no tracked len for {expr.value}")
+            return st.group_len[gid]
+        if k == "old":
+            inner = expr.items[0] if expr.items else None
+            hit = self.old_map.get(old_key(inner)) if inner is not None else None
+            if hit and hit[0] == "len":
+                return hit[1]
+            raise _Unsupported("old() len")
+        if k == "list":
+            for it in expr.items:
+                try:
+                    self.tx(it, st, path)
+                except _Unsupported:
+                    self.unsupported += 1
+            return str(len(expr.items))
+        if k == "call" and expr.a is not None and expr.a.kind == "field" \
+                and expr.a.value == "slice" and len(expr.items) >= 1:
+            base_len = self.tx_len(expr.a.a, st, path)
+            lo, _lb, _ls = self.tx(expr.items[0], st, path)
+            hiv = expr.items[1] if len(expr.items) > 1 else None
+            hi = self.tx(hiv, st, path)[0] if hiv is not None else base_len
+            # clamped slice semantics (matches runtime): lo'/hi' clamped
+            # to [0, len]; result empty when hi' <= lo'.
+            lo2 = f"(ite (< {lo} 0) 0 (ite (> {lo} {base_len}) {base_len} {lo}))"
+            hi2 = f"(ite (< {hi} 0) 0 (ite (> {hi} {base_len}) {base_len} {hi}))"
+            return f"(ite (<= {hi2} {lo2}) 0 (- {hi2} {lo2}))"
+        raise _Unsupported(f"len of {k}")
+
+    # ------------------------------------------------------------ scalars
+    def _obligation(self, kind, expr, goal, path, msg, fix=None):
+        self.obligations.append({
+            "kind": kind, "line": expr.span.line if expr.span else 0,
+            "msg": msg, "goal": goal, "path": list(path), "fix": fix})
+
+    def _record_overflow(self, expr, result, a, b, op, signed, path):
+        if not self._obl_on:
+            return
+        if self.bv:
+            ext = "((_ extract 127 64) "
+            ea = f"((_{' sign' if signed else ' zero'}_extend 64) {a})"
+            eb = f"((_{' sign' if signed else ' zero'}_extend 64) {b})"
+            if op == "-" and not signed:
+                goal = f"(bvuge {a} {b})"
+                self._obligation("overflow", expr, goal, path,
+                                 "arithmetic '-' may underflow u64",
+                                 {"ins": "guard against 64-bit underflow (see E152)"})
+                return
+            bop = {"+" : "bvadd", "-": "bvsub", "*": "bvmul"}[op]
+            hi = f"{ext}({bop} {ea} {eb}))"
+            if signed:
+                goal = f"(= {hi} ((_ sign_extend 64) ({bop} {a} {b})))"
+            else:
+                goal = f"(= {hi} {_lit(0, True)})"
+            fix = "guard against 64-bit overflow (see E152)"
+        else:
+            goal = f"(and (>= {result} {I64_MIN}) (<= {result} {I64_MAX}))"
+            fix = "guard against i64 overflow (see E152)"
+        self._obligation("overflow", expr, goal, path,
+                         f"arithmetic '{op}' may overflow i64", {"ins": fix})
+
+    def tx(self, expr, st, path):
+        """Translate a scalar expr -> (smt, is_bool, signed)."""
+        k = expr.kind
+        if k == "int":
+            return _lit(int(expr.value), self.bv), False, int(expr.value) < 0
+        if k == "bool":
+            return ("true" if expr.value else "false"), True, False
+        if k == "paren":
+            return self.tx(expr.a, st, path)
+        if k == "var":
+            hit = st.scalar.get(expr.value)
+            if hit is None:
+                raise _Unsupported(f"untracked var {expr.value}")
+            return hit
+        if k == "old":
+            inner = expr.items[0] if expr.items else None
+            hit = self.old_map.get(old_key(inner)) if inner is not None else None
+            if hit and hit[0] == "scalar":
+                meta = self.param_meta.get(inner.value) if inner.kind == "var" else None
+                return hit[1], False, bool(meta and meta["signed"])
+            raise _Unsupported("old() scalar")
+        if k == "unop":
+            a, isb, signed = self.tx(expr.a, st, path)
+            if expr.value == "!":
+                if not isb:
+                    raise _Unsupported("! on non-bool")
+                return f"(not {a})", True, False
+            if expr.value == "-":
+                if isb:
+                    raise _Unsupported("unary - on bool")
+                if self.bv:
+                    if signed and self._obl_on:
+                        self._obligation(
+                            "overflow", expr,
+                            f"(not (= {a} {_lit(I64_MIN, True)}))", path,
+                            "unary '-' may overflow i64 (INT_MIN)",
+                            {"ins": "guard: if a == INT_MIN the negation traps (E152)"})
+                    return f"(bvneg {a})", False, signed
+                return f"(- {a})", False, signed
+            raise _Unsupported(f"unop {expr.value}")
+        if k == "binop":
+            return self._tx_binop(expr, st, path)
+        if k == "index":
+            arr = expr.a
+            if arr.kind != "var" or arr.value not in st.group_of:
+                raise _Unsupported("index of untracked collection")
+            gid = st.group_of[arr.value]
+            idx, _ib, _is = self.tx(expr.b, st, path)
+            if self.bv:
+                raise _Unsupported("index in bv mode")
+            ln = st.group_len[gid]
+            from .fmt import format_expr
+            try:
+                idx_txt = format_expr(expr.b, 0)
+            except Exception:
+                idx_txt = "idx"
+            self._obligation(
+                "bounds", expr,
+                f"(and (>= {idx} 0) (< {idx} {ln}))", path,
+                f"index {idx_txt} may be out of bounds for '{arr.value}'",
+                {"ins": f"req {idx_txt} < {arr.value}.len()"})
+            key = (gid, idx, st.group_ver.get(gid, 0))
+            hit = st.elem_memo.get(key)
+            if hit is None:
+                hit = self.fresh("elem")
+                st.elem_memo[key] = hit
+            return hit, False, False
+        if k == "call":
+            return self._tx_call(expr, st, path)
+        if k == "force":
+            return self.tx(expr.a, st, path)
+        raise _Unsupported(k)
+
+    def _tx_binop(self, expr, st, path):
         op = expr.value
-        a = _smt_expr(expr.a, env, res_expr)
-        b = _smt_expr(expr.b, env, res_expr)
-        m = {"+": "+", "-": "-", "*": "*", "/": "div", "%": "mod",
-             "==": "=", "!=": "distinct", "<": "<", "<=": "<=",
-             ">": ">", ">=": ">=", "and": "and", "or": "or"}
-        if op not in m:
-            raise _Unsupported(op)
-        return f"({m[op]} {a} {b})"
-    raise _Unsupported(k)
+        a, ab, asg = self.tx(expr.a, st, path)
+        b, bb, bsg = self.tx(expr.b, st, path)
+        signed = asg or bsg
+        if op in ("and", "or"):
+            if not (ab and bb):
+                raise _Unsupported(f"{op} on non-bool")
+            return f"({op} {a} {b})", True, False
+        if op in ("&", "|", "^", "<<", ">>"):
+            if not self.bv or ab or bb:
+                raise _Unsupported(f"bitwise {op} outside bv mode")
+            m = {"&": "bvand", "|": "bvor", "^": "bvxor",
+                 "<<": "bvshl", ">>": "bvashr" if signed else "bvlshr"}
+            return f"({m[op]} {a} {b})", False, signed
+        if ab or bb:
+            if op == "==":
+                return f"(= {a} {b})", True, False
+            if op == "!=":
+                return f"(distinct {a} {b})", True, False
+            raise _Unsupported(f"bool {op}")
+        if op in ("+", "-", "*"):
+            if self.bv:
+                m = {"+" : "bvadd", "-": "bvsub", "*": "bvmul"}[op]
+                nat = {"+" : "+", "-": "-", "*": "*"}[op]
+                res = f"({m} {a} {b})"
+                self._record_overflow(expr, res, a, b, nat, signed, path)
+                return res, False, signed
+            m = {"+" : "+", "-": "-", "*": "*"}[op]
+            res = f"({m} {a} {b})"
+            self._record_overflow(expr, res, a, b, op, signed, path)
+            return res, False, signed
+        if op in ("/", "%"):
+            zero = _lit(0, self.bv)
+            if self._obl_on:
+                self._obligation("divzero", expr, f"(not (= {b} {zero}))", path,
+                                 f"divisor of '{op}' may be zero",
+                                 {"ins": f"req the divisor of '{op}' is non-zero"})
+            if self.bv:
+                if signed:
+                    if op == "/" and self._obl_on:
+                        self._obligation(
+                            "overflow", expr,
+                            f"(not (and (= {a} {_lit(I64_MIN, True)}) "
+                            f"(= {b} {_lit(-1, True)})))", path,
+                            "signed division INT_MIN / -1 overflows",
+                            {"ins": "guard INT_MIN / -1 (E152)"})
+                    return f"(bvsdiv {a} {b})" if op == "/" else f"(bvsrem {a} {b})", False, signed
+                return f"(bvudiv {a} {b})" if op == "/" else f"(bvurem {a} {b})", False, signed
+            m = "div" if op == "/" else "mod"
+            return f"({m} {a} {b})", False, signed
+        if op in ("==", "!=", "<", "<=", ">", ">="):
+            if self.bv:
+                if op == "==":
+                    return f"(= {a} {b})", True, False
+                if op == "!=":
+                    return f"(distinct {a} {b})", True, False
+                sfx = {"<": "lt", "<=": "le", ">": "gt", ">=": "ge"}[op]
+                pre = "bvs" if signed else "bvu"
+                return f"({pre}{sfx} {a} {b})", True, False
+            m = {"==": "=", "!=": "distinct", "<": "<", "<=": "<=",
+                 ">": ">", ">=": ">="}[op]
+            return f"({m} {a} {b})", True, False
+        raise _Unsupported(f"binop {op}")
+
+    def _tx_call(self, expr, st, path):
+        callee = expr.a
+        if callee is None or callee.kind != "field":
+            raise _Unsupported("call")
+        method = callee.value
+        if method == "len":
+            return self.tx_len(callee.a, st, path), False, False
+        if method == "pop" and callee.a.kind == "var":
+            name = callee.a.value
+            gid = st.group_of.get(name)
+            if gid is None:
+                raise _Unsupported("pop of untracked")
+            for arg in expr.items:
+                self.tx(arg, st, path)
+            ln = st.group_len[gid]
+            if self.bv:
+                raise _Unsupported("pop in bv mode")
+            st.group_len[gid] = f"(ite (> {ln} 0) (- {ln} 1) 0)"
+            st.group_ver[gid] = st.group_ver.get(gid, 0) + 1
+            return self.fresh("pop"), False, False
+        if method == "push" and callee.a.kind == "var":
+            self._do_push(callee.a.value, expr.items, st, path)
+            raise _Unsupported("push as value")
+        raise _Unsupported(f"method {method}")
+
+    def _do_push(self, name, args, st, path):
+        gid = st.group_of.get(name)
+        if gid is None:
+            raise _Unsupported("push of untracked")
+        for arg in args:
+            self.tx(arg, st, path)
+        if self.bv:
+            raise _Unsupported("push in bv mode")
+        st.group_len[gid] = f"(+ {st.group_len[gid]} 1)"
+        st.group_ver[gid] = st.group_ver.get(gid, 0) + 1
+
+    # ------------------------------------------------------------ statements
+    def _assign_value(self, name, expr, st, path):
+        """Bind `name` to the value of expr (let / assign semantics)."""
+        if expr.kind == "call" and expr.a is not None and expr.a.kind == "field" \
+                and expr.a.value == "pop" and expr.a.a.kind == "var":
+            st.group_of.pop(name, None)
+            st.scalar[name] = self._tx_call(expr, st, path)
+            return
+        if expr.kind == "var" and expr.value in st.group_of:
+            st.group_of[name] = st.group_of[expr.value]
+            st.scalar.pop(name, None)
+            return
+        if expr.kind == "old":
+            inner = expr.items[0] if expr.items else None
+            hit = self.old_map.get(old_key(inner)) if inner is not None else None
+            if hit and hit[0] == "scalar":
+                st.scalar[name] = (hit[1], False, False)
+                st.group_of.pop(name, None)
+                return
+        if expr.kind in ("list",) or (expr.kind == "call" and expr.a is not None
+                                      and expr.a.kind == "field"
+                                      and expr.a.value == "slice"):
+            ln = self.tx_len(expr, st, path)
+            st.group_of[name] = self.new_group(st, ln)
+            st.scalar.pop(name, None)
+            return
+        if expr.kind == "paren":
+            return self._assign_value(name, expr.a, st, path)
+        # scalar path
+        st.group_of.pop(name, None)
+        st.scalar[name] = self.tx(expr, st, path)
+
+    def exec_stmts(self, stmts, st, path):
+        """Execute a block. Returns True when the block definitely
+        returns (res/res_len set on st via self only at top level —
+        callers use the returned flow marker instead)."""
+        for stmt in stmts:
+            r = self.exec_stmt(stmt, st, path)
+            if r == "ret":
+                return "ret"
+        return "fall"
+
+    def exec_stmt(self, stmt, st, path):
+        k = stmt.kind
+        if k == "ret":
+            if stmt.expr is None:
+                st._ret = (None, None)
+                return "ret"
+            try:
+                v = self.tx(stmt.expr, st, path)
+                st._ret = (v, None)
+            except _Unsupported:
+                try:
+                    ln = self.tx_len(stmt.expr, st, path)
+                    st._ret = (None, ln)
+                except _Unsupported:
+                    self.unsupported += 1
+                    st._ret = ("unknown", None)
+            return "ret"
+        if k == "let":
+            try:
+                self._assign_value(stmt.name, stmt.expr, st, path)
+            except _Unsupported:
+                self.unsupported += 1
+                st.scalar.pop(stmt.name, None)
+                st.group_of.pop(stmt.name, None)
+            return "fall"
+        if k == "assign":
+            tgt = stmt.target
+            if tgt is not None and tgt.kind == "var":
+                try:
+                    self._assign_value(tgt.value, stmt.expr, st, path)
+                except _Unsupported:
+                    self.unsupported += 1
+            elif tgt is not None and tgt.kind == "index" and tgt.a is not None \
+                    and tgt.a.kind == "var":
+                gid = st.group_of.get(tgt.a.value)
+                if gid is not None:
+                    st.group_ver[gid] = st.group_ver.get(gid, 0) + 1
+                try:
+                    self.tx(stmt.expr, st, path)
+                    self.tx(tgt.b, st, path)
+                except _Unsupported:
+                    self.unsupported += 1
+            else:
+                try:
+                    self.tx(stmt.expr, st, path)
+                except _Unsupported:
+                    self.unsupported += 1
+            return "fall"
+        if k == "expr":
+            e = stmt.expr
+            if e is not None and e.kind == "call" and e.a is not None \
+                    and e.a.kind == "field" and e.a.value == "push" \
+                    and e.a.a.kind == "var":
+                try:
+                    self._do_push(e.a.a.value, e.items, st, path)
+                except _Unsupported:
+                    self.unsupported += 1
+                return "fall"
+            try:
+                self.tx(e, st, path)
+            except _Unsupported:
+                self.unsupported += 1
+            return "fall"
+        if k == "assert":
+            try:
+                cond, isb, _sg = self.tx(stmt.expr, st, path)
+                if not isb:
+                    raise _Unsupported("assert non-bool")
+                from .fmt import format_expr
+                try:
+                    txt = format_expr(stmt.expr, 0)
+                except Exception:
+                    txt = "assert"
+                self._obligation("assert", stmt.expr, cond, path,
+                                 f"assert may fail: {txt}",
+                                 {"ins": "prove this assert with a req, or fix the condition"})
+            except _Unsupported:
+                self.unsupported += 1
+            return "fall"
+        if k == "if":
+            return self._exec_if(stmt, st, path)
+        # for/while/match/with: outside the modelled subset
+        self.unsupported += 1
+        st._poisoned = True
+        return "fall"
+
+    def _exec_if(self, stmt, st, path):
+        try:
+            cond, isb, _sg = self.tx(stmt.cond, st, path)
+            if not isb:
+                raise _Unsupported("if non-bool")
+        except _Unsupported:
+            self.unsupported += 1
+            return "fall"
+        then_st = st.copy()
+        else_st = st.copy()
+        then_st._ret = None
+        else_st._ret = None
+        then_st._poisoned = False
+        else_st._poisoned = False
+        then_st.pending = []
+        else_st.pending = []
+        t_flow = self.exec_stmts(stmt.then, then_st, path + [cond])
+        e_flow = self.exec_stmts(stmt.els, else_st, path + [f"(not {cond})"]) \
+            if stmt.els else "fall"
+        then_ret = getattr(then_st, "_ret", None)
+        else_ret = getattr(else_st, "_ret", None)
+        if t_flow == "ret" and e_flow == "ret" and then_ret and else_ret:
+            st._ret = self._merge_ret_vals(cond, then_ret, else_ret)
+            return "ret"
+        if t_flow == "ret" and then_ret:
+            st.pending.append((cond,) + tuple(then_ret))
+            self._wrap_pending(else_st, f"(not {cond})")
+            self._adopt(st, else_st)
+            return "fall"
+        if e_flow == "ret" and else_ret:
+            st.pending.append((f"(not {cond})",) + tuple(else_ret))
+            self._wrap_pending(then_st, cond)
+            self._adopt(st, then_st)
+            return "fall"
+        # both fall through: merge states with ite on differing values
+        self._adopt(st, self._merge_states(cond, then_st, else_st))
+        return "fall"
+
+    def _merge_ret_vals(self, cond, t, e):
+        tv, tl = t
+        ev, el = e
+        if tv == "unknown" or ev == "unknown":
+            return ("unknown", None)
+        if tv is not None and ev is not None:
+            if tv[1] or ev[1]:
+                return (f"(ite {cond} {tv[0]} {ev[0]})", True, tv[2])
+            return (f"(ite {cond} {tv[0]} {ev[0]})", False, tv[2] or ev[2])
+        if tl is not None and el is not None:
+            if self.bv:
+                return ("unknown", None)
+            return (None, f"(ite {cond} {tl} {el})")
+        return ("unknown", None)
+
+    def _wrap_pending(self, st, wrapper):
+        st.pending = [((f"(and {wrapper} {c})" if c else wrapper), rv, rl)
+                      for (c, rv, rl) in st.pending]
+
+    def _adopt(self, dst, src):
+        dst.scalar = src.scalar
+        dst.group_of = src.group_of
+        dst.group_len = src.group_len
+        dst.group_ver = src.group_ver
+        dst.elem_memo = src.elem_memo
+        dst.pending = list(dst.pending) + list(src.pending)
+        if getattr(src, "_poisoned", False):
+            dst._poisoned = True
+
+    def _merge_states(self, cond, t, e):
+        merged = t.copy()
+        # scalars: ite-merge differences
+        for name in set(t.scalar) | set(e.scalar):
+            tv = t.scalar.get(name)
+            ev = e.scalar.get(name)
+            if tv == ev:
+                if tv is not None:
+                    merged.scalar[name] = tv
+                continue
+            if tv is not None and ev is not None and not tv[1] and not ev[1]:
+                merged.scalar[name] = (f"(ite {cond} {tv[0]} {ev[0]})", False, tv[2] or ev[2])
+                merged.group_of.pop(name, None)
+            elif tv is not None and ev is not None and tv[1] and ev[1]:
+                merged.scalar[name] = (f"(ite {cond} {tv[0]} {ev[0]})", True, False)
+                merged.group_of.pop(name, None)
+            else:
+                merged.scalar.pop(name, None)
+                merged.group_of.pop(name, None)
+        # groups: keep only identical memberships/lengths; else drop the
+        # variable from tracking (over-approximation stays sound: later
+        # uses become unsupported rather than wrong).
+        for name in set(t.group_of) | set(e.group_of):
+            tg = t.group_of.get(name)
+            eg = e.group_of.get(name)
+            keep = False
+            if tg is not None and eg is not None and tg == eg \
+                    and t.group_len.get(tg) == e.group_len.get(eg):
+                merged.group_of[name] = tg
+                merged.group_len[tg] = t.group_len[tg]
+                merged.group_ver[tg] = t.group_ver.get(tg, 0)
+                keep = True
+            if not keep:
+                merged.group_of.pop(name, None)
+        merged.pending = ([(f"(and {cond} {c})" if c else cond, rv, rl)
+                           for (c, rv, rl) in t.pending] +
+                          [(f"(and (not {cond}) {c})" if c else f"(not {cond})", rv, rl)
+                           for (c, rv, rl) in e.pending])
+        if getattr(t, "_poisoned", False) or getattr(e, "_poisoned", False):
+            merged._poisoned = True
+        return merged
 
 
-def _single_ret_expr(decl):
-    if len(decl.body) == 1 and decl.body[0].kind == "ret" and decl.body[0].expr is not None:
-        return decl.body[0].expr
-    return None
+def _expr_text(expr):
+    try:
+        from .fmt import format_expr
+        return format_expr(expr, 0)
+    except Exception:
+        return expr.kind
+
+
+def run_symexec(decl, bv):
+    """Build obligations for one fn. Returns the populated _SymExec."""
+    sx = _SymExec(decl, bv)
+    st = _State()
+    st._ret = None
+    st._poisoned = False
+    # params
+    for p in decl.params:
+        sx.declare_param(p)
+        meta = sx.param_meta[p.name]
+        if meta["kind"] == "int":
+            st.scalar[p.name] = (p.name, False, meta["signed"])
+        elif meta["kind"] == "bool":
+            st.scalar[p.name] = (p.name, True, False)
+        elif meta["kind"] == "len":
+            if bv:
+                meta["kind"] = "other"
+            else:
+                ln = f"len__{p.name}"
+                sx.declares.append(f"(declare-const {ln} Int)")
+                sx.entry_asserts.append(f"(>= {ln} 0)")
+                gid = sx.new_group(st, ln)
+                st.group_of[p.name] = gid
+    sx._obl_on = False
+    # old() snapshots (entry assertions tie them to params)
+    from .contracts import old_key as _ok
+    for key, inner in extract_old_args(decl.enss).items():
+        try:
+            if inner.kind == "var" and inner.value in st.group_of:
+                if bv:
+                    sx.unsupported += 1
+                    continue
+                ov = f"len__old_{inner.value}"
+                sx.declares.append(f"(declare-const {ov} Int)")
+                sx.entry_asserts.append(
+                    f"(= {ov} {st.group_len[st.group_of[inner.value]]})")
+                sx.old_map[key] = ("len", ov)
+            elif inner.kind == "var" and inner.value in st.scalar:
+                ov = f"old__{inner.value}"
+                sort = "(_ BitVec 64)" if bv else "Int"
+                sx.declares.append(f"(declare-const {ov} {sort})")
+                sx.entry_asserts.append(f"(= {ov} {st.scalar[inner.value][0]})")
+                sx.old_map[key] = ("scalar", ov)
+            else:
+                v, isb, _sg = sx.tx(inner, st, [])
+                if isb:
+                    raise _Unsupported("old(bool expr)")
+                ov = sx.fresh("old")
+                sx.entry_asserts.append(f"(= {ov} {v})")
+                sx.old_map[key] = ("scalar", ov)
+        except _Unsupported:
+            sx.unsupported += 1
+    # reqs
+    for r in decl.reqs:
+        try:
+            v, isb, _sg = sx.tx(r, st, [])
+            if not isb:
+                raise _Unsupported("req non-bool")
+            sx.req_asserts.append(v)
+        except _Unsupported:
+            sx.unsupported += 1
+            sx.req_failed = True
+    sx._obl_on = True
+    # body
+    flow = sx.exec_stmts(decl.body, st, [])
+    ret = getattr(st, "_ret", None) if flow == "ret" else None
+    if getattr(st, "_poisoned", False):
+        sx.body_failed = True
+    # fold pending one-sided returns + final return
+    candidates = list(st.pending)
+    final_ret = ret
+    final_path = []
+    if final_ret is not None:
+        candidates.append((None, final_ret[0], final_ret[1]))
+    elif flow != "ret":
+        candidates.append((None, "unknown", None))
+    if final_ret is not None and not st.pending:
+        _set_res(sx, final_ret)
+    elif candidates:
+        # innermost-first fold: build ite chain
+        cur = None
+        for cond, rv, rl in reversed(candidates):
+            if rv == "unknown":
+                cur = ("unknown", None)
+                continue
+            if cur is None:
+                cur = (rv, rl)
+                continue
+            if cond is None:
+                cur = (rv, rl)
+                continue
+            merged_rv = None
+            merged_rl = None
+            if rv is not None and cur[0] is not None and rv != "unknown" and cur[0] != "unknown":
+                if rv[1] or cur[0][1]:
+                    merged_rv = (f"(ite {cond} {rv[0]} {cur[0][0]})", True, rv[2])
+                else:
+                    merged_rv = (f"(ite {cond} {rv[0]} {cur[0][0]})", False, rv[2] or cur[0][2])
+            elif rl is not None and cur[1] is not None and not sx.bv:
+                merged_rl = f"(ite {cond} {rl} {cur[1]})"
+            else:
+                merged_rv = "unknown"
+            cur = (merged_rv, merged_rl)
+        if cur is not None:
+            _set_res(sx, cur)
+    # ens obligations (need body results; skip when req modelling failed —
+    # a counterexample against a weakened context would be noise)
+    if decl.enss and not sx.req_failed:
+        est = st.copy()
+        if sx.res_known and sx.res is not None:
+            est.scalar["res"] = sx.res
+        if sx.res_known and sx.res_len is not None and not bv:
+            gid = sx.new_group(est, sx.res_len)
+            est.group_of["res"] = gid
+        sx._obl_on = False
+        for e in decl.enss:
+            try:
+                goal, isb, _sg = sx.tx(e, est, [])
+                if not isb:
+                    raise _Unsupported("ens non-bool")
+                sx._obligation(
+                    "ens", e, goal, [],
+                    f"ens unproven: {_expr_text(e)}",
+                    {"ins": "add a req ruling out the counterexample, or fix the returned value"})
+            except _Unsupported:
+                sx.unsupported += 1
+    sx.final_state = st
+    return sx
+
+
+def _set_res(sx, ret):
+    rv, rl = ret
+    if rv == "unknown":
+        sx.res_known = False
+        sx.unsupported += 1
+        return
+    sx.res_known = True
+    if rv is not None:
+        sx.res = rv
+    if rl is not None:
+        sx.res_len = rl
+
+
+def _counterexample(model, sx, bv):
+    out = {}
+    if not model:
+        return out
+    for name, meta in sx.param_meta.items():
+        if meta["kind"] == "int" and name in model:
+            v = model[name]
+            if bv and meta["signed"] and v >= (1 << 63):
+                v -= 1 << 64
+            out[name] = v
+        elif meta["kind"] == "len" and not bv:
+            ln = f"len__{name}"
+            if ln in model:
+                out[f"{name}_len"] = model[ln]
+        elif meta["kind"] == "bool" and name in model:
+            out[name] = bool(model[name])
+    return out
+
+
+def _query_text(sx, context_asserts, goal_neg):
+    lines = [f"(set-option :timeout {TIMEOUT_MS})",
+             f"(set-logic {'QF_BV' if sx.bv else 'QF_LIA'})"]
+    lines.extend(sx.declares)
+    for a in context_asserts:
+        lines.append(f"(assert {a})")
+    lines.append(f"(assert {goal_neg})")
+    lines.append("(check-sat)")
+    return "\n".join(lines) + "\n"
+
+
+def _script_text(sx):
+    lines = [f"(set-logic {'QF_BV' if sx.bv else 'QF_LIA'})"]
+    lines.extend(sx.declares)
+    for a in sx.entry_asserts + sx.req_asserts:
+        lines.append(f"(assert {a})")
+    for ob in sx.obligations:
+        lines.append("(push)")
+        for a in ob["path"]:
+            lines.append(f"(assert {a})")
+        lines.append(f"(assert (not {ob['goal']}))")
+        lines.append("(check-sat)")
+        lines.append("(pop)")
+    return "\n".join(lines) + "\n"
+
+
+def _solve_obligations(sx, bv):
+    results = []
+    base = list(sx.entry_asserts) + list(sx.req_asserts)
+    for ob in sx.obligations:
+        context = base + list(ob["path"])
+        text = _query_text(sx, context, f"(not {ob['goal']})")
+        status, model = solve_query(text)
+        entry = {"kind": ob["kind"], "line": ob["line"], "msg": ob["msg"],
+                 "status": status, "fix": ob.get("fix")}
+        if status == "refuted":
+            entry["counterexample"] = _counterexample(model, sx, bv)
+        results.append(entry)
+    return results
+
+
+def _aggregate(results, unsupported):
+    kinds = {r["status"] for r in results}
+    if "refuted" in kinds:
+        return "refuted"
+    if "solver-missing" in kinds:
+        return "solver-missing"
+    if "unknown" in kinds:
+        return "unknown"
+    if unsupported:
+        return "unsupported"
+    if results:
+        return "proved"
+    return "skipped"
 
 
 def emit_for_fn(prog, qname):
@@ -58,53 +1038,14 @@ def emit_for_fn(prog, qname):
     decl = sig.decl if sig else None
     if decl is None:
         return {"symbol": qname, "error": "not found", "smt": ""}
-    params = [p.name for p in decl.params]
-    env = {n: n for n in params}
-    res_expr = _single_ret_expr(decl)
-    unsupported = 0
-    lines = ["(set-logic QF_LIA)"]
-    for n in params:
-        lines.append(f"(declare-const {n} Int)")
-    asserts = []
-    for r in decl.reqs:
-        try:
-            asserts.append(_smt_expr(r, env))
-        except _Unsupported:
-            unsupported += 1
-    goal_neg = []
-    for e in decl.enss:
-        try:
-            goal_neg.append(f"(not {_smt_expr(e, env, res_expr)})")
-        except _Unsupported:
-            unsupported += 1
-    for a in asserts:
-        lines.append(f"(assert {a})")
-    for g in goal_neg:
-        lines.append(f"(assert {g})")
-    lines.append("(check-sat)")
-    has_goal = bool(goal_neg)
-    return {"symbol": qname, "smt": "\n".join(lines) + "\n",
-            "unsupported": unsupported, "obligations": len(asserts) + len(goal_neg),
-            "has_goal": has_goal, "decl": decl}
-
-
-def solve_smt(smt: str, timeout: int = 10):
-    """Return (status, raw): status in proved|refuted|unknown|solver-missing."""
-    solver = shutil.which("z3") or shutil.which("bitwuzla") or shutil.which("cvc5")
-    if not solver:
-        return "solver-missing", ""
-    try:
-        p = subprocess.run([solver, "-smt2", "-in"], input=smt,
-                           capture_output=True, text=True, timeout=timeout)
-        out = (p.stdout or "") + (p.stderr or "")
-    except Exception as e:
-        return "unknown", str(e)
-    first = out.strip().splitlines()[0] if out.strip() else ""
-    if first.startswith("unsat"):
-        return "proved", out
-    if first.startswith("sat"):
-        return "refuted", out
-    return "unknown", out
+    attrs = {a.name: a for a in decl.attrs}
+    bv = "bv" in (attrs.get("verify").args if attrs.get("verify") else [])
+    sx = run_symexec(decl, bv)
+    return {"symbol": qname, "smt": _script_text(sx),
+            "unsupported": sx.unsupported,
+            "obligations": sx.obligations,
+            "has_goal": any(o["kind"] == "ens" for o in sx.obligations),
+            "decl": decl, "sx": sx, "bv": bv}
 
 
 def prove_program(prog, only_marked=True):
@@ -118,19 +1059,28 @@ def prove_program(prog, only_marked=True):
         is_total = "total" in attrs
         if only_marked and not (is_verify or is_total):
             continue
-        entry = emit_for_fn(prog, qname)
-        status = "skipped"
-        if is_verify and entry.get("smt"):
-            status, _raw = solve_smt(entry["smt"])
         issues = []
         if is_total:
             dec_args = attrs["total"].args
             if "dec" not in dec_args and not dec_args:
                 issues.append("E220: @total without decreasing variant (dec ...)")
-                status = "failed"
-        results.append({"symbol": qname, "status": status,
-                        "obligations": entry.get("obligations", 0),
-                        "unsupported": entry.get("unsupported", 0),
-                        "has_goal": entry.get("has_goal", False),
-                        "issues": issues, "smt": entry.get("smt", "")})
+        entry = {"symbol": qname, "status": "skipped", "obligations": 0,
+                 "unsupported": 0, "has_goal": False, "issues": issues,
+                 "smt": "", "detail": [], "mode": "int"}
+        if is_verify:
+            bv = "bv" in attrs["verify"].args
+            sx = run_symexec(decl, bv)
+            entry["mode"] = "bv" if bv else "int"
+            entry["smt"] = _script_text(sx)
+            entry["unsupported"] = sx.unsupported
+            entry["has_goal"] = any(o["kind"] == "ens" for o in sx.obligations)
+            detail = _solve_obligations(sx, bv)
+            entry["detail"] = detail
+            entry["obligations"] = len(detail)
+            entry["status"] = _aggregate(detail, sx.unsupported)
+            if issues:
+                entry["status"] = "failed"
+        elif issues:
+            entry["status"] = "failed"
+        results.append(entry)
     return results
