@@ -375,10 +375,14 @@ All three backends (interpreter, native, WASI) agree exactly:
 - `req`/`ens` contracts are enforced at every call on all backends
   (violation: `E171` "req violated" / `E172` "ens violated");
   `old(e)` snapshots are taken (shallow-copied) at entry before the
-  body runs. Native lowering covers straight-line contract
-  expressions on regular fns; `async` fns and contracts containing
-  `if`/`match` expressions remain interpreter-enforced (explicit
-  subset, never silent). Performance: scalar-signature functions
+  body runs. Native lowering compiles each contract expression
+  as a helper check on regular fns (short-circuit `and`/`or`
+  included, matching the interpreter evaluator); contracts on
+  `async` fns remain checker-rejected with `E167`. One documented
+  exception: a contract expression that itself traps (e.g. an
+  unguarded division by zero) reports the underlying trap
+  natively and `E171` "evaluation error" in the interpreter.
+  Performance: scalar-signature functions
   (`i64/u64/f64/bool` params+return, scalar-only bodies) compile to
   unboxed C helpers behind the usual `Val*` wrapper — semantics
   identical, measured native fib22×30 ≈ 5.6ms vs raw C ≈ 2ms

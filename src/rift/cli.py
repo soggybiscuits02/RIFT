@@ -22,7 +22,7 @@ from .parser import ParseError, parse_source
 from .runtime import Ctx, RiftTrap
 from .store import ItemStore, cache_get, cache_put, content_hash
 
-CACHE_VERSION = "rir-v10"  # bump whenever RIR lowering or runtime semantics change
+CACHE_VERSION = "rir-v11"  # bump whenever RIR lowering or runtime semantics change
 
 try:
     import _bundle as _bundled_module

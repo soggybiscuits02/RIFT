@@ -96,6 +96,8 @@ pub struct Lowerer<'a> {
     checker: &'a Checker,
     pub fns: Vec<(String, RirFn)>,
     lambda_counter: i64,
+    contract_counter: i64,
+    contract_mode: bool,
     cur: Option<i64>,
     async_ctx: Option<AsyncCtx>,
     presult: bool,
@@ -108,6 +110,8 @@ impl<'a> Lowerer<'a> {
             checker,
             fns: Vec::new(),
             lambda_counter: 0,
+            contract_counter: 0,
+            contract_mode: false,
             cur: None,
             async_ctx: None,
             presult: false,
@@ -589,7 +593,6 @@ impl<'a> Lowerer<'a> {
             && !decl.is_async
             && !decl.is_extern
             && (!decl.reqs.is_empty() || !decl.enss.is_empty())
-            && self._contracts_lowerable(decl)
         {
             contract_snaps = Some(self._lower_contract_entry(&mut fn_, entry, &mut env, &sym, decl));
         }
@@ -632,16 +635,6 @@ impl<'a> Lowerer<'a> {
     }
 
     // -------------------------------------------------------- contracts
-    fn _contracts_lowerable(&self, decl: &FnDef) -> bool {
-        fn walk(e: &Expr) -> bool {
-            if e.kind == "if" || e.kind == "match" {
-                return false;
-            }
-            each_child(e, &mut |c| walk(c))
-        }
-        decl.reqs.iter().all(walk) && decl.enss.iter().all(walk)
-    }
-
     fn _collect_old_inners(&self, exprs: &[Expr]) -> Vec<Expr> {
         fn walk(e: &Expr, out: &mut Vec<Expr>) {
             if e.kind == "old" {
@@ -717,8 +710,9 @@ impl<'a> Lowerer<'a> {
         let tmp = self.new_block(fn_);
         self.cur = Some(tmp);
         for r in &decl.reqs {
-            let v = self.lower_expr(fn_, tmp, r, env, sym, false);
-            let c = self.cur.unwrap();
+            let hname = self._make_contract_helper(r, env, sym);
+            let v = self._emit_contract_call(fn_, tmp, &hname, env, &r.span);
+            let c = self.cur.unwrap_or(tmp);
             self.emit(
                 fn_,
                 c,
@@ -764,6 +758,135 @@ impl<'a> Lowerer<'a> {
         snaps
     }
 
+    fn _make_contract_helper(&mut self, expr: &Expr, env: &Env, sym: &str) -> String {
+        let hname = format!("{}::__contract_{}", sym, self.contract_counter);
+        self.contract_counter += 1;
+        let seed_env = env.clone();
+        let mut hfn = RirFn::new_fn(&hname, Vec::new());
+        let entry = self.new_block(&mut hfn);
+        hfn.entry = entry;
+        let saved_cur = self.cur;
+        let saved_mode = self.contract_mode;
+        self.contract_mode = true;
+        self.cur = Some(entry);
+        let mut seed = seed_env;
+        let val = self.lower_expr(&mut hfn, entry, expr, &mut seed, &hname, false);
+        let last = self.cur.unwrap_or(entry);
+        self.contract_mode = saved_mode;
+        self.cur = saved_cur;
+        self.set_term(
+            &mut hfn,
+            last,
+            jobj(vec![("kind", jstr("ret")), ("val", jint(val))]),
+        );
+        self.fns.push((hname.clone(), hfn));
+        hname
+    }
+
+    fn _emit_contract_call(
+        &mut self,
+        fn_: &mut RirFn,
+        cur: i64,
+        hname: &str,
+        env: &Env,
+        span: &Span,
+    ) -> i64 {
+        let mut captures: Vec<(String, Json)> = Vec::new();
+        for (_name, slot) in env {
+            let v = self.load_slot(fn_, cur, slot, Some(span));
+            captures.push((slot.clone(), jint(v)));
+        }
+        let dst = self.fresh_val(fn_);
+        self.emit(
+            fn_,
+            cur,
+            inst(vec![
+                ("op", jstr("closure")),
+                ("dst", jint(dst)),
+                ("fn", jstr(hname)),
+                ("captures", Json::Object(captures)),
+                ("span", span_json(span)),
+            ]),
+        );
+        let res = self.fresh_val(fn_);
+        self.emit(
+            fn_,
+            cur,
+            inst(vec![
+                ("op", jstr("callval")),
+                ("dst", jint(res)),
+                ("fn", jint(dst)),
+                ("args", Json::Array(vec![])),
+                ("propagate", Json::Bool(false)),
+                ("span", span_json(span)),
+            ]),
+        );
+        res
+    }
+
+    fn _lower_sc_binop(
+        &mut self,
+        fn_: &mut RirFn,
+        cur_in: i64,
+        expr: &Expr,
+        env: &mut Env,
+        sym: &str,
+    ) -> i64 {
+        let sp = &expr.span;
+        let a = self.lower_expr(
+            fn_,
+            cur_in,
+            expr.a.as_ref().expect("binop a"),
+            env,
+            sym,
+            false,
+        );
+        let cur = self.cur.unwrap_or(cur_in);
+        let res_slot = self.fresh_slot(fn_, "__scres", "arc");
+        let else_bb = self.new_block(fn_);
+        let rhs_bb = self.new_block(fn_);
+        let join_bb = self.new_block(fn_);
+        let (then_bb, else_target) = if expr_name(expr) == "and" {
+            (rhs_bb, else_bb)
+        } else {
+            (else_bb, rhs_bb)
+        };
+        self.set_term(
+            fn_,
+            cur,
+            jobj(vec![
+                ("kind", jstr("branch")),
+                ("cond", jint(a)),
+                ("then", jint(then_bb)),
+                ("else", jint(else_target)),
+            ]),
+        );
+        self.store_slot(fn_, else_bb, &res_slot, a, Some(sp));
+        self.set_term(
+            fn_,
+            else_bb,
+            jobj(vec![("kind", jstr("jump")), ("to", jint(join_bb))]),
+        );
+        self.cur = Some(rhs_bb);
+        let b = self.lower_expr(
+            fn_,
+            rhs_bb,
+            expr.b.as_ref().expect("binop b"),
+            env,
+            sym,
+            false,
+        );
+        let rhs_last = self.cur.unwrap_or(rhs_bb);
+        self.store_slot(fn_, rhs_last, &res_slot, b, Some(sp));
+        self.set_term(
+            fn_,
+            rhs_last,
+            jobj(vec![("kind", jstr("jump")), ("to", jint(join_bb))]),
+        );
+        self.cur = Some(join_bb);
+        self.load_slot(fn_, join_bb, &res_slot, Some(sp))
+    }
+
     fn _lower_contract_exit(
         &mut self,
         fn_: &mut RirFn,
@@ -779,6 +902,15 @@ impl<'a> Lowerer<'a> {
             .map(|e| self._rewrite_old(e, &mut counter))
             .collect();
         let res_slot = self.fresh_slot(fn_, "__res", "arc");
+        let mut env2 = env.clone();
+        env_set(&mut env2, "res", &res_slot);
+        for (i, s) in snaps.iter().enumerate() {
+            env_set(&mut env2, &format!("__oldsnap{}", i), s);
+        }
+        let mut helpers: Vec<String> = Vec::new();
+        for e in &rewritten {
+            helpers.push(self._make_contract_helper(e, &env2, sym));
+        }
         let mut bids: Vec<i64> = fn_.blocks.iter().map(|(b, _)| *b).collect();
         bids.sort_unstable();
         for bid in bids {
@@ -800,15 +932,9 @@ impl<'a> Lowerer<'a> {
                 _ => self.const_(fn_, bid, Json::Null, None),
             };
             self.store_slot(fn_, bid, &res_slot, rv, Some(&decl.span));
-            let mut env2 = env.clone();
-            env_set(&mut env2, "res", &res_slot);
-            for (i, s) in snaps.iter().enumerate() {
-                env_set(&mut env2, &format!("__oldsnap{}", i), s);
-            }
-            for e in &rewritten {
-                let c0 = self.cur.unwrap();
-                let v = self.lower_expr(fn_, c0, e, &mut env2, sym, false);
-                let c1 = self.cur.unwrap();
+            for (e, hname) in rewritten.iter().zip(helpers.iter()) {
+                let v = self._emit_contract_call(fn_, bid, hname, &env2, &e.span);
+                let c1 = self.cur.unwrap_or(bid);
                 self.emit(
                     fn_,
                     c1,
@@ -1645,6 +1771,9 @@ impl<'a> Lowerer<'a> {
             return dst;
         }
         if k == "binop" {
+            if matches!(expr_name(expr).as_str(), "and" | "or") && self.contract_mode {
+                return self._lower_sc_binop(fn_, cur, expr, env, sym);
+            }
             let a = self.lower_expr(fn_, cur, expr.a.as_ref().expect("binop a"), env, sym, false);
             let b = self.lower_expr(fn_, cur, expr.b.as_ref().expect("binop b"), env, sym, false);
             let dst = self.fresh_val(fn_);

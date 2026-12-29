@@ -35,7 +35,7 @@ use rift_core::store::{cache_get, cache_put};
 use rift_core::types::{Checker, Prog};
 use rift_rir::{RirBlock, RirFn};
 
-pub const CACHE_VERSION: &str = "rir-v10";
+pub const CACHE_VERSION: &str = "rir-v11";
 
 /// `cli.lower_cached`: bundle-cache keyed lowering. Returns the
 /// ordered (symbol, RirFn) list exactly as `lower_program`
