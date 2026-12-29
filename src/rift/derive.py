@@ -6,7 +6,8 @@ checker, RIR lowering, interpreter, native/WASI C backend, cache keys,
 and MCP tool schemas.  Source formatting is unaffected: expansion only
 mutates the in-memory program prepared for checking/execution.
 
-Supported traits on struct types:
+Supported traits on struct types (Eq/Hash/Json also work on
+payload-less enum types; Cli on enums is rejected):
 
 - ``Eq``   -> ``Type__eq(a, b)`` and ``a.eq(b)`` / ``a.equals(b)``
 - ``Hash`` -> ``Type__hash(a)`` and ``a.hash()`` (deterministic FNV-1a
@@ -216,6 +217,12 @@ class _Registry:
 # ------------------------------------------------------------------- Json / Eq / Hash
 def _gen_eq(typedef):
     span = typedef.span
+    if getattr(typedef, "kind", "") == "enum" or type(typedef).__name__ == "EnumDef":
+        expr = _binop("==", _var("a", span), _var("b", span), span)
+        params = [_param("a", _ty(typedef.name, span), span),
+                  _param("b", _ty(typedef.name, span), span)]
+        return _fn(f"{typedef.name}__eq", typedef.pub, params,
+                   _ty("bool", span), [_ret(expr, span)], span)
     expr = _bool(True, span)
     for fname, _fty in typedef.fields:
         cmp_ = _binop("==", _field(_var("a", span), fname, span),
@@ -479,13 +486,21 @@ def expand_derives(files):
                     "E180", sym, attr.span,
                     f"unsupported @derive({raw})",
                     raw, "Eq, Hash, Json, Cli"))
-            if type(it).__name__ != "TypeDef" or it.kind != "struct":
+            _tn = type(it).__name__
+            _is_enum = _tn == "EnumDef"
+            if not ((_tn == "TypeDef" and it.kind in ("struct", "enum")) or _is_enum):
                 errors.append((
                     "E180", sym, attr.span,
-                    "@derive is only supported on struct types in v0.1",
-                    type(it).__name__, "struct type"))
+                    "@derive is only supported on struct and enum types",
+                    _tn, "struct or enum type"))
                 continue
             for trait in traits:
+                if trait == "Cli" and _is_enum:
+                    errors.append((
+                        "E180", sym, attr.span,
+                        "@derive(Cli) is not supported on enum types",
+                        "Cli on enum", "Eq, Hash, Json on enums"))
+                    continue
                 if trait == "Cli":
                     bad_fields = [fn for fn, ft in it.fields
                                   if not reg.cli_supported(ft)]
@@ -497,7 +512,7 @@ def expand_derives(files):
                             "str/int/float/bool/enum/list/struct/opt fields"))
                         continue
                 if trait == "Hash":
-                    bad_fields = [fn for fn, ft in it.fields if ft.name == "void"]
+                    bad_fields = [fn for fn, ft in getattr(it, "fields", []) if ft.name == "void"]
                     if bad_fields:
                         errors.append((
                             "E180", sym, attr.span,

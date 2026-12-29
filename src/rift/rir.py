@@ -960,11 +960,16 @@ class Lowerer:
             base = callee.a
             # static @derive constructor: Type.from_json(s) / Type.from_cli(a)
             if base.kind == "var" and base.value not in env and \
-                    base.value in self.prog.struct_fields and \
+                    (base.value in self.prog.struct_fields or base.value in self.prog.enums) and \
                     callee.value in _DERIVE_STATIC_SUFFIX:
                 q = self._generated_fn(base.value, _DERIVE_STATIC_SUFFIX[callee.value])
                 if q:
                     return ("fn", q)
+            if base.kind == "var" and base.value not in env and \
+                    any(base.value in vs for vs in self.prog.enums.values()):
+                # bare variant literal receiver: Red.eq(...) is a
+                # method call on the enum value, not a dotted builtin
+                return ("method", callee.value)
             base_dotted = _dotted(base)
             # module/builtin call if base chain resolves to a known fn or
             # the base var is not a local slot

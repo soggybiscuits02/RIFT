@@ -48,7 +48,7 @@ TESTS:  test "name": body      prop "name"(x: u64): body (fuzz+shrink; req filte
                                par bodies also DFS-explore scheduler interleavings ->
                                failure NDJSON carries shrunk "schedule" + "trace":"race.rlog")
 ATTRS:  @tool (pub fn -> MCP tool)  @verify (Tier-2 SMT)  @total(dec x) termination variant (Tier-2: self-calls + whiles must decrease dec x, or increase a counter to its bound; E221 counterexample; proved @total fns skip fuel/depth metering in native builds)
-        @derive(Eq, Hash, Json, Cli) on structs -> Type__eq/hash/to_json/from_json/to_cli/from_cli
+        @derive(Eq, Hash, Json, Cli) on structs; Eq/Hash/Json on enums (Cli on enum = E180) -> Type__eq/hash/to_json/from_json/to_cli/from_cli
         methods a.eq(b) a.hash() a.to_json() a.to_cli() + static Type.from_json(s) Type.from_cli(args); Cli tokens: --field value (None on bad input)
         @dep("std/http@1") single-file scripting directive
 PRECEDENCE: or < and < range(..) < == != < < <= > >= < + - < * / % & ^ < unary < postfix (? ! call index field)

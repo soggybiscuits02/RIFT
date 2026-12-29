@@ -96,13 +96,15 @@ aliases.
   matching `E`) unwraps an `Ok` payload, returns an `Err` unchanged,
   and converts a fallible trap raised inside `e` into a synthetic
   `Err({code, msg})` value; `?` on a `Result` is `E185` (use `try`).
-- **Derives**: `@derive(Eq, Hash, Json, Cli)` on a struct type lowers
+- **Derives**: `@derive(Eq, Hash, Json, Cli)` on a struct type
+  (and `Eq`, `Hash`, `Json` on a payload-less enum) lowers
   (AST-to-AST, in `prepare_program`) to generated functions
   `Type__eq` / `Type__hash` / `Type__to_json` / `Type__from_json` /
   `Type__to_cli` / `Type__from_cli`, callable directly or via methods
   (`a.eq(b)`, `a.hash()`, `a.to_json()`, `a.to_cli()`) and static
   constructors (`Type.from_json(s)`, `Type.from_cli(args)`).
-  `Eq` is fieldwise structural equality; `Hash` is FNV-1a over a
+  `Eq` is fieldwise structural equality (name equality on enums);
+  `Hash` is FNV-1a over a
   canonical tagged encoding (63-bit, identical on every backend;
   also available as the pure builtin `hash(x)`); `Json` delegates to
   `json.encode` / `json.decode[Type]` (`from_json` returns `T?`,
@@ -111,7 +113,8 @@ aliases.
   (each field required exactly once; `None` on unknown/missing
   flags or bad values; scalar fields are raw tokens, list/struct/
   opt fields are JSON tokens, `None` shows as `null`). Unknown
-  traits (e.g. `Sql`), non-struct targets, hand-written collisions
+  traits (e.g. `Sql`), non-struct/enum targets, `Cli` on an enum,
+  hand-written collisions
   with generated names, and calling a derive that was not declared
   are `E180`/`E103` diagnostics, never silent no-ops.
 - **Parallelism**: `par [e0, e1, ...]` evaluates branches and returns
@@ -410,8 +413,9 @@ backend and asserts byte-identical stdout and trap lines.
    translation (loops with invariants, interprocedural summaries,
    array contents beyond lengths) is roadmap.
 3. `@derive(...)` supports `Eq`, `Hash`, `Json`, `Cli` on struct
-   types (see §3). `Sql` and other traits, and `@derive` on
-   enums/aliases, are rejected with `E180`.
+   types and `Eq`, `Hash`, `Json` on enums (see §3). `Sql` and
+   other traits, `Cli` on enums, and `@derive` on aliases are
+   rejected with `E180`.
 4. `par`/`Mutex` and stackless `async`/`await` are lowered (see §3);
    native execution is sequential-branch-order and tasks are driven
    by explicit polls (deterministic), interleaving exploration

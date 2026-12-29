@@ -288,7 +288,11 @@ impl Registry {
 // ------------------------------------------------------------------ generators
 fn gen_eq(td: &TypeDef) -> FnDef {
     let span = td.span;
-    let mut expr = bool_e(true, span);
+    let mut expr = if td.kind == "enum" {
+        binop_e("==", var_e("a", span), var_e("b", span), span)
+    } else {
+        bool_e(true, span)
+    };
     for (fname, _) in &td.fields {
         let cmp_ = binop_e(
             "==",
@@ -813,19 +817,40 @@ pub fn expand_derives(files: &mut [(String, FileAst)]) -> Vec<DeriveError> {
             }
             let td = match it {
                 Item::Type(t) if t.kind == "struct" => t.clone(),
+                Item::Enum(e) => TypeDef {
+                    name: e.name.clone(),
+                    pub_: e.pub_,
+                    kind: "enum".to_string(),
+                    fields: Vec::new(),
+                    base: None,
+                    where_: None,
+                    attrs: e.attrs.clone(),
+                    span: e.span,
+                },
                 _ => {
                     errors.push(DeriveError {
                         code: "E180".to_string(),
                         sym: sym.clone(),
                         span: attr.span,
-                        msg: "@derive is only supported on struct types in v0.1".to_string(),
+                        msg: "@derive is only supported on struct and enum types".to_string(),
                         have: it.type_name().to_string(),
-                        need: "struct type".to_string(),
+                        need: "struct or enum type".to_string(),
                     });
                     continue;
                 }
             };
             for trait_ in &traits {
+                if *trait_ == "Cli" && td.kind == "enum" {
+                    errors.push(DeriveError {
+                        code: "E180".to_string(),
+                        sym: sym.clone(),
+                        span: attr.span,
+                        msg: "@derive(Cli) is not supported on enum types".to_string(),
+                        have: "Cli on enum".to_string(),
+                        need: "Eq, Hash, Json on enums".to_string(),
+                    });
+                    continue;
+                }
                 if *trait_ == "Cli" {
                     let bad_fields: Vec<String> = td
                         .fields

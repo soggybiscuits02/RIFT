@@ -436,12 +436,40 @@ fn U__eq(a: U, b: U) -> bool:
 ''')
         self.assertEqual([d.id for d in diags], ["E180"])
 
-    def test_derive_on_enum_rejected_e180(self):
+    def test_derive_on_enum_eq_hash_json(self):
+        m, _p, _f = machine_for('''
+@derive(Eq, Hash, Json)
+enum Color:
+  Red
+  Green
+  Blue
+
+fn main() !IO:
+  print(Red.eq(Red))
+  print(Red.eq(Blue))
+  print(Blue.hash() == hash(Blue))
+  print(Green.to_json())
+  print(Color.from_json("\\"Blue\\"") == Blue)
+  print(Color.from_json("nope") == None)
+  print(Color__eq(Green, Green))
+''')
+        m.call_checked("main::main", [])
+        self.assertEqual(m.ctx.out, ["true", "false", "true", '"Green"',
+                                     "true", "true", "true"])
+
+    def test_derive_cli_on_enum_e180(self):
         _p, _c, diags = compile_src('''
-@derive(Eq)
+@derive(Cli)
 enum Role:
   Admin
   Member
+''')
+        self.assertEqual([d.id for d in diags], ["E180"])
+
+    def test_derive_on_alias_rejected_e180(self):
+        _p, _c, diags = compile_src('''
+@derive(Eq)
+type Port: u64
 ''')
         self.assertEqual([d.id for d in diags], ["E180"])
 

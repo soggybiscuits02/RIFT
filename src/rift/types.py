@@ -1020,7 +1020,11 @@ class Checker:
                 # peeking goes through apply_predicate without checks.
                 return self.lookup_var(env, expr.value, sp, consume=consume)
             if expr.value[:1].isupper():
-                # bare variant (Admin) as a value
+                # bare variant (Admin) as a value: typed as its named
+                # enum when the variant name is unambiguous
+                owners = [n for n, vs in self.prog.enums.items() if expr.value in vs]
+                if len(owners) == 1:
+                    return ValInfo.of(("enum", owners[0], tuple(self.prog.enums[owners[0]])))
                 return ValInfo.of(("enum", "inline", (expr.value,)))
             if expr.value == "res":
                 return ValInfo.of(self.fresh())
@@ -1261,7 +1265,8 @@ class Checker:
         dotted = self._dotted(callee)
         # static @derive call: Type.from_json(s) / Type.from_cli(args)
         if callee.kind == "field" and callee.a.kind == "var" and \
-                callee.a.value in self.prog.structs and callee.a.value not in env and \
+                (callee.a.value in self.prog.structs or callee.a.value in self.prog.enums) and \
+                callee.a.value not in env and \
                 callee.value in DERIVE_METHOD_SUFFIX:
             tname, method = callee.a.value, callee.value
             trait = DERIVE_TRAIT_FOR_METHOD[method]
@@ -1470,7 +1475,8 @@ class Checker:
                 for a in expr.items:
                     self.check_expr(a, env, allowed)
                 return ValInfo.of(T_ANY, taint=taint)
-            sig = self._derive_sig(ot[1], method) if ot[0] == "struct" else None
+            sig = self._derive_sig(ot[1], method) if ot[0] == "struct" or \
+                (ot[0] == "enum" and ot[1] != "inline") else None
             if sig is None:
                 self.diag("E103", self.cur_sym, sp,
                           f"'{ty_str(ot)}' does not derive {trait}; add @derive({trait}) to the type",

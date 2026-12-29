@@ -2388,6 +2388,10 @@ class CGen:
         if short == "json.decode":
             a0 = args[0] if args else "mk_none()"
             tname = typeargs[0] if typeargs else ""
+            if tname in self.prog.enums:
+                tname = "enum"
+            elif tname.startswith("[") and tname.endswith("]") and tname[1:-1] in self.prog.enums:
+                tname = "[enum]"
             L = [f"    v{dst} = json_decode({a0}->s, {_c_str(tname)}, {sym});",
                  f"    {self._err_check(f'v{dst}', prop, pres)}"]
             return L
@@ -2490,9 +2494,17 @@ class CGen:
                 if short.endswith(mark):
                     tname = short[: -len(mark)]
                     call_args = ", ".join([obj] + args)
-                    lines.append(
-                        f"    if ({obj} && {obj}->tag == T_STRUCT && !strcmp({obj}->s, {_c_str(tname)})) "
-                        f"v{dst} = {_sy(q)}({call_args});")
+                    if tname in self.prog.enums:
+                        _vs = self.prog.enums[tname]
+                        if _vs:
+                            _mem = " || ".join(f"!strcmp({obj}->s, {_c_str(v)})" for v in _vs)
+                            lines.append(
+                                f"    if ({obj} && {obj}->tag == T_ENUM && ({_mem})) "
+                                f"v{dst} = {_sy(q)}({call_args});")
+                    else:
+                        lines.append(
+                            f"    if ({obj} && {obj}->tag == T_STRUCT && !strcmp({obj}->s, {_c_str(tname)})) "
+                            f"v{dst} = {_sy(q)}({call_args});")
                     found = True
             if found:
                 return lines
