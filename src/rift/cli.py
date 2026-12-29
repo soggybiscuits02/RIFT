@@ -22,7 +22,7 @@ from .parser import ParseError, parse_source
 from .runtime import Ctx, RiftTrap
 from .store import ItemStore, cache_get, cache_put, content_hash
 
-CACHE_VERSION = "rir-v4"  # bump whenever RIR lowering or runtime semantics change
+CACHE_VERSION = "rir-v5"  # bump whenever RIR lowering or runtime semantics change
 
 try:
     import _bundle as _bundled_module
@@ -635,9 +635,34 @@ def cmd_patch(args):
     else:
         new_src = sys.stdin.read()
     store = _store_for(args.target or ".")
+    verify = getattr(args, "verify", False)
     try:
         new_hash = store.patch(args.symbol, new_src,
-                               expect_hash=getattr(args, "expect_hash", None))
+                               expect_hash=getattr(args, "expect_hash", None),
+                               write=not verify)
+        if verify:
+            # Check the patched program in memory first; the file on
+            # disk is only written when Tier-0 is clean, so a bad edit
+            # costs one NDJSON diagnosis and zero corruption.
+            from .types import prepare_program
+            item = store.resolve(args.symbol)
+            updated = store.files[item.abspath]
+            try:
+                fast = parse_source(updated, item.module, item.file)
+            except (LexError, ParseError) as e:
+                if agent:
+                    print(json.dumps({"id": e.code, "loc": f"{item.file}:{e.span.line}:{e.span.col}",
+                                      "msg": e.msg}, separators=(",", ":")))
+                else:
+                    eprint(f"{item.file}:{e.span.line}:{e.span.col}: {e.code} {e.msg}")
+                return 1
+            _prog, _chk = prepare_program({item.module: fast})
+            vdiags = _chk.check_program()
+            if vdiags:
+                emit_diags(vdiags, {item.module: item.file}, agent)
+                return 1
+            with open(item.abspath, "w", encoding="utf-8") as fh:
+                fh.write(updated)
     except KeyError as e:
         if agent:
             print(json.dumps({"id": "E090", "msg": str(e).strip("'")}, separators=(",", ":")))
@@ -874,6 +899,8 @@ def build_parser():
     sp = sub.add_parser("patch", parents=[common])
     sp.add_argument("symbol"); sp.add_argument("target", nargs="?")
     sp.add_argument("--expect-hash"); sp.add_argument("--from", dest="from_file")
+    sp.add_argument("--verify", action="store_true",
+                    help="Tier-0 check the patched program before writing (NDJSON diag + exit 1, file untouched, on error)")
     sp.set_defaults(fn=cmd_patch)
     sp = sub.add_parser("mcp", parents=[common]); sp.add_argument("target", nargs="?"); sp.add_argument("--schema", action="store_true"); sp.set_defaults(fn=cmd_mcp)
     sp = sub.add_parser("spec", parents=[common]); sp.add_argument("--compact", action="store_true"); sp.set_defaults(fn=cmd_spec)

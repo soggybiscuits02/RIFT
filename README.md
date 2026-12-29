@@ -48,7 +48,9 @@ pip install .              # or install the `rift` console script
    indentation blocks, no semicolons/braces. One canonical byte-exact
    format (`rift fmt` is idempotent) maximises KV-cache reuse.
    `rift map`/`rift slice` replace `grep`+`cat` sweeps (~60–150
-   tokens instead of ~15k).
+   tokens instead of ~15k). `@derive(Eq, Hash, Json, Cli)` collapses
+   per-type boilerplate (equality, hashing, JSON/CLI codecs) to one
+   line, lowered deterministically from the struct definition.
 2. **Speed of feedback.** Content-addressed caching (comment edits
    are free), coalesced fuel ticks, Tier-0 checking in linear time
    with no solver. `rift check` ~3ms, tests ~2ms on the examples.
@@ -87,7 +89,7 @@ replay mcp spec eval migrate import-py import-ts` — run
 ## Development
 
 ```sh
-python3 -m unittest discover -s tests   # 34 tests, ~2s
+python3 -m unittest discover -s tests   # 51 tests, ~5s
 ```
 
 Layout: `src/rift/` (lexer, parser, checker, RIR, interpreter,

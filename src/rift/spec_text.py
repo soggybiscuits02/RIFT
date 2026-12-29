@@ -34,14 +34,15 @@ ERROR/OPT: T? optional=None; expr? propagates None (also fallible call failure u
 BUILTINS: print(x)!IO  fs.read/write/exists!FS  net.get/post!Net  http.get!Net
         json.decode[T](s) pure  json.encode(x) pure  clock.now()!Clock  rand.int(lo,hi)!Rand
         rand.float()!Rand  env("K")!IO (secret-tainted)  log.info(x)!Log  len(x)
-        redact(x) declassifies taint  str(x)  abort!"E161"
+        redact(x) declassifies taint  str(x)  hash(x) (deterministic 63-bit FNV-1a)  abort!"E161"
         methods: xs.len() xs.push(v) xs.filter(|v| ...) xs.map(|v| ...) xs.sum() xs.iter()
         xs.contains(v) s.split(",") s.join? no: list.join(",") s.upper() s.lower() s.strip()
 LAMBDA: |a, b| expr   (captures by value at creation)
 TESTS:  test "name": body      prop "name"(x: u64): body (fuzz+shrink; req filters inputs)
         verify "name": body   (bounded exploration over seeded rand/clock trajectories)
 ATTRS:  @tool (pub fn -> MCP tool)  @verify (Tier-2 SMT)  @total(dec x) termination variant
-        @derive(Json, Cli, Sql, Eq, Hash) accepted on types (codegen roadmap)
+        @derive(Eq, Hash, Json, Cli) on structs -> Type__eq/hash/to_json/from_json/to_cli/from_cli
+        methods a.eq(b) a.hash() a.to_json() a.to_cli() + static Type.from_json(s) Type.from_cli(args); Cli tokens: --field value (None on bad input)
         @dep("std/http@1") single-file scripting directive
 PRECEDENCE: or < and < range(..) < == != < < <= > >= < + - < * / % & ^ < unary < postfix (? ! call index field)
 MEMORY: default T = Perceus ARC (no 'a lifetimes). own T linear zero-RC. ~T second-class:

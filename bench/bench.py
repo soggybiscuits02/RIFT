@@ -83,6 +83,44 @@ def main():
         md += ["",
                f"Overflow program traps identically on the interpreter: `{trap}`",
                "(cross-backend tests assert the native/WASI trap lines match byte-for-byte).", ""]
+
+        # ---- differential agent metrics ---------------------------------
+        rift = os.path.join(ROOT, "rift")
+        derive_src = open(os.path.join(ROOT, "examples", "derive.rf")).read()
+        slice_out = subprocess.run([rift, "slice", "main", "examples/derive.rf"],
+                                   capture_output=True, text=True, cwd=ROOT).stdout
+        map_out = subprocess.run([rift, "map", "examples/derive.rf"],
+                                 capture_output=True, text=True, cwd=ROOT).stdout
+        md += ["## Agent differential metrics", "",
+               "Task: edit `main` in `examples/derive.rf`. Chars are the exact",
+               "token-cost proxy (approx tokens = chars / 4).", "",
+               "| context source | chars | ~tokens |", "|---|---:|---:|",
+               f"| raw file | {len(derive_src)} | {len(derive_src)//4} |",
+               f"| `rift slice main` | {len(slice_out)} | {len(slice_out)//4} |",
+               f"| `rift map` (whole file) | {len(map_out)} | {len(map_out)//4} |", ""]
+
+        # edit -> diagnosis latency: bad patch under --verify must fail fast
+        with tempfile.TemporaryDirectory() as td:
+            target = os.path.join(td, "main.rf")
+            with open(target, "w") as fh:
+                fh.write(open(os.path.join(ROOT, "examples", "hello.rf")).read())
+            bad = 'fn fib(n: u64) -> u64:\n  ret fs.read("/x")\n'
+            best = None
+            for _ in range(reps):
+                t0 = time.perf_counter()
+                subprocess.run([rift, "patch", "fib", target, "--from", "-",
+                                "--verify", "--agent"],
+                               input=bad, capture_output=True, text=True, cwd=td)
+                dt = (time.perf_counter() - t0) * 1000.0
+                best = dt if best is None else min(best, dt)
+            patch_ms = best
+        hello = os.path.join(ROOT, "examples", "hello.rf")
+        run_ms, _o = time_runs([rift, "run", hello], 3)
+        sandbox_ms, _o = time_runs([rift, "sandbox", hello], 3)
+        md += ["| metric | best wall time (ms) |", "|---|---:|",
+               f"| edit -> NDJSON diagnosis (`patch --verify --agent`, bad edit) | {patch_ms:.1f} |",
+               f"| `rift run examples/hello.rf` (startup+run) | {run_ms:.1f} |",
+               f"| `rift sandbox examples/hello.rf` (startup+run) | {sandbox_ms:.1f} |", ""]
         text = "\n".join(md)
         print(text)
         if not quick:

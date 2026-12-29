@@ -7,6 +7,7 @@ the Ctx vtable (mocks, sandbox denial E903, .rlog record/replay).
 from __future__ import annotations
 
 import json
+import struct as _struct
 import sys
 
 from .contracts import eval_contract
@@ -19,6 +20,10 @@ I64_MIN = -(2**63)
 I64_MAX = 2**63 - 1
 CAP_EFFECT = {"fs": "FS", "net": "Net", "http": "Net", "clock": "Clock",
               "rand": "Rand", "log": "Log", "io": "IO", "env": "IO"}
+
+# @derive instance-method dispatch: method spelling -> generated suffix
+DERIVE_METHOD_SUFFIX = {"eq": "eq", "equals": "eq", "hash": "hash",
+                        "to_json": "to_json", "to_cli": "to_cli"}
 
 
 class _ReturnNone(Exception):
@@ -429,7 +434,80 @@ class Machine:
             return str(obj).strip()
         if method == "trim":
             return str(obj).strip()
+        if method in DERIVE_METHOD_SUFFIX and isinstance(obj, dict):
+            tname = obj.get("__type__")
+            suffix = DERIVE_METHOD_SUFFIX[method]
+            if tname:
+                want = f"::{tname}__{suffix}"
+                for q in sorted(self.fns):
+                    if q.endswith(want):
+                        return self._call(q, [obj] + list(args), [], False, sym)
         raise RiftTrap("E162", f"unknown method '.{method}' on {fmt_value(obj)[:40]}", sym)
+
+    # ------------------------------------------------------------ hash
+    def _hash_value(self, v, sym):
+        """Deterministic FNV-1a over a canonical tagged encoding.
+
+        Mirrored byte-for-byte by the C runtime (``hash_value`` in
+        cgen.py), so @derive(Hash) agrees on every backend.  The
+        result is masked to 63 bits to fit the signed i64 Val.
+        """
+        h = [14695981039346656037]
+
+        def feed(bts):
+            for b in bts:
+                h[0] ^= b
+                h[0] = (h[0] * 1099511628211) & ((1 << 64) - 1)
+
+        def feed_u64(x):
+            feed((x & ((1 << 64) - 1)).to_bytes(8, "little"))
+
+        def feed_str(s):
+            b = s.encode("utf-8")
+            feed_u64(len(b))
+            feed(b)
+
+        def val(x):
+            if x is None:
+                feed(b"\x00")
+            elif isinstance(x, bool):
+                feed(b"\x01")
+                feed(b"\x01" if x else b"\x00")
+            elif isinstance(x, int):
+                feed(b"\x02")
+                feed_u64(x)
+            elif isinstance(x, float):
+                feed(b"\x03")
+                feed(_struct.pack("<d", x))
+            elif isinstance(x, str):
+                feed(b"\x04")
+                feed_str(x)
+            elif isinstance(x, (bytes, bytearray)):
+                feed(b"\x05")
+                feed_u64(len(x))
+                feed(bytes(x))
+            elif isinstance(x, tuple) and len(x) == 2 and x[0] == "__enum__":
+                feed(b"\x08")
+                feed_str(str(x[1]))
+            elif isinstance(x, (list, tuple, range)):
+                feed(b"\x06")
+                seq = list(x)
+                feed_u64(len(seq))
+                for e in seq:
+                    val(e)
+            elif isinstance(x, dict):
+                feed(b"\x07")
+                feed_str(str(x.get("__type__", "dict")))
+                items = [(k, v) for k, v in x.items() if k != "__type__"]
+                feed_u64(len(items))
+                for k, v in items:
+                    feed_str(str(k))
+                    val(v)
+            else:
+                raise RiftTrap("E153", f"hash: unsupported value {fmt_value(x)[:40]}", sym)
+
+        val(v)
+        return h[0] & ((1 << 63) - 1)
 
     # ------------------------------------------------------------ builtins
     def call_builtin(self, name, args, typeargs, sym, span, propagate=False):
@@ -455,6 +533,8 @@ class Machine:
             return None
         if name == "len":
             return len(args[0]) if args else 0
+        if name == "hash":
+            return self._hash_value(args[0] if args else None, sym)
         if name == "redact":
             v = args[0] if args else None
             if isinstance(v, str):

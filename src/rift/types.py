@@ -88,6 +88,27 @@ T_U64 = ("int", False, 64)
 T_I64 = ("int", True, 64)
 T_F64 = ("float", 64)
 
+# @derive method spelling -> generated suffix / trait (see derive.py)
+DERIVE_METHOD_SUFFIX = {
+    "eq": "eq", "equals": "eq", "hash": "hash",
+    "to_json": "to_json", "from_json": "from_json",
+    "to_cli": "to_cli", "from_cli": "from_cli",
+}
+DERIVE_TRAIT_FOR_METHOD = {
+    "eq": "Eq", "equals": "Eq", "hash": "Hash",
+    "to_json": "Json", "from_json": "Json",
+    "to_cli": "Cli", "from_cli": "Cli",
+}
+DERIVE_STATIC_METHODS = {"from_json", "from_cli"}
+_JSON_PRIMS = {
+    "u8": ("int", False, 8), "u16": ("int", False, 16),
+    "u32": ("int", False, 32), "u64": T_U64,
+    "i8": ("int", True, 8), "i16": ("int", True, 16),
+    "i32": ("int", True, 32), "i64": T_I64, "int": T_I64,
+    "f32": ("float", 32), "f64": T_F64, "float": T_F64,
+    "bool": T_BOOL, "str": T_STR, "bytes": T_BYTES, "void": T_VOID,
+}
+
 
 def is_int(t) -> bool:
     return t and t[0] == "int"
@@ -202,6 +223,7 @@ class Checker:
             "json.encode": sig([T_ANY], T_STR, []),
             "json.decode": sig([T_STR], T_ANY, []),
             "len": sig([T_ANY], T_U64, []),
+            "hash": sig([T_ANY], T_U64, []),
             "redact": sig([T_ANY], T_ANY, []),
             "str": sig([T_ANY], T_STR, []),
             "abort": sig([T_STR], T_VOID, ["Unsafe"]),
@@ -744,6 +766,26 @@ class Checker:
             return self.prog.fns[self.prog.fn_by_short[short]]
         return None
 
+    def _derive_sig(self, type_name, method):
+        """Signature of the @derive-generated function for a method, or None."""
+        suffix = DERIVE_METHOD_SUFFIX.get(method)
+        if suffix is None or type_name is None:
+            return None
+        q = self.prog.fn_by_short.get(f"{type_name}__{suffix}")
+        return self.prog.fns.get(q) if q else None
+
+    def _check_derived_call(self, sig, expr, env, allowed, receiver_taint="public",
+                            skip_receiver=False):
+        params = list(sig.params[1:] if skip_receiver else sig.params)
+        taint = receiver_taint
+        for i, a in enumerate(expr.items):
+            av = self.check_expr(a, env, allowed)
+            if "secret" in (taint, av.taint):
+                taint = "secret"
+            if i < len(params):
+                self.unify(self.cur_sym, av.ty, params[i][1], span_of(a, expr.span))
+        return ValInfo.of(self.resolve(sig.ret), taint=taint)
+
     def check_expr(self, expr, env, allowed, consume=True) -> ValInfo:
         k = expr.kind
         sp = expr.span
@@ -926,6 +968,28 @@ class Checker:
         sp = expr.span
         callee = expr.a
         dotted = self._dotted(callee)
+        # static @derive call: Type.from_json(s) / Type.from_cli(args)
+        if callee.kind == "field" and callee.a.kind == "var" and \
+                callee.a.value in self.prog.structs and callee.a.value not in env and \
+                callee.value in DERIVE_METHOD_SUFFIX:
+            tname, method = callee.a.value, callee.value
+            trait = DERIVE_TRAIT_FOR_METHOD[method]
+            if method not in DERIVE_STATIC_METHODS:
+                self.diag("E103", self.cur_sym, sp,
+                          f"'{method}' is an instance @derive({trait}) method; call it on a value",
+                          have=tname, need=f"instance of {tname}")
+                for a in expr.items:
+                    self.check_expr(a, env, allowed)
+                return ValInfo.of(T_ANY)
+            sig = self._derive_sig(tname, method)
+            if sig is None:
+                self.diag("E103", self.cur_sym, sp,
+                          f"'{tname}' does not derive {trait}; add @derive({trait}) to the type",
+                          have=tname, need=f"@derive({trait})")
+                for a in expr.items:
+                    self.check_expr(a, env, allowed)
+                return ValInfo.of(T_ANY)
+            return self._check_derived_call(sig, expr, env, allowed)
         # method call: value.method(args)
         if callee.kind == "field" and dotted is None or \
                 (callee.kind == "field" and callee.a.kind not in ("var", "field")):
@@ -999,10 +1063,18 @@ class Checker:
                     rt = ("struct", tname)
                 elif tname in self.prog.enums:
                     rt = ("enum", tname, tuple(self.prog.enums[tname]))
-                elif tname == "str":
-                    rt = T_STR
-                elif tname.startswith("["):
-                    rt = ("list", T_ANY)
+                elif tname in _JSON_PRIMS:
+                    rt = _JSON_PRIMS[tname]
+                elif tname.startswith("[") and tname.endswith("]"):
+                    inner = tname[1:-1].strip()
+                    if inner in _JSON_PRIMS:
+                        rt = ("list", _JSON_PRIMS[inner])
+                    elif inner in self.prog.structs:
+                        rt = ("list", ("struct", inner))
+                    elif inner in self.prog.enums:
+                        rt = ("list", ("enum", inner, tuple(self.prog.enums[inner])))
+                    else:
+                        rt = ("list", T_ANY)
                 else:
                     rt = ("struct", tname)
             out = ValInfo.of(rt, taint=arg.taint)
@@ -1075,6 +1147,25 @@ class Checker:
         obj = self.check_expr(obj_expr, env, allowed, consume=False)
         ot = self.resolve(obj.ty)
         taint = obj.taint
+        if method in DERIVE_METHOD_SUFFIX:
+            trait = DERIVE_TRAIT_FOR_METHOD[method]
+            if method in DERIVE_STATIC_METHODS:
+                self.diag("E103", self.cur_sym, sp,
+                          f"'{method}' is a static @derive({trait}) constructor; call it as Type.{method}(...)",
+                          have=ty_str(ot), need="static Type call")
+                for a in expr.items:
+                    self.check_expr(a, env, allowed)
+                return ValInfo.of(T_ANY, taint=taint)
+            sig = self._derive_sig(ot[1], method) if ot[0] == "struct" else None
+            if sig is None:
+                self.diag("E103", self.cur_sym, sp,
+                          f"'{ty_str(ot)}' does not derive {trait}; add @derive({trait}) to the type",
+                          have=ty_str(ot), need=f"@derive({trait})")
+                for a in expr.items:
+                    self.check_expr(a, env, allowed)
+                return ValInfo.of(T_ANY, taint=taint)
+            return self._check_derived_call(sig, expr, env, allowed,
+                                            receiver_taint=taint, skip_receiver=True)
         if method == "len":
             for a in expr.items:
                 self.check_expr(a, env, allowed)
@@ -1135,6 +1226,8 @@ def prepare_program(files: dict):
     Order matters: structs/enums -> refined aliases -> struct fields ->
     fn signatures -> per-fn checking (``checker.check_program()``).
     """
+    from .derive import expand_derives
+    derive_errors = expand_derives(files)
     prog = Program()
     prog.modules.update(files)
     for mod, f in files.items():
@@ -1146,6 +1239,8 @@ def prepare_program(files: dict):
             elif tn == "EnumDef":
                 prog.enums[it.name] = list(it.variants)
     checker = Checker(prog)
+    for code, sym_, span_, msg_, have_, need_ in derive_errors:
+        checker.diag(code, sym_, span_, msg_, have_, need_)
     # refined alias registry (idempotent; check_program also ensures it)
     checker._register_refined()
     for name, fields in list(prog.struct_fields.items()):

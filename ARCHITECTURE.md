@@ -110,10 +110,15 @@ These are interpreter numbers; the architecture's latency claims
 §10 and are **not** claimed for v0.1. Native codegen exists today:
 RIR -> C -> gcc (native) and the same C via `zig cc` (WASI) —
 `cgen.py`. Measured on `bench/fib.rf` (30 x fib(22), best of 5,
-this sandbox; see `bench/RESULTS.md`): interpreter 12021.7 ms,
-native 360.3 ms, WASI under Node 2430.8 ms — identical output on
+this sandbox; see `bench/RESULTS.md`): interpreter 11974.2 ms,
+native 369.5 ms, WASI under Node 2411.9 ms — identical output on
 all three, and identical trap behaviour per SPEC.md
-"Cross-backend semantics".
+"Cross-backend semantics". The same harness (`bench/bench.py`)
+also tracks the agent metrics: context tokens for an edit task
+(raw file vs `rift slice` vs `rift map`, chars as the exact proxy)
+and edit-to-diagnosis latency via `rift patch --verify --agent`
+(bad edit rejected in ~77ms, file untouched — measured in
+`bench/RESULTS.md`).
 
 ## Roadmap (in order)
 
@@ -124,6 +129,7 @@ all three, and identical trap behaviour per SPEC.md
    implementation is the reference semantics + test oracle).
 3. SMT: full functional translation for `@verify`; `@total`
    variant proofs.
-4. `@derive` codegen (Json/Cli/Sql), `par` structured concurrency
-   lowering, `async` state machines.
+4. `par` structured concurrency lowering, `async` state machines.
+   (`@derive(Eq, Hash, Json, Cli)` already lowers AST-to-AST in
+   `prepare_program` — see `derive.py`.)
 5. `riftd` daemon + LMDB store replacing the file cache.

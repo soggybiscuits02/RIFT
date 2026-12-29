@@ -81,6 +81,24 @@ named/inline enums, refined aliases.
 - Structs are nominal; construction is positional `Item("a", 1.0)`.
   Enum values are bare variants; `Some(x)`/`None` are the `T?` values
   (runtime: raw value / `None`).
+- **Derives**: `@derive(Eq, Hash, Json, Cli)` on a struct type lowers
+  (AST-to-AST, in `prepare_program`) to generated functions
+  `Type__eq` / `Type__hash` / `Type__to_json` / `Type__from_json` /
+  `Type__to_cli` / `Type__from_cli`, callable directly or via methods
+  (`a.eq(b)`, `a.hash()`, `a.to_json()`, `a.to_cli()`) and static
+  constructors (`Type.from_json(s)`, `Type.from_cli(args)`).
+  `Eq` is fieldwise structural equality; `Hash` is FNV-1a over a
+  canonical tagged encoding (63-bit, identical on every backend;
+  also available as the pure builtin `hash(x)`); `Json` delegates to
+  `json.encode` / `json.decode[Type]` (`from_json` returns `T?`,
+  `None` on malformed input); `Cli` emits `--field value` token
+  pairs in declaration order and parses them back in any order
+  (each field required exactly once; `None` on unknown/missing
+  flags or bad values; scalar fields are raw tokens, list/struct/
+  opt fields are JSON tokens, `None` shows as `null`). Unknown
+  traits (e.g. `Sql`), non-struct targets, hand-written collisions
+  with generated names, and calling a derive that was not declared
+  are `E180`/`E103` diagnostics, never silent no-ops.
 
 ## 4. Memory model (no `'a` lifetimes, ever)
 
@@ -152,7 +170,9 @@ patch|record|replay|mcp|spec|eval|migrate|import-py|import-ts`.
 - `fmt [--check] [--stdout]` — canonical, idempotent.
 - `map` — ~signature skeleton. `slice <sym>` — self-contained buffer
   (target + transitive types + callee signatures). `patch <sym>
-  [--expect-hash=H] [--from FILE|-]` — symbol replacement, `E090` guard.
+  [--expect-hash=H] [--from FILE|-] [--verify]` — symbol replacement,
+  `E090` guard; `--verify` Tier-0-checks the patched program before
+  writing (NDJSON diagnosis + exit 1, file untouched, on error).
 - `mcp [--schema]` — `@tool` pub functions as MCP tools over stdio.
 - `spec --compact` — the bundled 1-file agent spec.
 - `eval '<expr>'` — one-shot expression evaluation.
@@ -206,8 +226,9 @@ backend and asserts byte-identical stdout and trap lines.
    semantics. Cranelift/LLVM remain roadmap for the Rust port.
 2. **Tier-2 SMT**: linear integer arithmetic over params (+ `res`
    for single-`ret` bodies). Full functional translation is roadmap.
-3. `@derive(...)` is parsed and recorded; derive codegen
-   (Json/Cli/Sql) is roadmap — `json.decode[T]` covers decoding today.
+3. `@derive(...)` supports `Eq`, `Hash`, `Json`, `Cli` on struct
+   types (see §3). `Sql` and other traits, and `@derive` on
+   enums/aliases, are rejected with `E180`.
 4. `par`, `async`/`await` are reserved/contextual but not yet lowered.
 5. Manifest `rift.rf` is valid RIFT (comments + code); the structured
    `app:`/`target:` manifest form is roadmap.

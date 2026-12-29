@@ -226,6 +226,37 @@ fn main() !IO,FS:
             '{"id":1,"name":"ada","role":"Admin"}',
         ])
 
+    def test_derive_agrees_everywhere(self):
+        # @derive(Eq, Hash, Json, Cli): generated functions must produce
+        # byte-identical results (incl. the exact hash) on all backends.
+        src = """\
+@derive(Eq, Hash, Json, Cli)
+type User:
+  id: u64
+  name: str
+  role: enum[Admin, Member, Guest]
+
+fn main() !IO:
+  let a = User(7, "ada", Admin)
+  let b = User(7, "ada", Admin)
+  print(a == b)
+  print(a.eq(b))
+  print(a.hash())
+  print(a.to_json())
+  print(User.from_json(a.to_json())!.name)
+  print(User.from_json("bad") == None)
+  for tok in a.to_cli():
+    print(tok)
+  print(User.from_cli(a.to_cli())!.id)
+"""
+        self.assert_all_agree(src, [
+            "true", "true", "1775702568134085288",
+            '{"id":7,"name":"ada","role":"Admin"}',
+            "ada", "true",
+            "--id", "7", "--name", "ada", "--role", "Admin",
+            "7",
+        ])
+
     def test_fuel_trap_identical(self):
         src = """\
 fn main() !IO:

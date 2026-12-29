@@ -231,6 +231,43 @@ static int val_cmp(Val *a, Val *b, const char *sym) {
     return 0;
 }
 
+
+/* deterministic FNV-1a hash over a canonical tagged encoding;
+   mirrored byte-for-byte by Machine._hash_value in interp.py */
+static void hash_feed(uint64_t *h, unsigned char b) { *h ^= (uint64_t)b; *h *= 1099511628211ULL; }
+static void hash_bytes(uint64_t *h, const unsigned char *p, size_t n) { for (size_t k = 0; k < n; k++) hash_feed(h, p[k]); }
+static void hash_u64(uint64_t *h, uint64_t x) { for (int k = 0; k < 8; k++) hash_feed(h, (unsigned char)((x >> (8 * k)) & 0xff)); }
+static void hash_strn(uint64_t *h, const char *s, long long n) {
+    if (!s) { hash_u64(h, 0); return; }
+    if (n <= 0) n = (long long)strlen(s);
+    hash_u64(h, (uint64_t)n);
+    hash_bytes(h, (const unsigned char *)s, (size_t)n);
+}
+static void hash_val(uint64_t *h, Val *v) {
+    if (!v || v->tag == T_NONE || v->tag == T_ERR) { hash_feed(h, 0); return; }
+    switch (v->tag) {
+        case T_BOOL: hash_feed(h, 1); hash_feed(h, v->i ? 1 : 0); break;
+        case T_INT: hash_feed(h, 2); hash_u64(h, (uint64_t)v->i); break;
+        case T_FLOAT: { hash_feed(h, 3); uint64_t bits; memcpy(&bits, &v->f, 8); hash_u64(h, bits); break; }
+        case T_STR: hash_feed(h, 4); hash_strn(h, v->s, v->len); break;
+        case T_LIST:
+            hash_feed(h, 6); hash_u64(h, (uint64_t)v->len);
+            for (long k = 0; k < v->len; k++) hash_val(h, v->elems[k]);
+            break;
+        case T_STRUCT:
+            hash_feed(h, 7); hash_strn(h, v->s, 0); hash_u64(h, (uint64_t)v->len);
+            for (long k = 0; k < v->len; k++) { hash_strn(h, v->fnames[k], 0); hash_val(h, v->elems[k]); }
+            break;
+        case T_ENUM: hash_feed(h, 8); hash_strn(h, v->s, 0); break;
+        default: hash_feed(h, 5); break;
+    }
+}
+static uint64_t hash_value(Val *v) {
+    uint64_t h = 14695981039346656037ULL;
+    hash_val(&h, v);
+    return h & 0x7fffffffffffffffULL;
+}
+
 static void charge_fuel(long long cost, const char *sym) {
     if (fuel_remaining < 0) return;
     fuel_remaining -= cost;
@@ -1009,6 +1046,9 @@ class CGen:
             return [f"    {{ char __b[2048]; fmt_val({args[0]}, __b, sizeof(__b)); fprintf(stderr, \"%s\\n\", __b); v{dst} = mk_none(); }}"]
         if short == "abort":
             return [f"    trap_now(\"E161\", \"abort\", {sym}); v{dst} = mk_none();"]
+        if short == "hash":
+            a0 = args[0] if args else "mk_none()"
+            return [f"    v{dst} = mk_int((int64_t)hash_value({a0}));"]
         if short == "json.encode":
             a0 = args[0] if args else "mk_none()"
             return [f"    v{dst} = mk_str(json_encode({a0}));"]
@@ -1069,6 +1109,23 @@ class CGen:
                     f" while (1) {{ const char *__hit = strstr(__cur, __sep);"
                     f" if (!__hit) {{ list_push(__l, mk_strn(__cur, strlen(__cur))); break; }}"
                     f" list_push(__l, mk_strn(__cur, (size_t)(__hit - __cur))); __cur = __hit + strlen(__sep); }} v{dst} = __l; }} }}"]
+        _derive_suffix = {"eq": "eq", "equals": "eq", "hash": "hash",
+                          "to_json": "to_json", "to_cli": "to_cli"}.get(method)
+        if _derive_suffix:
+            lines = [f"    v{dst} = mk_none();"]
+            found = False
+            for q in sorted(self.fns):
+                short = q.rsplit("::", 1)[-1]
+                mark = "__" + _derive_suffix
+                if short.endswith(mark):
+                    tname = short[: -len(mark)]
+                    call_args = ", ".join([obj] + args)
+                    lines.append(
+                        f"    if ({obj} && {obj}->tag == T_STRUCT && !strcmp({obj}->s, {_c_str(tname)})) "
+                        f"v{dst} = {_sy(q)}({call_args});")
+                    found = True
+            if found:
+                return lines
         self.errors.append(f"method '.{method}' in {qname}")
         return [f"    v{dst} = mk_none();"]
 

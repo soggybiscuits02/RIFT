@@ -13,6 +13,9 @@ honest for v0.1). Two passes run on every function:
 from __future__ import annotations
 
 
+_DERIVE_STATIC_SUFFIX = {"from_json": "from_json", "from_cli": "from_cli"}
+
+
 def _dotted(expr):
     parts = []
     while expr is not None and expr.kind == "field":
@@ -527,12 +530,26 @@ class Lowerer:
             return self.lower_call(fn, cur, expr, env, sym, propagate)
         return self.const(fn, cur, None, sp)
 
+    def _generated_fn(self, type_name, suffix):
+        want = f"::{type_name}__{suffix}"
+        for q in self.prog.fns:
+            if q.endswith(want):
+                return q
+        return None
+
     def resolve_callee(self, expr, env):
         """Return (kind, name): kind in fn|builtin|method|value."""
         callee = expr.a
         dotted = _dotted(callee)
         if callee.kind == "field":
             base = callee.a
+            # static @derive constructor: Type.from_json(s) / Type.from_cli(a)
+            if base.kind == "var" and base.value not in env and \
+                    base.value in self.prog.struct_fields and \
+                    callee.value in _DERIVE_STATIC_SUFFIX:
+                q = self._generated_fn(base.value, _DERIVE_STATIC_SUFFIX[callee.value])
+                if q:
+                    return ("fn", q)
             base_dotted = _dotted(base)
             # module/builtin call if base chain resolves to a known fn or
             # the base var is not a local slot

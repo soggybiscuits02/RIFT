@@ -317,6 +317,153 @@ fn scaled(xs: [u64]) -> [u64]:
         self.assertEqual(m.call_checked("main::scaled", [[1, 10, 3, 20]]), [20, 40])
 
 
+class TestDerive(unittest.TestCase):
+    SRC = '''
+@derive(Eq, Hash, Json, Cli)
+type User:
+  id: u64
+  name: str
+  role: enum[Admin, Member, Guest]
+
+fn main() !IO:
+  let a = User(7, "ada", Admin)
+  print(a.to_json())
+'''
+
+    def test_generated_functions_registered(self):
+        prog, _chk, diags = compile_src(self.SRC)
+        self.assertEqual([d.id for d in diags], [])
+        for name in ("User__eq", "User__hash", "User__to_json",
+                     "User__from_json", "User__to_cli", "User__from_cli"):
+            self.assertIn(name, prog.fn_by_short)
+
+    def test_eq_hash_json_cli_roundtrip(self):
+        m, prog, _f = machine_for('''
+@derive(Eq, Hash, Json, Cli)
+type User:
+  id: u64
+  name: str
+  role: enum[Admin, Member, Guest]
+
+fn roundtrip(u: User) -> bool:
+  let j = User.from_json(u.to_json())!
+  let c = User.from_cli(u.to_cli())!
+  ret j == u and c == u and j.hash() == u.hash() and c.hash() == u.hash()
+
+fn main() !IO:
+  let a = User(7, "ada", Admin)
+  print(roundtrip(a))
+  print(a.eq(User(7, "ada", Admin)))
+  print(a.equals(a))
+  print(a.hash() == User(8, "ada", Admin).hash())
+  print(User__eq(a, a))
+  print(User__hash(a) == a.hash())
+''')
+        m.call_checked("main::main", [])
+        self.assertEqual(m.ctx.out, ["true", "true", "true", "false", "true", "true"])
+
+    def test_json_and_cli_failures_return_none(self):
+        m, _p, _f = machine_for('''
+@derive(Json, Cli)
+type User:
+  id: u64
+  name: str
+
+fn main() !IO:
+  print(User.from_json("not json") == None)
+  print(User.from_json("{\\"id\\":1}") == None or User.from_json("{\\"id\\":1,\\"name\\":\\"x\\"}")!.name == "x")
+  print(User.from_cli(["--id", "1"]) == None)
+  print(User.from_cli(["--nope", "1", "--id", "1", "--name", "x"]) == None)
+  print(User.from_cli(["--id", "x", "--name", "y"]) == None)
+  print(User.from_cli(["--name", "y", "--id", "3"])!.id)
+''')
+        m.call_checked("main::main", [])
+        self.assertEqual(m.ctx.out, ["true", "true", "true", "true", "true", "3"])
+
+    def test_cli_field_types(self):
+        m, _p, _f = machine_for('''
+@derive(Eq, Json, Cli)
+type Inner:
+  x: i64
+
+@derive(Eq, Json, Cli)
+type Weird:
+  ok: bool
+  ratio: f64
+  tags: [str]
+  inner: Inner
+  nick: str?
+
+fn main() !IO:
+  let w = Weird(true, 1.5, ["a", "b"], Inner(-3), None)
+  print(Weird.from_cli(w.to_cli())! == w)
+  print(Weird.from_json(w.to_json())! == w)
+  let w2 = Weird(false, 2.5, [], Inner(1), Some("zed"))
+  print(Weird.from_cli(w2.to_cli())!.nick!)
+  print(Weird.from_cli(["--ok", "yes"]) == None)
+''')
+        m.call_checked("main::main", [])
+        self.assertEqual(m.ctx.out, ["true", "true", "zed", "true"])
+
+    def test_unsupported_trait_e180(self):
+        _codes, diags = [(d.id, d) for d in compile_src('''
+@derive(Sql)
+type A:
+  id: u64
+''')[2]], None
+        codes = [c for c, _d in _codes]
+        self.assertEqual(codes, ["E180"])
+
+    def test_missing_derive_method_e103(self):
+        codes, _ = TestChecker().codes('''
+type B:
+  id: u64
+
+fn main() !IO:
+  let b = B(1)
+  print(b.to_cli())
+''')
+        self.assertIn("E103", codes)
+
+    def test_collision_with_handwritten_e180(self):
+        _p, _c, diags = compile_src('''
+@derive(Eq)
+type U:
+  id: u64
+
+fn U__eq(a: U, b: U) -> bool:
+  ret true
+''')
+        self.assertEqual([d.id for d in diags], ["E180"])
+
+    def test_derive_on_enum_rejected_e180(self):
+        _p, _c, diags = compile_src('''
+@derive(Eq)
+enum Role:
+  Admin
+  Member
+''')
+        self.assertEqual([d.id for d in diags], ["E180"])
+
+    def test_hash_deterministic_and_stable(self):
+        m, _p, _f = machine_for('''
+@derive(Hash)
+type P:
+  x: i64
+  y: str
+
+fn main() !IO:
+  print(P(1, "a").hash())
+  print(P(1, "a").hash())
+  print(hash([1, 2, 3]))
+  print(hash("ada"))
+''')
+        m.call_checked("main::main", [])
+        out = m.ctx.out
+        self.assertEqual(out[0], out[1])
+        self.assertNotEqual(out[0], out[2])
+
+
 class TestFuzz(unittest.TestCase):
     def test_prop_shrinks_to_minimal(self):
         from rift.fuzz import run_prop
@@ -451,6 +598,23 @@ fn main() !IO:
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
         r = cli(["run", "main.rf"], cwd=self.dir)
         self.assertIn("hi ada", r.stdout)
+
+    def test_patch_verify_rejects_bad_edit_without_writing(self):
+        self.write("main.rf", 'fn fib(n: u64) -> u64:\n  ret n\n\nfn main() !IO:\n  print(fib(10))\n')
+        bad = 'fn fib(n: u64) -> u64:\n  ret fs.read("/x")\n'
+        r = cli(["patch", "fib", "main.rf", "--from", "-", "--verify", "--agent"],
+                cwd=self.dir, stdin=bad)
+        self.assertEqual(r.returncode, 1)
+        d = json.loads(r.stdout.strip().splitlines()[0])
+        self.assertEqual(d["id"], "E201")
+        with open(os.path.join(self.dir, "main.rf")) as fh:
+            self.assertIn("ret n", fh.read())  # untouched on failed verify
+        good = 'fn fib(n: u64) -> u64:\n  ret n + 1\n'
+        r = cli(["patch", "fib", "main.rf", "--from", "-", "--verify", "--agent"],
+                cwd=self.dir, stdin=good)
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        with open(os.path.join(self.dir, "main.rf")) as fh:
+            self.assertIn("ret n + 1", fh.read())
 
     def test_record_replay(self):
         self.write("data.txt", "payload-data")
