@@ -182,7 +182,9 @@ wrapped in `redact(...)`. Tests (`test`/`prop`/`verify`) run with all
 capabilities available through the sandbox harness.
 
 `with FS.mock({"/path": "contents"})` swaps the capability handler
-in O(1). All capability calls dispatch through the pinned `Ctx`
+in O(1). `print` is never
+mock-intercepted: it always reaches the real output channel, so
+output inside a mock scope still prints. All capability calls dispatch through the pinned `Ctx`
 vtable (see ARCHITECTURE.md), which is also what makes sandboxed
 denial (`E903`), deterministic `record`/`replay` (`.rlog`), and
 MCP `@tool` firewalls possible without recompiling.

@@ -11,8 +11,8 @@ One C source, two backends, identical semantics:
   sentinel that unwinds to the nearest `?` propagate site, exactly
   like the interpreter's _ReturnNone.
 
-Unsupported constructs (closures, FS.mock, filter/map lambdas, real
-networking) fail codegen with `E300` naming the construct — the
+Constructs outside the native subset (capability mocks other than
+FS/Net/IO) fail codegen with `E300` naming the construct — the
 native subset is explicit, mirroring the interpreter's semantics
 inside that subset.
 """
@@ -1034,8 +1034,8 @@ static Val *call_print(Val *a) {
     return mk_none();
 }
 /* capability mock table (mirrors interp MockHandler) */
-static Val *mock_stack[2][16];
-static int mock_depth2[2];
+static Val *mock_stack[3][16];
+static int mock_depth2[3];
 static char trap_buf[512];
 static Val *mock_lookup(int idx, const char *key) {
     if (mock_depth2[idx] <= 0) return NULL;
@@ -2230,14 +2230,14 @@ class CGen:
             L.append(f"    {{ char *__cn[] = {{{_names}}}; Val *__cv[] = {{{_vals}}}; v{dst} = mk_closure({_lid}, {_c_str(inst.get('fn', ''))}, __cn, __cv, {len(caps)}); }}")
         elif op == "mockbegin":
             cap = inst.get("cap") or "FS"
-            idx = {"FS": 0, "Net": 1}.get(cap)
+            idx = {"FS": 0, "Net": 1, "IO": 2}.get(cap)
             if idx is None:
-                self.errors.append(f"{cap}.mock in {qname} (native subset: FS/Net only)")
+                self.errors.append(f"{cap}.mock in {qname} (native subset: FS/Net/IO only)")
             else:
                 L.append(f"    mock_push({idx}, v{inst.get('src')});")
         elif op == "mockend":
             cap = inst.get("cap") or "FS"
-            idx = {"FS": 0, "Net": 1}.get(cap)
+            idx = {"FS": 0, "Net": 1, "IO": 2}.get(cap)
             if idx is not None:
                 L.append(f"    mock_pop({idx});")
         elif op == "tasknew":
@@ -2373,7 +2373,8 @@ class CGen:
         if short == "rand.float":
             return [f"    v{dst} = mk_float(rand() / (double)RAND_MAX);"]
         if short == "env":
-            return [f"    {{ const char *__e = getenv({args[0]}->s); v{dst} = mk_str(__e ? __e : \"\"); }}"]
+            return [f"    {{ Val *__hit = (mock_depth2[2] > 0) ? mock_lookup(2, {args[0]}->s) : NULL; if (mock_depth2[2] > 0) {{ if (!__hit) {{ snprintf(trap_buf, sizeof(trap_buf), \"mock !IO miss: no entry for '%s'\", {args[0]}->s); v{dst} = trap_fallible_ret(\"E905\", trap_buf, {sym}); }} else v{dst} = __hit; }} else {{ const char *__e = getenv({args[0]}->s); v{dst} = mk_str(__e ? __e : \"\"); }} }}",
+                    f"    {self._err_check(f'v{dst}', prop, pres)}"]
         if short == "log.info":
             return [f"    {{ char __b[2048]; fmt_val({args[0]}, __b, sizeof(__b)); fprintf(stderr, \"%s\\n\", __b); v{dst} = mk_none(); }}"]
         if short == "abort":

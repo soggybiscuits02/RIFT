@@ -226,8 +226,12 @@ impl Ctx {
         args: &[Value],
         sym: &str,
     ) -> TResult<Value> {
-        if let Some(mock) = self.mock_handler(effect) {
-            return mock_op(&mock, effect, op, args);
+        // print is the observation channel: dict-mocks replace
+        // external IO (env/fs/net), never the program's own output
+        if op != "print" {
+            if let Some(mock) = self.mock_handler(effect) {
+                return mock_op(&mock, effect, op, args);
+            }
         }
         let kind = match self.caps.get(effect) {
             Some(k) => *k,

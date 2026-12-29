@@ -994,8 +994,8 @@ static Val *call_print(Val *a) {
     return mk_none();
 }
 /* capability mock table (mirrors interp MockHandler) */
-static Val *mock_stack[2][16];
-static int mock_depth2[2];
+static Val *mock_stack[3][16];
+static int mock_depth2[3];
 static char trap_buf[512];
 static Val *mock_lookup(int idx, const char *key) {
     if (mock_depth2[idx] <= 0) return NULL;

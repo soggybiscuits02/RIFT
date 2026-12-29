@@ -160,6 +160,10 @@ class Ctx:
                                f"got {effect}.{op} (args {args!r})", sym)
             return entry.get("result")
         h = self.handler(effect)
+        if op == "print" and isinstance(h, MockHandler):
+            # print is the observation channel: dict-mocks replace
+            # external IO (env/fs/net), never the program's own output
+            h = self.caps.get(effect, h)
         fn = getattr(h, op, None)
         if fn is None:
             raise RiftTrap("E903", f"capability !{effect} has no operation '{op}'",
