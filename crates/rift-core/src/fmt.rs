@@ -112,6 +112,7 @@ fn value_str(e: &Expr) -> String {
 fn expr_text(e: &Expr, ind: usize) -> String {
     let k = e.kind.as_str();
     match k {
+        "hole" => "???".to_string(),
         "int" => match &e.value {
             ExprValue::Int(i) => i.to_string(),
             _ => "None".to_string(),

@@ -85,6 +85,8 @@ def _expr(e: Expr, ind: int) -> str:
         return "true" if e.value else "false"
     if k == "none":
         return "None"
+    if k == "hole":
+        return "???"
     if k == "var":
         return str(e.value)
     if k == "paren":

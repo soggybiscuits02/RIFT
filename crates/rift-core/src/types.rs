@@ -323,6 +323,7 @@ pub struct Checker {
     summary_cache: HashMap<String, (BTreeSet<usize>, BTreeSet<usize>, BTreeSet<String>)>,
     refined_done: bool,
     contract_ctx: Option<&'static str>,
+    hole_expected: Option<Ty>,
 }
 
 impl Checker {
@@ -345,6 +346,7 @@ impl Checker {
             summary_cache: HashMap::new(),
             refined_done: false,
             contract_ctx: None,
+            hole_expected: None,
         };
         c.register_builtins();
         c
@@ -1195,6 +1197,23 @@ impl Checker {
             decl.effects.iter().cloned().collect()
         };
         self.check_block(&decl.body, &mut env, &allowed, &sym);
+        if !self.held_locks.is_empty() {
+            let mx = *self.held_locks.iter().max().unwrap();
+            self.diag(
+                "E154",
+                &sym,
+                decl.span,
+                format!(
+                    "lock held at fn exit ({} @lvl({}) still held)",
+                    self.held_locks.len(),
+                    mx
+                ),
+                &format!("@lvl({}) held", mx),
+                "unlock before return",
+                None,
+                None,
+            );
+        }
         self.slot_modes.insert(sym.clone(), modes);
         self.generic_map = HashMap::new();
     }
@@ -1497,7 +1516,13 @@ impl Checker {
             match k {
                 "let" => {
                     if let Some(e) = &st.expr {
+                        let prev_hole = self.hole_expected.clone();
+                        if let Some(ty) = &st.ty {
+                            let gm = self.generic_map.clone();
+                            self.hole_expected = Some(self.tyref_to_ty(Some(ty), Some(&gm)));
+                        }
                         let mut v = self.check_expr(e, env, allowed, true);
+                        self.hole_expected = prev_hole;
                         if let Some(ty) = &st.ty {
                             let gm = self.generic_map.clone();
                             let ann = self.tyref_to_ty(Some(ty), Some(&gm));
@@ -1518,7 +1543,10 @@ impl Checker {
                 }
                 "ret" => {
                     if let Some(e) = &st.expr {
+                        let prev_hole = self.hole_expected.clone();
+                        self.hole_expected = Some(self.cur_ret.clone());
                         let v = self.check_expr(e, env, allowed, true);
+                        self.hole_expected = prev_hole;
                         if v.own == "~" {
                             self.diag(
                                 "E140",
@@ -2522,6 +2550,78 @@ impl Checker {
         let sp = expr.span;
         let cur = self.cur_sym.clone();
         match expr.kind.as_str() {
+            "hole" => {
+                let expected = self.hole_expected.clone();
+                let exp_s = match &expected {
+                    Some(t) => ty_str(&self.resolve(t)),
+                    None => "?".to_string(),
+                };
+                let mut cands: Vec<String> = Vec::new();
+                let mut names: Vec<(String, Ty)> =
+                    env.iter().map(|(n, v)| (n.clone(), v.ty.clone())).collect();
+                names.sort_by(|a, b| a.0.cmp(&b.0));
+                for (n, t) in &names {
+                    if n.starts_with("__") {
+                        continue;
+                    }
+                    let rt = self.resolve(t);
+                    let ok = match &expected {
+                        None => true,
+                        Some(e) => {
+                            let re = self.resolve(e);
+                            rt == T_ANY || re == T_ANY || rt == re
+                        }
+                    };
+                    if ok && cands.len() < 12 {
+                        cands.push(format!("{}: {}", n, ty_str(&rt)));
+                    }
+                }
+                let modname = cur.split("::").next().unwrap_or("").to_string();
+                let mut fnames: Vec<String> = self
+                    .prog
+                    .fns
+                    .keys()
+                    .filter(|q| q.starts_with(&format!("{}::", modname)))
+                    .cloned()
+                    .collect();
+                fnames.sort();
+                for q in &fnames {
+                    if cands.len() >= 24 {
+                        break;
+                    }
+                    let ok = match &expected {
+                        None => true,
+                        Some(e) => {
+                            let re = self.resolve(e);
+                            match self.prog.fns.get(q) {
+                                Some(sig) => {
+                                    let rr = self.resolve(&sig.ret);
+                                    rr == T_ANY || re == T_ANY || rr == re
+                                }
+                                None => true,
+                            }
+                        }
+                    };
+                    if ok {
+                        cands.push(q.clone());
+                    }
+                }
+                self.diag(
+                    "E183",
+                    &cur,
+                    sp,
+                    format!(
+                        "typed hole: expected {}, candidates: {}",
+                        exp_s,
+                        cands.join(", ")
+                    ),
+                    "???",
+                    &exp_s,
+                    None,
+                    None,
+                );
+                ValInfo::of(T_ANY)
+            }
             "int" => {
                 let mut v = ValInfo::of(T_U64);
                 if let Some(x) = expr.value.as_int() {
@@ -3418,6 +3518,40 @@ impl Checker {
                         self.held_locks.pop();
                     }
                     return ValInfo::of_taint(T_VOID, "arc", &taint);
+                }
+                "with_lock" => {
+                    let mut ret = T_VOID;
+                    let inverted = !self.held_locks.is_empty()
+                        && level <= *self.held_locks.iter().max().unwrap();
+                    if inverted {
+                        let mx = *self.held_locks.iter().max().unwrap();
+                        self.diag(
+                            "E150",
+                            &cur,
+                            sp,
+                            format!(
+                                "lock-order inversion: acquiring @lvl({}) while holding @lvl({})",
+                                level, mx
+                            ),
+                            &format!("@lvl({})", level),
+                            &format!("@lvl(>{})", mx),
+                            None,
+                            None,
+                        );
+                    } else {
+                        self.held_locks.push(level);
+                    }
+                    for a in expr.expr_items() {
+                        let av = self.check_expr(a, env, allowed, true);
+                        let rt = self.resolve(&av.ty);
+                        if let Ty::Fn(_, r) = &rt {
+                            ret = (**r).clone();
+                        }
+                    }
+                    if !inverted && self.held_locks.last() == Some(&level) {
+                        self.held_locks.pop();
+                    }
+                    return ValInfo::of_taint(ret, "arc", &taint);
                 }
                 "get" => {
                     for a in expr.expr_items() {
