@@ -24731,6 +24731,888 @@
     ]
    ]
   },
+  "snippets/total_shebang.rf": {
+   "ast": {
+    "kind": "Program",
+    "modules": {
+     "total_shebang": [
+      {
+       "attrs": [
+        {
+         "args": [
+          "dec",
+          "n"
+         ],
+         "kind": "Attr",
+         "name": "total",
+         "span": [
+          24,
+          25,
+          2,
+          1
+         ]
+        }
+       ],
+       "body": [
+        {
+         "cases": [],
+         "cond": {
+          "a": {
+           "a": null,
+           "args": [],
+           "b": null,
+           "body": null,
+           "items": [],
+           "kind": "var",
+           "params": [],
+           "span": [
+            72,
+            73,
+            4,
+            6
+           ],
+           "value": "n"
+          },
+          "args": [],
+          "b": {
+           "a": null,
+           "args": [],
+           "b": null,
+           "body": null,
+           "items": [],
+           "kind": "int",
+           "params": [],
+           "span": [
+            77,
+            78,
+            4,
+            11
+           ],
+           "value": 0
+          },
+          "body": null,
+          "items": [],
+          "kind": "binop",
+          "params": [],
+          "span": [
+           74,
+           76,
+           4,
+           8
+          ],
+          "value": "=="
+         },
+         "els": [],
+         "expr": null,
+         "kind": "if",
+         "mock_eff": "",
+         "mut": false,
+         "name": "",
+         "own": "",
+         "span": [
+          69,
+          71,
+          4,
+          3
+         ],
+         "target": null,
+         "then": [
+          {
+           "cases": [],
+           "cond": null,
+           "els": [],
+           "expr": {
+            "a": null,
+            "args": [],
+            "b": null,
+            "body": null,
+            "items": [],
+            "kind": "int",
+            "params": [],
+            "span": [
+             88,
+             89,
+             5,
+             9
+            ],
+            "value": 0
+           },
+           "kind": "ret",
+           "mock_eff": "",
+           "mut": false,
+           "name": "",
+           "own": "",
+           "span": [
+            84,
+            87,
+            5,
+            5
+           ],
+           "target": null,
+           "then": [],
+           "ty": null,
+           "var": ""
+          }
+         ],
+         "ty": null,
+         "var": ""
+        },
+        {
+         "cases": [],
+         "cond": null,
+         "els": [],
+         "expr": {
+          "a": {
+           "a": null,
+           "args": [],
+           "b": null,
+           "body": null,
+           "items": [],
+           "kind": "var",
+           "params": [],
+           "span": [
+            96,
+            105,
+            6,
+            7
+           ],
+           "value": "countdown"
+          },
+          "args": [],
+          "b": null,
+          "body": null,
+          "items": [
+           {
+            "a": {
+             "a": null,
+             "args": [],
+             "b": null,
+             "body": null,
+             "items": [],
+             "kind": "var",
+             "params": [],
+             "span": [
+              106,
+              107,
+              6,
+              17
+             ],
+             "value": "n"
+            },
+            "args": [],
+            "b": {
+             "a": null,
+             "args": [],
+             "b": null,
+             "body": null,
+             "items": [],
+             "kind": "int",
+             "params": [],
+             "span": [
+              110,
+              111,
+              6,
+              21
+             ],
+             "value": 1
+            },
+            "body": null,
+            "items": [],
+            "kind": "binop",
+            "params": [],
+            "span": [
+             108,
+             109,
+             6,
+             19
+            ],
+            "value": "-"
+           }
+          ],
+          "kind": "call",
+          "params": [],
+          "span": [
+           96,
+           105,
+           6,
+           7
+          ],
+          "value": null
+         },
+         "kind": "ret",
+         "mock_eff": "",
+         "mut": false,
+         "name": "",
+         "own": "",
+         "span": [
+          92,
+          95,
+          6,
+          3
+         ],
+         "target": null,
+         "then": [],
+         "ty": null,
+         "var": ""
+        }
+       ],
+       "effect_span_end": 65,
+       "effects": [],
+       "enss": [],
+       "generics": [],
+       "is_async": false,
+       "is_extern": false,
+       "kind": "fn",
+       "name": "countdown",
+       "params": [
+        {
+         "attrs": [],
+         "kind": "Param",
+         "name": "n",
+         "own": "",
+         "span": [
+          51,
+          52,
+          3,
+          14
+         ],
+         "ty": {
+          "args": [],
+          "kind": "TyRef",
+          "name": "u64",
+          "opt": false,
+          "own": "",
+          "span": [
+           54,
+           57,
+           3,
+           17
+          ]
+         }
+        }
+       ],
+       "pub": false,
+       "reqs": [],
+       "ret": {
+        "args": [],
+        "kind": "TyRef",
+        "name": "u64",
+        "opt": false,
+        "own": "",
+        "span": [
+         62,
+         65,
+         3,
+         25
+        ]
+       },
+       "span": [
+        38,
+        40,
+        3,
+        1
+       ],
+       "title": ""
+      },
+      {
+       "attrs": [],
+       "body": [
+        {
+         "cases": [],
+         "cond": null,
+         "els": [],
+         "expr": {
+          "a": {
+           "a": null,
+           "args": [],
+           "b": null,
+           "body": null,
+           "items": [],
+           "kind": "var",
+           "params": [],
+           "span": [
+            131,
+            136,
+            9,
+            3
+           ],
+           "value": "print"
+          },
+          "args": [],
+          "b": null,
+          "body": null,
+          "items": [
+           {
+            "a": {
+             "a": null,
+             "args": [],
+             "b": null,
+             "body": null,
+             "items": [],
+             "kind": "var",
+             "params": [],
+             "span": [
+              137,
+              146,
+              9,
+              9
+             ],
+             "value": "countdown"
+            },
+            "args": [],
+            "b": null,
+            "body": null,
+            "items": [
+             {
+              "a": null,
+              "args": [],
+              "b": null,
+              "body": null,
+              "items": [],
+              "kind": "int",
+              "params": [],
+              "span": [
+               147,
+               148,
+               9,
+               19
+              ],
+              "value": 3
+             }
+            ],
+            "kind": "call",
+            "params": [],
+            "span": [
+             137,
+             146,
+             9,
+             9
+            ],
+            "value": null
+           }
+          ],
+          "kind": "call",
+          "params": [],
+          "span": [
+           131,
+           136,
+           9,
+           3
+          ],
+          "value": null
+         },
+         "kind": "expr",
+         "mock_eff": "",
+         "mut": false,
+         "name": "",
+         "own": "",
+         "span": [
+          131,
+          136,
+          9,
+          3
+         ],
+         "target": null,
+         "then": [],
+         "ty": null,
+         "var": ""
+        }
+       ],
+       "effect_span_end": 127,
+       "effects": [
+        "IO"
+       ],
+       "enss": [],
+       "generics": [],
+       "is_async": false,
+       "is_extern": false,
+       "kind": "fn",
+       "name": "main",
+       "params": [],
+       "pub": false,
+       "reqs": [],
+       "ret": null,
+       "span": [
+        114,
+        116,
+        8,
+        1
+       ],
+       "title": ""
+      }
+     ]
+    }
+   },
+   "diagnostics": [],
+   "fmt": "#!/usr/bin/env rift run\n@total(dec, n)\nfn countdown(n: u64) -> u64:\n  if n == 0:\n    ret 0\n  ret countdown(n - 1)\n\nfn main() !IO:\n  print(countdown(3))\n",
+   "source_hash": "1f4ccfe2f4a2b3c47c125a72f984008e",
+   "tokens": [
+    [
+     "At",
+     "None",
+     24,
+     25,
+     2,
+     1
+    ],
+    [
+     "Ident",
+     "total",
+     25,
+     30,
+     2,
+     2
+    ],
+    [
+     "LParen",
+     "None",
+     30,
+     31,
+     2,
+     7
+    ],
+    [
+     "Ident",
+     "dec",
+     31,
+     34,
+     2,
+     8
+    ],
+    [
+     "Ident",
+     "n",
+     35,
+     36,
+     2,
+     12
+    ],
+    [
+     "RParen",
+     "None",
+     36,
+     37,
+     2,
+     13
+    ],
+    [
+     "Newline",
+     "None",
+     37,
+     38,
+     2,
+     14
+    ],
+    [
+     "KwFn",
+     "None",
+     38,
+     40,
+     3,
+     1
+    ],
+    [
+     "Ident",
+     "countdown",
+     41,
+     50,
+     3,
+     4
+    ],
+    [
+     "LParen",
+     "None",
+     50,
+     51,
+     3,
+     13
+    ],
+    [
+     "Ident",
+     "n",
+     51,
+     52,
+     3,
+     14
+    ],
+    [
+     "Colon",
+     "None",
+     52,
+     53,
+     3,
+     15
+    ],
+    [
+     "Ident",
+     "u64",
+     54,
+     57,
+     3,
+     17
+    ],
+    [
+     "RParen",
+     "None",
+     57,
+     58,
+     3,
+     20
+    ],
+    [
+     "Arrow",
+     "None",
+     59,
+     61,
+     3,
+     22
+    ],
+    [
+     "Ident",
+     "u64",
+     62,
+     65,
+     3,
+     25
+    ],
+    [
+     "Colon",
+     "None",
+     65,
+     66,
+     3,
+     28
+    ],
+    [
+     "Newline",
+     "None",
+     66,
+     67,
+     3,
+     29
+    ],
+    [
+     "Indent",
+     "None",
+     67,
+     69,
+     4,
+     1
+    ],
+    [
+     "KwIf",
+     "None",
+     69,
+     71,
+     4,
+     3
+    ],
+    [
+     "Ident",
+     "n",
+     72,
+     73,
+     4,
+     6
+    ],
+    [
+     "EqEq",
+     "None",
+     74,
+     76,
+     4,
+     8
+    ],
+    [
+     "Int",
+     "0",
+     77,
+     78,
+     4,
+     11
+    ],
+    [
+     "Colon",
+     "None",
+     78,
+     79,
+     4,
+     12
+    ],
+    [
+     "Newline",
+     "None",
+     79,
+     80,
+     4,
+     13
+    ],
+    [
+     "Indent",
+     "None",
+     80,
+     84,
+     5,
+     1
+    ],
+    [
+     "KwRet",
+     "None",
+     84,
+     87,
+     5,
+     5
+    ],
+    [
+     "Int",
+     "0",
+     88,
+     89,
+     5,
+     9
+    ],
+    [
+     "Newline",
+     "None",
+     89,
+     90,
+     5,
+     10
+    ],
+    [
+     "Dedent",
+     "None",
+     90,
+     92,
+     6,
+     1
+    ],
+    [
+     "KwRet",
+     "None",
+     92,
+     95,
+     6,
+     3
+    ],
+    [
+     "Ident",
+     "countdown",
+     96,
+     105,
+     6,
+     7
+    ],
+    [
+     "LParen",
+     "None",
+     105,
+     106,
+     6,
+     16
+    ],
+    [
+     "Ident",
+     "n",
+     106,
+     107,
+     6,
+     17
+    ],
+    [
+     "Minus",
+     "None",
+     108,
+     109,
+     6,
+     19
+    ],
+    [
+     "Int",
+     "1",
+     110,
+     111,
+     6,
+     21
+    ],
+    [
+     "RParen",
+     "None",
+     111,
+     112,
+     6,
+     22
+    ],
+    [
+     "Newline",
+     "None",
+     112,
+     113,
+     6,
+     23
+    ],
+    [
+     "Dedent",
+     "None",
+     114,
+     114,
+     8,
+     1
+    ],
+    [
+     "KwFn",
+     "None",
+     114,
+     116,
+     8,
+     1
+    ],
+    [
+     "Ident",
+     "main",
+     117,
+     121,
+     8,
+     4
+    ],
+    [
+     "LParen",
+     "None",
+     121,
+     122,
+     8,
+     8
+    ],
+    [
+     "RParen",
+     "None",
+     122,
+     123,
+     8,
+     9
+    ],
+    [
+     "Bang",
+     "None",
+     124,
+     125,
+     8,
+     11
+    ],
+    [
+     "Ident",
+     "IO",
+     125,
+     127,
+     8,
+     12
+    ],
+    [
+     "Colon",
+     "None",
+     127,
+     128,
+     8,
+     14
+    ],
+    [
+     "Newline",
+     "None",
+     128,
+     129,
+     8,
+     15
+    ],
+    [
+     "Indent",
+     "None",
+     129,
+     131,
+     9,
+     1
+    ],
+    [
+     "Ident",
+     "print",
+     131,
+     136,
+     9,
+     3
+    ],
+    [
+     "LParen",
+     "None",
+     136,
+     137,
+     9,
+     8
+    ],
+    [
+     "Ident",
+     "countdown",
+     137,
+     146,
+     9,
+     9
+    ],
+    [
+     "LParen",
+     "None",
+     146,
+     147,
+     9,
+     18
+    ],
+    [
+     "Int",
+     "3",
+     147,
+     148,
+     9,
+     19
+    ],
+    [
+     "RParen",
+     "None",
+     148,
+     149,
+     9,
+     20
+    ],
+    [
+     "RParen",
+     "None",
+     149,
+     150,
+     9,
+     21
+    ],
+    [
+     "Newline",
+     "None",
+     150,
+     151,
+     9,
+     22
+    ],
+    [
+     "Dedent",
+     "None",
+     151,
+     151,
+     10,
+     1
+    ],
+    [
+     "Eof",
+     "None",
+     151,
+     151,
+     10,
+     1
+    ]
+   ]
+  },
   "snippets/utf8.rf": {
    "ast": {
     "kind": "Program",

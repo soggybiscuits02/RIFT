@@ -466,9 +466,13 @@ void *null_ptr(void) { return NULL; }
             self.assertIn("E095", str(cm.exception))
 
     def test_threaded_par_mutex_parity(self):
+        # The incremented value is captured *inside* the lock: reading
+        # m.get() after unlock races other workers (each return would
+        # be a legitimate but possibly duplicated counter value, so
+        # the sum is nondeterministic by construction).
         src = ("fn inc(m: Mutex[u64, @lvl(1)]) -> u64:\n"
-               "  m.lock()\n  m.set(m.get() + 1)\n  m.unlock()\n"
-               "  ret m.get()\n\n"
+               "  m.lock()\n  m.set(m.get() + 1)\n  let v = m.get()\n"
+               "  m.unlock()\n  ret v\n\n"
                "fn main() !IO:\n"
                "  mut m: Mutex[u64, @lvl(1)] = Mutex(0)\n"
                "  let rs = par [inc(m), inc(m), inc(m), inc(m), inc(m)]\n"
@@ -514,6 +518,26 @@ class TestThreadedTraps(unittest.TestCase):
         compile_c(csrc, out, "native", threaded=True)
         os.chmod(out, 0o755)
         return out
+
+    @unittest.skipUnless(HAS_GCC, "gcc required")
+    def test_threaded_relock_same_thread_traps_e166_not_hangs(self):
+        # Tier-0 E150 catches straight-line double locks; through a
+        # helper the lock is dynamic. The threaded runtime's
+        # per-thread held stack must trap E166 immediately instead
+        # of deadlocking on pthread_mutex_lock.
+        src = ("fn grab(m: Mutex[u64, @lvl(1)]) -> u64:\n"
+               "  m.lock()\n  let v = m.get()\n  m.unlock()\n  ret v\n\n"
+               "fn main() !IO:\n"
+               "  mut m: Mutex[u64, @lvl(1)] = Mutex(7)\n"
+               "  m.lock()\n  print(grab(m))\n  m.unlock()\n")
+        path = self._build_threaded(src)
+        try:
+            lines, err, rc = run_native(path)
+        finally:
+            shutil.rmtree(os.path.dirname(path), ignore_errors=True)
+        self.assertEqual(lines, [])
+        self.assertEqual(rc, 1)
+        self.assertIn("ERROR E166 mutex already locked (deadlock)", err)
 
     @unittest.skipUnless(HAS_GCC, "gcc required")
     def test_divzero_in_worker_propagates(self):
