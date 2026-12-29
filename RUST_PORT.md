@@ -32,15 +32,19 @@ Python CLI (run/test/record/replay/sandbox, agent+human): 248/248
 cases byte-identical (stdout/stderr/exit/file tree incl. `.rift`
 cache); record traces byte-identical and cross-replay both ways.
 `riftd`'s `rift_test` (and patch verify_mode=test) now run natively
-in-process; `prove` (z3) and `mutate` still proxy (§5.3). `crates/rift-cgen`
+in-process; `prove` (z3) still proxies (§5.3); `mutate` went native with the
+cgen work (AST-span mutants + suite/oracle runs on the Rust
+interpreter, incl. the E091 repr-quote quirk). `crates/rift-cgen`
 (M4c) covers the C emitter + `compile_c` (gcc/zig cc): byte-identical
 C vs Python across corpus+examples+snippets in plain/threaded/
 release/proven modes (132/132 probe cases, incl. E300 error paths),
 and `rift build`-equivalent native/wasm builds with identical
 `.c`/manifest bytes, cache trees, and binary behavior (50/50 probe).
 Remaining Python-only surface: the Tier-2 prover feeding
-`proven`/`total_fns`, `mutate`, and zipapp packaging — the emitter
-takes those sets as inputs and is parity-complete without them.
+`proven`/`total_fns`, and zipapp packaging (byte parity would
+require reimplementing zlib's deflate; it packages the Python
+sources themselves) — the emitter takes the proven/total sets as
+inputs and is parity-complete without them.
 
 ## 1. Principles
 
