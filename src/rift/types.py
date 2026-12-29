@@ -81,6 +81,12 @@ def ty_str(t) -> str:
         return f"Task[{ty_str(t[1])}]"
     if k == "fn":
         return "fn"
+    if k == "dict":
+        return f"Map[{ty_str(t[1])}, {ty_str(t[2])}]"
+    if k == "set":
+        return f"Set[{ty_str(t[1])}]"
+    if k == "result":
+        return f"Result[{ty_str(t[1])}, {ty_str(t[2])}]"
     return str(t)
 
 
@@ -285,6 +291,12 @@ class Checker:
             return ("mutex", self.resolve(t[1]), t[2])
         if t[0] == "task":
             return ("task", self.resolve(t[1]), t[2])
+        if t[0] == "dict":
+            return ("dict", self.resolve(t[1]), self.resolve(t[2]))
+        if t[0] == "set":
+            return ("set", self.resolve(t[1]))
+        if t[0] == "result":
+            return ("result", self.resolve(t[1]), self.resolve(t[2]))
         return t
 
     def diag(self, id_, sym, span, msg, have="", need="", fix_ins=None, fix_at=None):
@@ -318,6 +330,17 @@ class Checker:
         elif name == "Task":
             elem = self.tyref_to_ty(tr.args[0], mod_generic) if tr.args else T_ANY
             base = ("task", elem, ())
+        elif name == "Map":
+            kt = self.tyref_to_ty(tr.args[0], mod_generic) if len(tr.args) > 0 else T_ANY
+            vt = self.tyref_to_ty(tr.args[1], mod_generic) if len(tr.args) > 1 else T_ANY
+            base = ("dict", kt, vt)
+        elif name == "Set":
+            elem = self.tyref_to_ty(tr.args[0], mod_generic) if tr.args else T_ANY
+            base = ("set", elem)
+        elif name == "Result":
+            rt = self.tyref_to_ty(tr.args[0], mod_generic) if len(tr.args) > 0 else T_ANY
+            et = self.tyref_to_ty(tr.args[1], mod_generic) if len(tr.args) > 1 else T_ANY
+            base = ("result", rt, et)
         elif name == "vec":
             elem = self.tyref_to_ty(tr.args[0], mod_generic) if tr.args else T_F64
             n = tr.args[1] if len(tr.args) > 1 and isinstance(tr.args[1], int) else 8
@@ -379,6 +402,14 @@ class Checker:
             return b
         if ab[0] == "list" and bb[0] == "list":
             return ("list", self.unify(sym, ab[1], bb[1], span))
+        if ab[0] == "dict" and bb[0] == "dict":
+            return ("dict", self.unify(sym, ab[1], bb[1], span),
+                    self.unify(sym, ab[2], bb[2], span))
+        if ab[0] == "set" and bb[0] == "set":
+            return ("set", self.unify(sym, ab[1], bb[1], span))
+        if ab[0] == "result" and bb[0] == "result":
+            return ("result", self.unify(sym, ab[1], bb[1], span),
+                    self.unify(sym, ab[2], bb[2], span))
         if ab[0] == "opt" and bb[0] == "opt":
             return ("opt", self.unify(sym, ab[1], bb[1], span))
         if ab[0] == "opt":
@@ -1056,12 +1087,16 @@ class Checker:
             return v
         if k == "dict":
             taint = "public"
+            kt = self.fresh()
+            vt = self.fresh()
             for kk, vv in expr.items:
                 kv = self.check_expr(kk, env, allowed)
                 vvv = self.check_expr(vv, env, allowed)
+                self.unify(self.cur_sym, kv.ty, kt, kk.span)
+                self.unify(self.cur_sym, vvv.ty, vt, vv.span)
                 if "secret" in (kv.taint, vvv.taint):
                     taint = "secret"
-            v = ValInfo.of(("struct", "dict"), taint=taint)
+            v = ValInfo.of(("dict", self.resolve(kt), self.resolve(vt)), taint=taint)
             return v
         if k == "field":
             # plain field access on a value (method calls handled in call)
@@ -1082,8 +1117,11 @@ class Checker:
         if k == "index":
             av = self.check_expr(expr.a, env, allowed, consume=False)
             iv = self.check_expr(expr.b, env, allowed)
-            self.unify(self.cur_sym, iv.ty, T_U64, sp)
             bt = self.resolve(av.ty)
+            if bt[0] == "dict":
+                self.unify(self.cur_sym, iv.ty, bt[1], sp)
+                return ValInfo.of(bt[2], taint=av.taint)
+            self.unify(self.cur_sym, iv.ty, T_U64, sp)
             safe = False
             if expr.a.kind == "var" and expr.b.kind == "var":
                 idx_info = env.get(expr.b.value)
@@ -1142,6 +1180,31 @@ class Checker:
             self.unify(self.cur_sym, av.ty, T_U64, sp)
             self.unify(self.cur_sym, bv.ty, T_U64, sp)
             return ValInfo.of(("list", T_U64))
+        if k == "setlit":
+            taint = "public"
+            et = self.fresh()
+            for x in expr.items:
+                xv = self.check_expr(x, env, allowed)
+                self.unify(self.cur_sym, xv.ty, et, x.span)
+                if xv.taint == "secret":
+                    taint = "secret"
+            return ValInfo.of(("set", self.resolve(et)), taint=taint)
+        if k == "try":
+            iv = self.check_expr(expr.a, env, allowed)
+            it = self.resolve(iv.ty)
+            if it[0] == "result":
+                rt = self.resolve(self.cur_ret)
+                if rt[0] == "result":
+                    self.unify(self.cur_sym, it[2], rt[2], sp)
+                else:
+                    self.diag("E184", self.cur_sym, sp,
+                              "`try` requires a Result[_, E] return type",
+                              have=ty_str(rt), need="Result[_, E]")
+                return ValInfo.of(it[1], taint=iv.taint)
+            self.diag("E184", self.cur_sym, sp,
+                      "`try` operand must be a Result[T, E]",
+                      have=ty_str(it), need="Result[T, E]")
+            return iv
         if k == "opt":
             inner = expr.a
             iv = self.check_expr(inner, env, allowed)
@@ -1153,6 +1216,11 @@ class Checker:
                               have=ty_str(rt), need="T?")
                 return iv
             it = self.resolve(iv.ty)
+            if it[0] == "result":
+                self.diag("E185", self.cur_sym, sp,
+                          "`?` on Result: use `try` for Result propagation (`?` is for Option)",
+                          have="Result[_, _]", need="try ...")
+                return ValInfo.of(it[1], taint=iv.taint)
             if it[0] == "opt":
                 return ValInfo.of(it[1], taint=iv.taint)
             return iv
@@ -1250,6 +1318,11 @@ class Checker:
                 for a in expr.items:
                     self.check_expr(a, env, allowed)
                 return ValInfo.of(self.resolve(fv.ty))
+            if name in ("Ok", "Err") and self._lookup_fn(name) is None and len(expr.items) == 1:
+                av = self.check_expr(expr.items[0], env, allowed)
+                if name == "Ok":
+                    return ValInfo.of(("result", av.ty, self.fresh()), taint=av.taint)
+                return ValInfo.of(("result", self.fresh(), av.ty), taint=av.taint)
             if name == "Mutex":
                 for a in expr.items:
                     self.check_expr(a, env, allowed)
@@ -1342,6 +1415,12 @@ class Checker:
                 return ("mutex", inst(t[1]), t[2])
             if t[0] == "task":
                 return ("task", inst(t[1]), t[2])
+            if t[0] == "dict":
+                return ("dict", inst(t[1]), inst(t[2]))
+            if t[0] == "set":
+                return ("set", inst(t[1]))
+            if t[0] == "result":
+                return ("result", inst(t[1]), inst(t[2]))
             return t
 
         ret_ty = inst(sig.ret)
@@ -1401,6 +1480,58 @@ class Checker:
                 return ValInfo.of(T_ANY, taint=taint)
             return self._check_derived_call(sig, expr, env, allowed,
                                             receiver_taint=taint, skip_receiver=True)
+        if ot[0] == "dict":
+            if method == "get":
+                for a in expr.items:
+                    av = self.check_expr(a, env, allowed)
+                    self.unify(self.cur_sym, av.ty, ot[1], a.span)
+                return ValInfo.of(("opt", ot[2]), taint=taint)
+            if method == "keys":
+                for a in expr.items:
+                    self.check_expr(a, env, allowed)
+                return ValInfo.of(("list", ot[1]), taint=taint)
+            if method == "values":
+                for a in expr.items:
+                    self.check_expr(a, env, allowed)
+                return ValInfo.of(("list", ot[2]), taint=taint)
+            if method == "contains":
+                for a in expr.items:
+                    av = self.check_expr(a, env, allowed)
+                    self.unify(self.cur_sym, av.ty, ot[1], a.span)
+                return ValInfo.of(T_BOOL, taint=taint)
+            if method == "insert":
+                for i, a in enumerate(expr.items):
+                    av = self.check_expr(a, env, allowed)
+                    if i == 0:
+                        self.unify(self.cur_sym, av.ty, ot[1], a.span)
+                    elif i == 1:
+                        self.unify(self.cur_sym, av.ty, ot[2], a.span)
+                return ValInfo.of(T_BOOL, taint=taint)
+            if method == "remove":
+                for a in expr.items:
+                    av = self.check_expr(a, env, allowed)
+                    self.unify(self.cur_sym, av.ty, ot[1], a.span)
+                return ValInfo.of(T_BOOL, taint=taint)
+        if ot[0] == "set":
+            if method in ("contains", "remove", "insert"):
+                for a in expr.items:
+                    av = self.check_expr(a, env, allowed)
+                    self.unify(self.cur_sym, av.ty, ot[1], a.span)
+                return ValInfo.of(T_BOOL, taint=taint)
+            if method == "keys":
+                for a in expr.items:
+                    self.check_expr(a, env, allowed)
+                return ValInfo.of(("list", ot[1]), taint=taint)
+        if ot[0] == "result":
+            if method in ("is_ok", "is_err"):
+                for a in expr.items:
+                    self.check_expr(a, env, allowed)
+                return ValInfo.of(T_BOOL, taint=taint)
+            if method == "unwrap_or":
+                for a in expr.items:
+                    av = self.check_expr(a, env, allowed)
+                    self.unify(self.cur_sym, av.ty, ot[1], a.span)
+                return ValInfo.of(ot[1], taint=taint)
         if ot[0] == "mutex":
             level = ot[2]
             if method == "lock":

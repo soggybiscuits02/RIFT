@@ -98,6 +98,7 @@ pub struct Lowerer<'a> {
     lambda_counter: i64,
     cur: Option<i64>,
     async_ctx: Option<AsyncCtx>,
+    presult: bool,
 }
 
 impl<'a> Lowerer<'a> {
@@ -109,6 +110,7 @@ impl<'a> Lowerer<'a> {
             lambda_counter: 0,
             cur: None,
             async_ctx: None,
+            presult: false,
         }
     }
 
@@ -1584,6 +1586,29 @@ impl<'a> Lowerer<'a> {
             );
             return dst;
         }
+        if k == "setlit" {
+            let n = expr.items.len() as i64;
+            let dst = self.alloc(fn_, cur, 64 + 32 * n, "arc", Some(sp));
+            let tru = self.const_(fn_, cur, Json::Bool(true), Some(sp));
+            let mut pairs = Vec::new();
+            for it in &expr.items {
+                if let ExprItem::Expr(x) = it {
+                    let kv = self.lower_expr(fn_, cur, x, env, sym, false);
+                    pairs.push(Json::Array(vec![jint(kv), jint(tru)]));
+                }
+            }
+            self.emit(
+                fn_,
+                cur,
+                inst(vec![
+                    ("op", jstr("dictlit")),
+                    ("dst", jint(dst)),
+                    ("pairs", Json::Array(pairs)),
+                    ("span", span_json(sp)),
+                ]),
+            );
+            return dst;
+        }
         if k == "field" {
             let obj = self.lower_expr(fn_, cur, expr.a.as_ref().expect("field base"), env, sym, false);
             let dst = self.fresh_val(fn_);
@@ -1666,6 +1691,28 @@ impl<'a> Lowerer<'a> {
                     ("lo", jint(lo)),
                     ("hi", jint(hi)),
                     ("incl", Json::Bool(expr_name(expr) == "..=")),
+                    ("span", span_json(sp)),
+                ]),
+            );
+            return dst;
+        }
+        if k == "try" {
+            let inner = expr.a.as_ref().expect("try inner");
+            let saved = self.presult;
+            self.presult = true;
+            let v = self.lower_expr(fn_, cur, inner, env, sym, true);
+            self.presult = saved;
+            if let Some(c) = self.cur {
+                cur = c;
+            }
+            let dst = self.fresh_val(fn_);
+            self.emit(
+                fn_,
+                cur,
+                inst(vec![
+                    ("op", jstr("resultunwrap")),
+                    ("dst", jint(dst)),
+                    ("src", jint(v)),
                     ("span", span_json(sp)),
                 ]),
             );
@@ -2188,6 +2235,7 @@ impl<'a> Lowerer<'a> {
                     ("fn", jint(fv)),
                     ("args", Json::Array(args)),
                     ("propagate", Json::Bool(propagate)),
+                    ("presult", Json::Bool(self.presult)),
                     ("span", span_json(sp)),
                 ]),
             );
@@ -2211,6 +2259,7 @@ impl<'a> Lowerer<'a> {
                     ("fn", jint(fv)),
                     ("args", Json::Array(args)),
                     ("propagate", Json::Bool(propagate)),
+                    ("presult", Json::Bool(self.presult)),
                     ("span", span_json(sp)),
                 ]),
             );
@@ -2234,6 +2283,7 @@ impl<'a> Lowerer<'a> {
                 ("args", Json::Array(args)),
                 ("typeargs", jstrs(&expr.args)),
                 ("propagate", Json::Bool(propagate)),
+                ("presult", Json::Bool(self.presult)),
                 ("span", span_json(sp)),
             ]),
         );

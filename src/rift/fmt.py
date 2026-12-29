@@ -103,6 +103,10 @@ def _expr(e: Expr, ind: int) -> str:
     if k == "dict":
         return "{" + ", ".join(
             f"{format_expr(a, ind)}: {format_expr(b, ind)}" for a, b in e.items) + "}"
+    if k == "setlit":
+        return "{" + ", ".join(format_expr(x, ind) for x in e.items) + "}"
+    if k == "try":
+        return "try " + format_expr(e.a, ind, 8)
     if k == "field":
         return f"{format_expr(e.a, ind, 8)}.{e.value}"
     if k == "index":

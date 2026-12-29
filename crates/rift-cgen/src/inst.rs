@@ -370,6 +370,10 @@ impl<'a> CGen<'a> {
                 self.errors.push(format!("closure/lambda in {}", qname));
                 l.push(format!("    v{} = mk_none();", dst));
             }
+            "resultunwrap" => {
+                self.errors.push(format!("resultunwrap in {}", qname));
+                l.push(format!("    v{} = mk_none();", dst));
+            }
             "mockbegin" => {
                 let cap = match ig(inst, "cap") {
                     Some(Json::Str(s)) => s.as_str(),

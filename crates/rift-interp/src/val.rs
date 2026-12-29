@@ -1556,6 +1556,51 @@ pub fn from_json_raw(j: &Json) -> Value {
 }
 
 /// interp `_to_json`.
+pub fn result_ok_value(v: Value) -> Value {
+    Value::dict_from_strs(vec![
+        ("__type__".to_string(), Value::Str("Result".to_string())),
+        ("tag".to_string(), Value::Str("Ok".to_string())),
+        ("value".to_string(), v),
+    ])
+}
+
+pub fn result_err_of(v: Value) -> Value {
+    Value::dict_from_strs(vec![
+        ("__type__".to_string(), Value::Str("Result".to_string())),
+        ("tag".to_string(), Value::Str("Err".to_string())),
+        ("value".to_string(), v),
+    ])
+}
+
+pub fn result_err_value(code: &str, msg: &str) -> Value {
+    let detail = Value::dict_from_strs(vec![
+        ("code".to_string(), Value::Str(code.to_string())),
+        ("msg".to_string(), Value::Str(msg.to_string())),
+    ]);
+    result_err_of(detail)
+}
+
+pub fn as_result(v: &Value) -> Option<(bool, Value)> {
+    if let Value::Dict(rc) = v {
+        let d = rc.borrow();
+        let get = |key: &str| {
+            d.iter()
+                .find(|(k, _)| matches!(k, Value::Str(s) if s == key))
+                .map(|(_, val)| val.clone())
+        };
+        if !matches!(get("__type__"), Some(Value::Str(s)) if s == "Result") {
+            return None;
+        }
+        let val = get("value").unwrap_or(Value::None);
+        return match get("tag") {
+            Some(Value::Str(s)) if s == "Ok" => Some((true, val)),
+            Some(Value::Str(s)) if s == "Err" => Some((false, val)),
+            _ => None,
+        };
+    }
+    None
+}
+
 pub fn to_json(v: &Value) -> Json {
     match v {
         Value::Enum(name) => Json::Str(name.clone()),

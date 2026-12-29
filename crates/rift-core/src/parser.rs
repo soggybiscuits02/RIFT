@@ -1185,6 +1185,16 @@ impl Parser {
                 ..Default::default()
             });
         }
+        if t.kind == TokKind::Ident && t.ident() == Some("try") {
+            self.next_tok();
+            let inner = self.parse_unary()?;
+            return Ok(Expr {
+                kind: "try".to_string(),
+                span: t.span,
+                a: Some(Box::new(inner)),
+                ..Default::default()
+            });
+        }
         if t.kind == TokKind::Minus {
             self.next_tok();
             let inner = self.parse_unary()?;
@@ -1446,28 +1456,48 @@ impl Parser {
             }
             TokKind::LBrace => {
                 self.next_tok();
-                let mut pairs: Vec<ExprItem> = Vec::new();
-                if !self.at(TokKind::RBrace) {
-                    loop {
+                if self.at(TokKind::RBrace) {
+                    self.next_tok();
+                    return Ok(Expr {
+                        kind: "dict".to_string(),
+                        span: t.span,
+                        value: ExprValue::None,
+                        ..Default::default()
+                    });
+                }
+                let first = self.parse_expr(0)?;
+                if self.eat(TokKind::Colon).is_some() {
+                    let v = self.parse_expr(0)?;
+                    let mut pairs: Vec<ExprItem> =
+                        vec![ExprItem::Pair(Box::new(first), Box::new(v))];
+                    while self.eat(TokKind::RBrace).is_none() {
+                        self.expect(TokKind::Comma, "")?;
                         let k = self.parse_expr(0)?;
                         self.expect(TokKind::Colon, "")?;
                         let v = self.parse_expr(0)?;
                         pairs.push(ExprItem::Pair(Box::new(k), Box::new(v)));
-                        if self.eat(TokKind::RBrace).is_some() {
-                            break;
-                        }
-                        self.expect(TokKind::Comma, "")?;
                     }
+                    Ok(Expr {
+                        kind: "dict".to_string(),
+                        span: t.span,
+                        value: ExprValue::None,
+                        items: pairs,
+                        ..Default::default()
+                    })
                 } else {
-                    self.next_tok();
+                    let mut items: Vec<ExprItem> = vec![ExprItem::Expr(first)];
+                    while self.eat(TokKind::RBrace).is_none() {
+                        self.expect(TokKind::Comma, "")?;
+                        items.push(ExprItem::Expr(self.parse_expr(0)?));
+                    }
+                    Ok(Expr {
+                        kind: "setlit".to_string(),
+                        span: t.span,
+                        value: ExprValue::None,
+                        items,
+                        ..Default::default()
+                    })
                 }
-                Ok(Expr {
-                    kind: "dict".to_string(),
-                    span: t.span,
-                    value: ExprValue::None,
-                    items: pairs,
-                    ..Default::default()
-                })
             }
             TokKind::Pipe => {
                 self.next_tok();

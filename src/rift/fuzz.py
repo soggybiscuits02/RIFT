@@ -62,6 +62,36 @@ def gen_value(ty, rng: random.Random, prog, depth=0):
         if depth > 2:
             return []
         return [gen_value(ty[1], rng, prog, depth + 1) for _ in range(rng.randint(0, 5))]
+    if k == "dict":
+        if depth > 2:
+            return {}
+        out = {}
+        for _ in range(rng.randint(0, 3)):
+            kk = gen_value(ty[1], rng, prog, depth + 1)
+            vv = gen_value(ty[2], rng, prog, depth + 1)
+            try:
+                if kk not in out:
+                    out[kk] = vv
+            except TypeError:
+                pass
+        return out
+    if k == "set":
+        if depth > 2:
+            return {}
+        out = {}
+        for _ in range(rng.randint(0, 3)):
+            kk = gen_value(ty[1], rng, prog, depth + 1)
+            try:
+                out[kk] = True
+            except TypeError:
+                pass
+        return out
+    if k == "result":
+        if rng.random() < 0.5:
+            return {"__type__": "Result", "tag": "Ok",
+                    "value": gen_value(ty[1], rng, prog, depth + 1)}
+        return {"__type__": "Result", "tag": "Err",
+                "value": gen_value(ty[2], rng, prog, depth + 1)}
     if k == "opt":
         return None if rng.random() < 0.4 else gen_value(ty[1], rng, prog, depth + 1)
     if k == "enum":

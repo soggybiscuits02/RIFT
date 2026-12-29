@@ -105,6 +105,42 @@ pub fn gen_value(ty: &Ty, rng: &mut PyRandom, prog: &Prog, depth: usize) -> Valu
             }
             Value::list_new(out)
         }
+        Ty::Dict(kt, vt) => {
+            if depth > 2 {
+                return Value::Dict(std::rc::Rc::new(std::cell::RefCell::new(Vec::new())));
+            }
+            let n = rng.randint(0, 3);
+            let mut pairs: Vec<(Value, Value)> = Vec::new();
+            for _ in 0..n {
+                let k = gen_value(kt, rng, prog, depth + 1);
+                let v = gen_value(vt, rng, prog, depth + 1);
+                if !pairs.iter().any(|(ek, _)| crate::val::py_eq(ek, &k)) {
+                    pairs.push((k, v));
+                }
+            }
+            Value::Dict(std::rc::Rc::new(std::cell::RefCell::new(pairs)))
+        }
+        Ty::Set(et) => {
+            if depth > 2 {
+                return Value::Dict(std::rc::Rc::new(std::cell::RefCell::new(Vec::new())));
+            }
+            let n = rng.randint(0, 3);
+            let mut pairs: Vec<(Value, Value)> = Vec::new();
+            for _ in 0..n {
+                let k = gen_value(et, rng, prog, depth + 1);
+                if !pairs.iter().any(|(ek, _)| crate::val::py_eq(ek, &k)) {
+                    pairs.push((k, Value::Bool(true)));
+                }
+            }
+            Value::Dict(std::rc::Rc::new(std::cell::RefCell::new(pairs)))
+        }
+        Ty::Result(ok_t, err_t) => {
+            if rng.random() < 0.5 {
+                crate::val::result_ok_value(gen_value(ok_t, rng, prog, depth + 1))
+            } else {
+                crate::val::result_err_of(gen_value(err_t, rng, prog, depth + 1))
+            }
+        }
         Ty::Opt(inner) => {
             if rng.random() < 0.4 {
                 Value::None

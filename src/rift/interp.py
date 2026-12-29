@@ -44,6 +44,20 @@ class _ReturnNone(Exception):
     pass
 
 
+class _ReturnValue(Exception):
+    def __init__(self, value):
+        self.value = value
+
+
+def _as_result(v):
+    if isinstance(v, dict) and v.get("__type__") == "Result":
+        if v.get("tag") == "Ok":
+            return (True, v.get("value"))
+        if v.get("tag") == "Err":
+            return (False, v.get("value"))
+    return None
+
+
 class Machine:
     def __init__(self, prog, fns: dict, ctx: Ctx = None, enforce_contracts: bool = False):
         self.prog = prog
@@ -387,6 +401,12 @@ class Machine:
                         # lazy range: O(1) memory; fuel bounds iteration
                         ctx.charge_mem(64, sym)
                         regs[inst["dst"]] = range(lo, hi + 1 if inst.get("incl") else hi)
+                    elif op == "resultunwrap":
+                        v = regs.get(inst["src"])
+                        rv = _as_result(v)
+                        if rv is not None and not rv[0]:
+                            raise _ReturnValue(v)
+                        regs[inst["dst"]] = rv[1] if rv else v
                     elif op == "optprop":
                         v = regs.get(inst["src"])
                         if v is None:
@@ -418,12 +438,14 @@ class Machine:
                         regs[inst["dst"]] = yield from self._call_gen(
                             inst.get("callee"), args_v,
                             inst.get("typeargs") or [],
-                            bool(inst.get("propagate")), sym)
+                            bool(inst.get("propagate")), sym,
+                            bool(inst.get("presult")))
                     elif op == "callval":
                         fv = regs.get(inst.get("fn"))
                         args_v = [regs.get(a) for a in inst.get("args", [])]
                         regs[inst["dst"]] = yield from self._call_value_gen(
-                            fv, args_v, sym, bool(inst.get("propagate")))
+                            fv, args_v, sym, bool(inst.get("propagate")),
+                            bool(inst.get("presult")))
                     elif op == "mutexnew":
                         regs[inst["dst"]] = {"__type__": "Mutex",
                                               "value": regs.get(inst.get("val")),
@@ -526,6 +548,8 @@ class Machine:
                     bid = term["then"] if regs.get(term["cond"]) else term["else"]
                 else:
                     raise RiftTrap("E199", f"bad terminator {term}", sym)
+        except _ReturnValue as rv:
+            return rv.value
         except _ReturnNone:
             return None
         finally:
@@ -540,6 +564,16 @@ class Machine:
         return dict(list(out.items())[:24])
 
     def _index_get(self, arr, idx, inst, sym):
+        if isinstance(arr, dict):
+            try:
+                found = idx in arr
+            except TypeError:
+                found = False
+            if found:
+                return arr[idx]
+            if inst.get("elided"):
+                return None
+            raise RiftTrap("E150", f"key not found: {idx!r}", sym)
         try:
             i = int(idx)
         except Exception:
@@ -662,26 +696,29 @@ class Machine:
         except StopIteration as stop:
             return stop.value
 
-    def _call(self, callee, args, typeargs, propagate, sym):
+    def _call(self, callee, args, typeargs, propagate, sym, presult=False):
         try:
             fn = self.fns.get(callee)
             if fn is not None:
                 return self._execute_maybe_checked(fn, callee, args)
             if callee and callee.startswith("std::"):
-                return self.call_builtin(callee[5:], args, typeargs, sym, None, propagate=False)
+                return self.call_builtin(callee[5:], args, typeargs, sym, None, propagate=False, presult=presult)
             if callee:
                 q = self.prog.fn_by_short.get(callee.rsplit(".", 1)[-1]) if self.prog else None
                 if q and q in self.fns:
                     return self._execute_maybe_checked(self.fns[q], q, args)
-            return self.call_builtin(callee, args, typeargs, sym, None, propagate=False)
+            return self.call_builtin(callee, args, typeargs, sym, None, propagate=False, presult=presult)
         except RiftTrap as t:
+            if presult and t.fallible:
+                return {"__type__": "Result", "tag": "Err",
+                        "value": {"code": t.code, "msg": t.msg}}
             if propagate and t.fallible:
                 raise _ReturnNone()
             if not t.sym:
                 t.sym = sym
             raise
 
-    def _call_gen(self, callee, args, typeargs, propagate, sym):
+    def _call_gen(self, callee, args, typeargs, propagate, sym, presult=False):
         """Yield-from form of _call for user functions (preemption
         points inside callees propagate to the scheduler)."""
         try:
@@ -690,21 +727,24 @@ class Machine:
                 result = yield from self._execute_checked_gen(fn, callee, args)
                 return result
             if callee and callee.startswith("std::"):
-                return self.call_builtin(callee[5:], args, typeargs, sym, None, propagate=False)
+                return self.call_builtin(callee[5:], args, typeargs, sym, None, propagate=False, presult=presult)
             if callee:
                 q = self.prog.fn_by_short.get(callee.rsplit(".", 1)[-1]) if self.prog else None
                 if q and q in self.fns:
                     result = yield from self._execute_checked_gen(self.fns[q], q, args)
                     return result
-            return self.call_builtin(callee, args, typeargs, sym, None, propagate=False)
+            return self.call_builtin(callee, args, typeargs, sym, None, propagate=False, presult=presult)
         except RiftTrap as t:
+            if presult and t.fallible:
+                return {"__type__": "Result", "tag": "Err",
+                        "value": {"code": t.code, "msg": t.msg}}
             if propagate and t.fallible:
                 raise _ReturnNone()
             if not t.sym:
                 t.sym = sym
             raise
 
-    def _call_value_gen(self, fv, args, sym, propagate):
+    def _call_value_gen(self, fv, args, sym, propagate, presult=False):
         try:
             if isinstance(fv, tuple) and len(fv) == 3 and fv[0] == "__closure__":
                 lfn = self.fns.get(fv[1])
@@ -714,11 +754,14 @@ class Machine:
                 return result
             raise RiftTrap("E162", f"value is not callable: {fmt_value(fv)[:60]}", sym)
         except RiftTrap as t:
+            if presult and t.fallible:
+                return {"__type__": "Result", "tag": "Err",
+                        "value": {"code": t.code, "msg": t.msg}}
             if propagate and t.fallible:
                 raise _ReturnNone()
             raise
 
-    def _call_value(self, fv, args, sym, propagate):
+    def _call_value(self, fv, args, sym, propagate, presult=False):
         try:
             if isinstance(fv, tuple) and len(fv) == 3 and fv[0] == "__closure__":
                 lfn = self.fns.get(fv[1])
@@ -727,6 +770,9 @@ class Machine:
                 return self.execute(lfn, args, captures=fv[2])
             raise RiftTrap("E162", f"value is not callable: {fmt_value(fv)[:60]}", sym)
         except RiftTrap as t:
+            if presult and t.fallible:
+                return {"__type__": "Result", "tag": "Err",
+                        "value": {"code": t.code, "msg": t.msg}}
             if propagate and t.fallible:
                 raise _ReturnNone()
             raise
@@ -770,6 +816,40 @@ class Machine:
             return total
         if method == "iter":
             return list(obj)
+        if method in ("is_ok", "is_err", "unwrap_or"):
+            rv = _as_result(obj)
+            if rv is None:
+                raise RiftTrap("E153", f"{method} on non-Result", sym)
+            if method == "is_ok":
+                return rv[0]
+            if method == "is_err":
+                return not rv[0]
+            return rv[1] if rv[0] else (args[0] if args else None)
+        if method == "insert":
+            if isinstance(obj, dict):
+                key = args[0] if args else None
+                val = args[1] if len(args) > 1 else True
+                try:
+                    existed = key in obj
+                except TypeError:
+                    existed = False
+                try:
+                    obj[key] = val
+                except TypeError:
+                    raise RiftTrap("E153", "unhashable key in insert", sym)
+                return not existed
+            raise RiftTrap("E153", "insert on non-dict", sym)
+        if method == "remove":
+            if isinstance(obj, dict):
+                key = args[0] if args else None
+                try:
+                    existed = key in obj
+                except TypeError:
+                    existed = False
+                if existed:
+                    del obj[key]
+                return existed
+            raise RiftTrap("E153", "remove on non-dict", sym)
         if method == "contains":
             return (args[0] in obj) if args else False
         if method == "keys":
@@ -875,11 +955,14 @@ class Machine:
         return h[0] & ((1 << 63) - 1)
 
     # ------------------------------------------------------------ builtins
-    def call_builtin(self, name, args, typeargs, sym, span, propagate=False):
+    def call_builtin(self, name, args, typeargs, sym, span, propagate=False, presult=False):
         ctx = self.ctx
         try:
             return self._builtin(name, args, typeargs, sym)
         except RiftTrap as t:
+            if presult and t.fallible:
+                return {"__type__": "Result", "tag": "Err",
+                        "value": {"code": t.code, "msg": t.msg}}
             if propagate and t.fallible:
                 raise _ReturnNone()
             if not t.sym:
@@ -890,6 +973,10 @@ class Machine:
         ctx = self.ctx
         if name is None:
             raise RiftTrap("E162", "missing callee", sym)
+        if name == "Ok":
+            return {"__type__": "Result", "tag": "Ok", "value": args[0] if args else None}
+        if name == "Err":
+            return {"__type__": "Result", "tag": "Err", "value": args[0] if args else None}
         if name == "print":
             if ctx.trace_mode == 2:
                 ctx.out.append(fmt_value(args[0] if args else ""))

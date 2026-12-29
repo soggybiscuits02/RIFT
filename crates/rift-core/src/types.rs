@@ -47,6 +47,9 @@ pub enum Ty {
     Task(Box<Ty>, Vec<String>), // elem, effects (sorted, deduped)
     Ptr,
     Fn(Vec<Ty>, Box<Ty>),
+    Dict(Box<Ty>, Box<Ty>),
+    Set(Box<Ty>),
+    Result(Box<Ty>, Box<Ty>),
 }
 
 pub const T_ANY: Ty = Ty::Any;
@@ -83,6 +86,9 @@ pub fn ty_str(t: &Ty) -> String {
         Ty::Mutex(e, lvl) => format!("Mutex[{}, @lvl({})]", ty_str(e), lvl),
         Ty::Task(e, _) => format!("Task[{}]", ty_str(e)),
         Ty::Fn(_, _) => "fn".to_string(),
+        Ty::Dict(k, v) => format!("Map[{}, {}]", ty_str(k), ty_str(v)),
+        Ty::Set(e) => format!("Set[{}]", ty_str(e)),
+        Ty::Result(t, e) => format!("Result[{}, {}]", ty_str(t), ty_str(e)),
         Ty::Ptr => "('ptr',)".to_string(), // Python ty_str falls through to str(t)
     }
 }
@@ -112,6 +118,9 @@ pub fn py_tuple_repr_ty(t: &Ty) -> String {
         Ty::Any => "('any',)".to_string(),
         Ty::Var(id) => format!("('var', {})", id),
         Ty::Ptr => "('ptr',)".to_string(),
+        Ty::Dict(k, v) => format!("('dict', {}, {})", py_tuple_repr_ty(k), py_tuple_repr_ty(v)),
+        Ty::Set(e) => format!("('set', {})", py_tuple_repr_ty(e)),
+        Ty::Result(t, e) => format!("('result', {}, {})", py_tuple_repr_ty(t), py_tuple_repr_ty(e)),
         Ty::List(e) => format!("('list', {})", py_tuple_repr_ty(e)),
         Ty::Opt(e) => format!("('opt', {})", py_tuple_repr_ty(e)),
         Ty::Struct(n) => format!("('struct', {})", py_str_repr(n)),
@@ -409,6 +418,9 @@ impl Checker {
             Ty::Opt(e) => Ty::Opt(Box::new(self.resolve(e))),
             Ty::Refined(b, r, m, n) => Ty::Refined(Box::new(self.resolve(b)), *r, *m, n.clone()),
             Ty::Mutex(e, l) => Ty::Mutex(Box::new(self.resolve(e)), *l),
+            Ty::Dict(k, v) => Ty::Dict(Box::new(self.resolve(k)), Box::new(self.resolve(v))),
+            Ty::Set(e) => Ty::Set(Box::new(self.resolve(e))),
+            Ty::Result(t, e) => Ty::Result(Box::new(self.resolve(t)), Box::new(self.resolve(e))),
             Ty::Task(e, effs) => Ty::Task(Box::new(self.resolve(e)), effs.clone()),
             other => other.clone(),
         }
@@ -491,6 +503,28 @@ impl Checker {
                 self.tyref_arg0(tr, mod_generic)
             };
             Ty::Task(Box::new(elem), Vec::new())
+        } else if name == "Map" {
+            if tr.args.is_empty() {
+                Ty::Dict(Box::new(T_ANY), Box::new(T_ANY))
+            } else {
+                let k = self.tyref_arg0(tr, mod_generic);
+                let v = self.tyref_arg1(tr, mod_generic);
+                Ty::Dict(Box::new(k), Box::new(v))
+            }
+        } else if name == "Set" {
+            if tr.args.is_empty() {
+                Ty::Set(Box::new(T_ANY))
+            } else {
+                Ty::Set(Box::new(self.tyref_arg0(tr, mod_generic)))
+            }
+        } else if name == "Result" {
+            if tr.args.is_empty() {
+                Ty::Result(Box::new(T_ANY), Box::new(T_ANY))
+            } else {
+                let t = self.tyref_arg0(tr, mod_generic);
+                let e = self.tyref_arg1(tr, mod_generic);
+                Ty::Result(Box::new(t), Box::new(e))
+            }
         } else if name == "vec" {
             let elem = if tr.args.is_empty() {
                 T_F64
@@ -578,6 +612,16 @@ impl Checker {
         }
     }
 
+    fn tyref_arg1(&mut self, tr: &TyRef, mod_generic: Option<&HashMap<String, Ty>>) -> Ty {
+        if tr.args.len() < 2 {
+            return T_ANY;
+        }
+        match &tr.args[1] {
+            TyArg::Ref(inner) => self.tyref_to_ty(Some(inner), mod_generic),
+            _ => T_ANY,
+        }
+    }
+
     pub fn unify(&mut self, sym: &str, a: Ty, b: Ty, span: Span) -> Ty {
         let a = self.resolve(&a);
         let b = self.resolve(&b);
@@ -621,6 +665,23 @@ impl Checker {
             let (x, y) = ((**x).clone(), (**y).clone());
             let inner = self.unify(sym, x, y, span);
             return Ty::List(Box::new(inner));
+        }
+        if let (Ty::Dict(x1, y1), Ty::Dict(x2, y2)) = (&ab, &bb) {
+            let (x1, y1, x2, y2) = ((**x1).clone(), (**y1).clone(), (**x2).clone(), (**y2).clone());
+            let k = self.unify(sym, x1, x2, span);
+            let v = self.unify(sym, y1, y2, span);
+            return Ty::Dict(Box::new(k), Box::new(v));
+        }
+        if let (Ty::Set(x), Ty::Set(y)) = (&ab, &bb) {
+            let (x, y) = ((**x).clone(), (**y).clone());
+            let inner = self.unify(sym, x, y, span);
+            return Ty::Set(Box::new(inner));
+        }
+        if let (Ty::Result(x1, y1), Ty::Result(x2, y2)) = (&ab, &bb) {
+            let (x1, y1, x2, y2) = ((**x1).clone(), (**y1).clone(), (**x2).clone(), (**y2).clone());
+            let t = self.unify(sym, x1, x2, span);
+            let e = self.unify(sym, y1, y2, span);
+            return Ty::Result(Box::new(t), Box::new(e));
         }
         if let (Ty::Opt(x), Ty::Opt(y)) = (&ab, &bb) {
             let (x, y) = ((**x).clone(), (**y).clone());
@@ -2755,17 +2816,82 @@ impl Checker {
             }
             "dict" => {
                 let mut taint = "public".to_string();
+                let kt = self.fresh();
+                let vt = self.fresh();
                 for it in &expr.items {
                     if let ExprItem::Pair(kk, vv) = it {
                         let kv = self.check_expr(kk, env, allowed, true);
                         let vvv = self.check_expr(vv, env, allowed, true);
+                        self.unify(&cur, kv.ty.clone(), kt.clone(), kk.span);
+                        self.unify(&cur, vvv.ty.clone(), vt.clone(), vv.span);
                         if kv.taint == "secret" || vvv.taint == "secret" {
                             taint = "secret".to_string();
                         }
                     }
                 }
-                ValInfo::of_taint(Ty::Struct("dict".to_string()), "arc", &taint)
+                ValInfo::of_taint(
+                    Ty::Dict(Box::new(self.resolve(&kt)), Box::new(self.resolve(&vt))),
+                    "arc",
+                    &taint,
+                )
             }
+            "setlit" => {
+                let mut taint = "public".to_string();
+                let et = self.fresh();
+                for it in &expr.items {
+                    if let ExprItem::Expr(x) = it {
+                        let xv = self.check_expr(x, env, allowed, true);
+                        self.unify(&cur, xv.ty.clone(), et.clone(), x.span);
+                        if xv.taint == "secret" {
+                            taint = "secret".to_string();
+                        }
+                    }
+                }
+                ValInfo::of_taint(Ty::Set(Box::new(self.resolve(&et))), "arc", &taint)
+            }
+            "try" => match &expr.a {
+                Some(inner) => {
+                    let iv = self.check_expr(inner, env, allowed, true);
+                    let it = self.resolve(&iv.ty);
+                    match it {
+                        Ty::Result(ok_t, err_t) => {
+                            let rt = self.resolve(&self.cur_ret.clone());
+                            match rt {
+                                Ty::Result(_, ret_err) => {
+                                    self.unify(&cur, (*err_t).clone(), (*ret_err).clone(), sp);
+                                }
+                                _ => {
+                                    self.diag(
+                                        "E184",
+                                        &cur,
+                                        sp,
+                                        "`try` requires a Result[_, E] return type".to_string(),
+                                        &ty_str(&rt),
+                                        "Result[_, E]",
+                                        None,
+                                        None,
+                                    );
+                                }
+                            }
+                            ValInfo::of_taint((*ok_t).clone(), "arc", &iv.taint)
+                        }
+                        _ => {
+                            self.diag(
+                                "E184",
+                                &cur,
+                                sp,
+                                "`try` operand must be a Result[T, E]".to_string(),
+                                &ty_str(&it),
+                                "Result[T, E]",
+                                None,
+                                None,
+                            );
+                            iv
+                        }
+                    }
+                }
+                None => ValInfo::of(T_ANY),
+            },
             "field" => {
                 if let Some(a) = &expr.a {
                     let base = self.check_expr(a, env, allowed, false);
@@ -2808,8 +2934,13 @@ impl Checker {
                 };
                 let av = self.check_expr(a, env, allowed, false);
                 let iv = self.check_expr(b, env, allowed, true);
-                self.unify(&cur, iv.ty.clone(), T_U64, sp);
                 let bt = self.resolve(&av.ty);
+                if let Ty::Dict(kt, vt) = &bt {
+                    let (kt, vt) = ((**kt).clone(), (**vt).clone());
+                    self.unify(&cur, iv.ty.clone(), kt, sp);
+                    return ValInfo::of_taint(vt, "arc", &av.taint);
+                }
+                self.unify(&cur, iv.ty.clone(), T_U64, sp);
                 let mut safe = false;
                 if a.kind == "var" && b.kind == "var" {
                     let an = a.value.as_str().unwrap_or("");
@@ -2947,6 +3078,19 @@ impl Checker {
                         return iv;
                     }
                     let it = self.resolve(&iv.ty);
+                    if let Ty::Result(ok_t, _) = &it {
+                        self.diag(
+                            "E185",
+                            &cur,
+                            sp,
+                            "`?` on Result: use `try` for Result propagation (`?` is for Option)".to_string(),
+                            "Result[_, _]",
+                            "try ...",
+                            None,
+                            None,
+                        );
+                        return ValInfo::of_taint((**ok_t).clone(), "arc", &iv.taint);
+                    }
                     if let Ty::Opt(inner_ty) = it {
                         return ValInfo::of_taint(*inner_ty, "arc", &iv.taint);
                     }
@@ -3170,6 +3314,19 @@ impl Checker {
                 let fty = fv.ty.clone();
                 return ValInfo::of(self.resolve(&fty));
             }
+            if (name == "Ok" || name == "Err")
+                && !self.prog.fn_by_short.contains_key(name.as_str())
+                && expr.expr_items().len() == 1
+            {
+                let items = expr.expr_items();
+                let av = self.check_expr(items[0], env, allowed, true);
+                let ty = if name == "Ok" {
+                    Ty::Result(Box::new(av.ty.clone()), Box::new(self.fresh()))
+                } else {
+                    Ty::Result(Box::new(self.fresh()), Box::new(av.ty.clone()))
+                };
+                return ValInfo::of_taint(ty, "arc", &av.taint);
+            }
             if name == "Mutex" {
                 for a in expr.expr_items() {
                     self.check_expr(a, env, allowed, true);
@@ -3240,6 +3397,9 @@ impl Checker {
                 Ty::Refined(Box::new(self.inst(vmap, b)), *r, *m, n.clone())
             }
             Ty::Mutex(e, l) => Ty::Mutex(Box::new(self.inst(vmap, e)), *l),
+            Ty::Dict(k, v) => Ty::Dict(Box::new(self.inst(vmap, k)), Box::new(self.inst(vmap, v))),
+            Ty::Set(e) => Ty::Set(Box::new(self.inst(vmap, e))),
+            Ty::Result(t, e) => Ty::Result(Box::new(self.inst(vmap, t)), Box::new(self.inst(vmap, e))),
             Ty::Task(e, effs) => Ty::Task(Box::new(self.inst(vmap, e)), effs.clone()),
             other => other.clone(),
         }
@@ -3461,6 +3621,103 @@ impl Checker {
                 Some(sig) => {
                     return self.check_derived_call(&sig, expr, env, allowed, &taint, true);
                 }
+            }
+        }
+        if let Ty::Dict(kt, vt) = &ot {
+            let (kt, vt) = ((**kt).clone(), (**vt).clone());
+            match method.as_str() {
+                "get" => {
+                    for a in expr.expr_items() {
+                        let av = self.check_expr(a, env, allowed, true);
+                        self.unify(&cur, av.ty, kt.clone(), a.span);
+                    }
+                    return ValInfo::of_taint(Ty::Opt(Box::new(vt)), "arc", &taint);
+                }
+                "keys" => {
+                    for a in expr.expr_items() {
+                        self.check_expr(a, env, allowed, true);
+                    }
+                    return ValInfo::of_taint(Ty::List(Box::new(kt)), "arc", &taint);
+                }
+                "values" => {
+                    for a in expr.expr_items() {
+                        self.check_expr(a, env, allowed, true);
+                    }
+                    return ValInfo::of_taint(Ty::List(Box::new(vt)), "arc", &taint);
+                }
+                "contains" => {
+                    for a in expr.expr_items() {
+                        let av = self.check_expr(a, env, allowed, true);
+                        self.unify(&cur, av.ty, kt.clone(), a.span);
+                    }
+                    return ValInfo::of_taint(T_BOOL, "arc", &taint);
+                }
+                "insert" => {
+                    let items = expr.expr_items();
+                    for (i, a) in items.iter().enumerate() {
+                        let av = self.check_expr(a, env, allowed, true);
+                        if i == 0 {
+                            self.unify(&cur, av.ty.clone(), kt.clone(), a.span);
+                        }
+                        if i == 1 {
+                            self.unify(&cur, av.ty.clone(), vt.clone(), a.span);
+                        }
+                    }
+                    return ValInfo::of_taint(T_BOOL, "arc", &taint);
+                }
+                "remove" => {
+                    for a in expr.expr_items() {
+                        let av = self.check_expr(a, env, allowed, true);
+                        self.unify(&cur, av.ty, kt.clone(), a.span);
+                    }
+                    return ValInfo::of_taint(T_BOOL, "arc", &taint);
+                }
+                _ => {}
+            }
+        }
+        if let Ty::Set(et) = &ot {
+            let et = (**et).clone();
+            match method.as_str() {
+                "contains" | "remove" => {
+                    for a in expr.expr_items() {
+                        let av = self.check_expr(a, env, allowed, true);
+                        self.unify(&cur, av.ty, et.clone(), a.span);
+                    }
+                    return ValInfo::of_taint(T_BOOL, "arc", &taint);
+                }
+                "insert" => {
+                    for a in expr.expr_items() {
+                        let av = self.check_expr(a, env, allowed, true);
+                        self.unify(&cur, av.ty, et.clone(), a.span);
+                    }
+                    return ValInfo::of_taint(T_BOOL, "arc", &taint);
+                }
+                "keys" => {
+                    for a in expr.expr_items() {
+                        self.check_expr(a, env, allowed, true);
+                    }
+                    return ValInfo::of_taint(Ty::List(Box::new(et)), "arc", &taint);
+                }
+                _ => {}
+            }
+        }
+        if let Ty::Result(ok_t, _err_t) = &ot {
+            let ok_t = (**ok_t).clone();
+            match method.as_str() {
+                "is_ok" | "is_err" => {
+                    for a in expr.expr_items() {
+                        self.check_expr(a, env, allowed, true);
+                    }
+                    return ValInfo::of_taint(T_BOOL, "arc", &taint);
+                }
+                "unwrap_or" => {
+                    for a in expr.expr_items() {
+                        let av = self.check_expr(a, env, allowed, true);
+                        self.unify(&cur, av.ty.clone(), ok_t.clone(), a.span);
+                    }
+                    return ValInfo::of_taint(ok_t, "arc", &taint);
+                }
+                _ => {}
             }
         }
         if let Ty::Mutex(elem, level) = &ot {
