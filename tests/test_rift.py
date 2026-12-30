@@ -2414,6 +2414,55 @@ fn sdiv(a: i64, b: i64) -> i64:
         self.assertEqual(ovf[0]["counterexample"],
                          {"a": -9223372036854775808, "b": -1})
 
+    def test_bv_signed_overflow_not_e232(self):
+        # Regression: the signed bv overflow goal compared a 64-bit
+        # extract against a 128-bit sign_extend (ill-sorted SMT-LIB),
+        # which parse-failed into E232 for every signed +/-/*.
+        _solver_or_skip(self)
+        guarded = _prove_entry("""\
+@verify(bv)
+fn neg(x: i64) -> i64:
+  req x <= 0
+  req x != -9223372036854775807 - 1
+  ens res >= 0
+  ret 0 - x
+""", "::neg")
+        self.assertEqual(guarded["status"], "proved", guarded["detail"])
+        exposed = _prove_entry("""\
+@verify(bv)
+fn neg(x: i64) -> i64:
+  req x <= 0
+  ens res >= 0
+  ret 0 - x
+""", "::neg")
+        self.assertEqual(exposed["status"], "refuted")
+        ovf = [o for o in exposed["detail"] if o["kind"] == "overflow"][0]
+        self.assertEqual(ovf["status"], "refuted")
+        self.assertEqual(ovf["counterexample"]["x"], -9223372036854775808)
+
+    def test_bv_signed_add_mul_overflow_refuted(self):
+        _solver_or_skip(self)
+        add = _prove_entry("""\
+@verify(bv)
+fn dbl(x: i64) -> i64:
+  req x >= 0
+  ens res >= 0
+  ret x + x
+""", "::dbl")
+        ovf = [o for o in add["detail"] if o["kind"] == "overflow"][0]
+        self.assertEqual(ovf["status"], "refuted")
+        self.assertEqual(ovf["counterexample"]["x"], 4611686018427387904)
+        mul = _prove_entry("""\
+@verify(bv)
+fn dbl2(x: i64) -> i64:
+  req x >= 0
+  ens res >= 0
+  ret x * 2
+""", "::dbl2")
+        ovf = [o for o in mul["detail"] if o["kind"] == "overflow"][0]
+        self.assertEqual(ovf["status"], "refuted")
+        self.assertEqual(ovf["counterexample"]["x"], 4611686018427387904)
+
     def test_old_len_and_pop_axioms_proved(self):
         _solver_or_skip(self)
         e = _prove_entry("""\
