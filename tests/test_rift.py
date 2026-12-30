@@ -2960,6 +2960,40 @@ fn havoc2(xs: [i64]) -> u64:
 """, "::havoc2")
         self.assertEqual(havoc["status"], "refuted")
 
+    def test_summary_old_len_binds_pre_havoc_post_len_fresh(self):
+        _solver_or_skip(self)
+        # grow2's ens mentions BOTH old(xs).len() (pre-call) and
+        # xs.len() (post-call, after the callee pushed). old() must
+        # bind to the pre-call length while ens xs.len() sees a
+        # fresh post-call symbol aliased into the caller state --
+        # binding xs.len() to the pre-call length instead would
+        # turn the true ens into the false assumption
+        # L == L + 1 and prove anything (baduse below).
+        src = """\
+fn grow2(xs: [i64]) -> u64:
+  ens res == old(xs).len() + 1
+  ens xs.len() == old(xs).len() + 1
+  mut ys = xs
+  ys.push(1)
+  ret ys.len()
+
+@verify
+fn usegrow(xs: [i64]) -> u64:
+  ens res == xs.len()
+  let r = grow2(xs)
+  ret r
+
+@verify
+fn baduse(xs: [i64]) -> u64:
+  ens res == 777
+  let r = grow2(xs)
+  ret r
+"""
+        good = _prove_entry(src, "::usegrow")
+        self.assertEqual(good["status"], "proved", good["detail"])
+        bad = _prove_entry(src, "::baduse")
+        self.assertEqual(bad["status"], "refuted")
+
     def test_branch_local_assumptions_are_guarded(self):
         _solver_or_skip(self)
         ok = _prove_entry(self.CLAMP + """

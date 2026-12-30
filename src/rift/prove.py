@@ -730,6 +730,22 @@ class _SymExec:
                 cst.group_of[pname] = self.new_group(cst, val)
             else:
                 cst.scalar[pname] = val
+        # One fresh post-call length symbol per collection param.
+        # ens translation must see post-call xs.len() as THIS (the
+        # callee may have mutated xs) while old(xs) still binds to
+        # the pre-call argument SMT above; at apply time the same
+        # symbol becomes the caller's havoced group length for var
+        # arguments, so ens facts about post-call xs.len() connect.
+        # (Binding ens xs.len() to the pre-call length instead would
+        # turn a true ens like xs.len() == old(xs).len() + 1 into a
+        # false assumption and prove anything.)
+        new_asserts = []
+        havoc_lens = {}
+        for pname, (pc, _val, _ae) in zip(pnames, bindings):
+            if pc[0] == "len":
+                h = self.fresh("havoclen")
+                havoc_lens[pname] = h
+                new_asserts.append(f"(>= {h} 0)")
         # callee req clauses -> call-site obligations (translated now,
         # recorded at apply time; unmodelled req -> type-only summary)
         req_goals = []
@@ -749,7 +765,6 @@ class _SymExec:
             finally:
                 self._obl_on = saved
         # fresh result + return-type invariants
-        new_asserts = []
         res_tuple = None
         res_len = None
         if ret_cls == ("len",):
@@ -769,6 +784,10 @@ class _SymExec:
         # assumes is always sound)
         if decl is not None and req_ok and decl.enss:
             est = cst.copy()
+            for pname, h in havoc_lens.items():
+                gid = est.group_of.get(pname)
+                if gid is not None:
+                    est.group_len[gid] = h
             if res_tuple is not None:
                 est.scalar["res"] = res_tuple
             if res_len is not None:
@@ -807,15 +826,14 @@ class _SymExec:
                             f"or fix the argument (see {qname})"},
                     asserts=list(st.asserts))
         st.asserts.extend(new_asserts)
-        # havoc only mutable/aliased (collection) var arguments;
-        # immutable scalar arguments keep their caller facts
-        for (pc, _val, argexpr) in bindings:
+        # havoc only mutable/aliased (collection) var arguments,
+        # reusing the ens-side post-call symbols; immutable scalar
+        # arguments keep their caller facts
+        for pname, (pc, _val, argexpr) in zip(pnames, bindings):
             if pc[0] == "len" and argexpr.kind == "var":
                 gid = st.group_of.get(argexpr.value)
                 if gid is not None:
-                    havoc = self.fresh("havoclen")
-                    st.asserts.append(f"(>= {havoc} 0)")
-                    st.group_len[gid] = havoc
+                    st.group_len[gid] = havoc_lens[pname]
                     st.group_ver[gid] = st.group_ver.get(gid, 0) + 1
         return res_len if want_len else res_tuple
 

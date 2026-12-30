@@ -1036,7 +1036,9 @@ impl<'a> SymExec<'a> {
             Scalar(Scalar),
         }
         let mut bindings: Vec<ArgVal> = Vec::new();
-        let mut havoc_vars: Vec<String> = Vec::new();
+        // (caller var name, param index) for collection var args:
+        // havoced at apply time with the ens-side post-call symbol
+        let mut havoc_vars: Vec<(String, usize)> = Vec::new();
         for (pc, argexpr) in param_cls.iter().zip(args.iter()) {
             let v = match *pc {
                 "len" => ArgVal::Len(self.tx_len(argexpr, st, path)?),
@@ -1056,7 +1058,10 @@ impl<'a> SymExec<'a> {
                 }
             };
             if *pc == "len" && argexpr.kind == "var" {
-                havoc_vars.push(argexpr.value.as_str().unwrap_or("").to_string());
+                havoc_vars.push((
+                    argexpr.value.as_str().unwrap_or("").to_string(),
+                    bindings.len(),
+                ));
             }
             bindings.push(v);
         }
@@ -1077,6 +1082,27 @@ impl<'a> SymExec<'a> {
                 ArgVal::Scalar(sc) => {
                     cst.scalar.insert(pname.clone(), sc.clone());
                 }
+            }
+        }
+        // One fresh post-call length symbol per collection param.
+        // ens translation must see post-call xs.len() as THIS (the
+        // callee may have mutated xs) while old(xs) still binds to
+        // the pre-call argument SMT above; at apply time the same
+        // symbol becomes the caller's havoced group length for var
+        // arguments, so ens facts about post-call xs.len() connect.
+        // (Binding ens xs.len() to the pre-call length instead would
+        // turn a true ens like xs.len() == old(xs).len() + 1 into a
+        // false assumption and prove anything.)
+        let mut new_asserts: Vec<String> = Vec::new();
+        let mut havoc_lens: Vec<Option<String>> = Vec::new();
+        for val in bindings.iter() {
+            match val {
+                ArgVal::Len(_) => {
+                    let h = self.fresh("havoclen", None);
+                    new_asserts.push(format!("(>= {} 0)", h));
+                    havoc_lens.push(Some(h));
+                }
+                ArgVal::Scalar(_) => havoc_lens.push(None),
             }
         }
         // callee req clauses -> call-site obligations (translated
@@ -1103,7 +1129,6 @@ impl<'a> SymExec<'a> {
             }
         }
         // fresh result + return-type invariants
-        let mut new_asserts: Vec<String> = Vec::new();
         let mut res_scalar: Option<Scalar> = None;
         let mut res_len: Option<String> = None;
         if ret_cls == "len" {
@@ -1129,6 +1154,13 @@ impl<'a> SymExec<'a> {
         if let Some(d) = &sig.decl {
             if req_ok && !d.enss.is_empty() {
                 let mut est = cst.clone();
+                for (pname, h) in pnames.iter().zip(havoc_lens.iter()) {
+                    if let Some(h) = h {
+                        if let Some(gid) = est.group_of.get(pname).cloned() {
+                            est.group_len.insert(gid, h.clone());
+                        }
+                    }
+                }
                 if let Some(sc) = &res_scalar {
                     est.scalar.insert("res".to_string(), sc.clone());
                 }
@@ -1186,13 +1218,14 @@ impl<'a> SymExec<'a> {
             }
         }
         st.asserts.extend(new_asserts);
-        // havoc only mutable/aliased (collection) var arguments;
-        // immutable scalar arguments keep their caller facts
-        for vname in &havoc_vars {
+        // havoc only mutable/aliased (collection) var arguments,
+        // reusing the ens-side post-call symbols; immutable scalar
+        // arguments keep their caller facts
+        for (vname, idx) in &havoc_vars {
             if let Some(gid) = st.group_of.get(vname).cloned() {
-                let havoc = self.fresh("havoclen", None);
-                st.asserts.push(format!("(>= {} 0)", havoc));
-                st.group_len.insert(gid.clone(), havoc);
+                if let Some(Some(h)) = havoc_lens.get(*idx) {
+                    st.group_len.insert(gid.clone(), h.clone());
+                }
                 let v = st.group_ver.get(&gid).copied().unwrap_or(0);
                 st.group_ver.insert(gid, v + 1);
             }
