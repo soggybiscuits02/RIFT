@@ -104,6 +104,9 @@ impl<'a> CGen<'a> {
             RUNTIME_C.replace(THREAD_GLOBALS, PLAIN_GLOBALS)
         };
         let mut out: Vec<String> = vec![runtime];
+        // Scalar analysis first: it also decides the unboxed-list
+        // runtime gate below.
+        self.compute_scalar();
         // v0.5 battery C sections (feature-gated; absent for
         // battery-free programs, keeping v0.4 C byte-identical).
         if self.uses_proc {
@@ -116,8 +119,10 @@ impl<'a> CGen<'a> {
         if self.uses_db {
             out.push(crate::runtime::RUNTIME_DB_C.to_string());
         }
+        if self.uses_ul {
+            out.push(crate::runtime::RUNTIME_UL_C.to_string());
+        }
         out.push(self.structs_c.clone());
-        self.compute_scalar();
         let caps_map: HashMap<String, Vec<String>> = {
             let mut caps: HashMap<String, Vec<String>> = HashMap::new();
             for (_q, fn_) in self.fns.iter() {

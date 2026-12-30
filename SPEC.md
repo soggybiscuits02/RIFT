@@ -558,11 +558,12 @@ backend and asserts byte-identical stdout and trap lines.
 
 ## 11. v0.5 addendum (Rust binary only)
 
-The Rust binary is `0.5.0`; `src/rift/` (Python) is frozen at v0.4
+The Rust binary is `0.5.1`; `src/rift/` (Python) is frozen at v0.4
 and `CACHE_VERSION` stays `rir-v12` on both engines (the v0.4 RIR
 is a strict subset; battery programs emit feature-gated C sections
 and battery-free programs' C stays byte-identical to the Python
-emitter). Everything in §§1–10 applies unchanged except:
+emitter — except programs engaging the unboxed-list scalar path
+below). Everything in §§1–10 applies unchanged except:
 
 - **`std/regex`** (pure; no effects): `is_match(pat, subj) -> bool`,
   `find(pat, subj) -> Match?`, `find_all(pat, subj) -> [Match]`,
@@ -618,3 +619,22 @@ emitter). Everything in §§1–10 applies unchanged except:
   `rift_tx`; `dry_run` plans + verifies without writing) and rolls
   back writing nothing on failure; the CLI writes then re-checks
   from disk and restores originals on any diagnostic.
+- **Unboxed `~[T]` native codegen** (Rust cgen only; behavior
+  identical on every backend): when a scalar-path function (the
+  scalar fast path: scalar params/return) takes `~[T]` params or
+  declares `[i64|u64|f64|u8]` / `~[i64|u64|f64|u8]` locals, native
+  code lowers the list to a flat `(elems, len, cap)` C array
+  instead of boxed `Val`s — `indexget`/`indexset`/`len`/`push`/
+  `slice`/`range`/for-iteration become raw pointer ops, so
+  1M-element loops run at hand-written-C speed (`bench/vec_ul_sum.rf`:
+  native 4.4 ms vs 531 ms boxed; `bench/RESULTS.md`). The `Val*`
+  adapter converts at the boundary and copies back mutations
+  (push/indexset) a callee makes to `~[T]` params, preserving
+  caller-visible mutation semantics (two aliased mutable params
+  to one call: last copy-back wins — pathological, documented).
+  Limits: heap `[T]` params stay boxed; list concatenation, `u8`
+  arithmetic, `len` returned as `u64`, closures/captures, and
+  non-scalar elements stay on the boxed path; `req`/`ens` fns
+  never take the scalar path (pre-existing). Feature-gated UL
+  runtime section; `CGEN_EPOCH` bumped `cg1` -> `cg2`.
+  Interpreter semantics unchanged.

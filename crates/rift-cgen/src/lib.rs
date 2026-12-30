@@ -144,6 +144,9 @@ pub struct CGen<'a> {
     pub uses_proc: bool,
     pub uses_regex: bool,
     pub uses_db: bool,
+    /// Set by `compute_scalar` when any scalar-path fn uses an
+    /// unboxed `~[T]` list kind — gates `RUNTIME_UL_C`.
+    pub uses_ul: bool,
     /// Baked `!Proc` grant for native binaries: None = deny,
     /// Some([]) = allow all, Some(list) = binary allowlist.
     pub proc_allow: Option<Vec<String>>,
@@ -179,6 +182,7 @@ impl<'a> CGen<'a> {
             uses_proc: false,
             uses_regex: false,
             uses_db: false,
+            uses_ul: false,
             proc_allow: None,
         };
         let (up, ur, ud) = scan_v05_features(fns);
@@ -345,7 +349,7 @@ pub fn native_cache_dir() -> Option<std::path::PathBuf> {
 /// The frozen Python engine keeps the pre-epoch key format, so
 /// after an epoch bump the engines no longer share `.o` filenames
 /// (one recompile per C body per engine; results identical).
-pub const CGEN_EPOCH: &str = "cg1";
+pub const CGEN_EPOCH: &str = "cg2";
 
 fn native_cache_key(
     csrc: &str,

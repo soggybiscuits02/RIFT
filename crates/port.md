@@ -118,11 +118,16 @@ cargo test -p rift-core                       # one crate
    than Python's checker (lock-guarded code — e.g. the updated
    `examples/par.rf` — is accepted by both), and the extended
    dialect reflexes only fire on parse failure, so canonical
-   programs are never rewritten on either engine; native
-   object-cache keys (Rust mixes `CGEN_EPOCH` into `compile_c`'s
-   `.o` key and the `run --native` binary tag — the frozen Python
-   key has no epoch, so crossing engines recompiles once per C
-   body; results identical).
+   programs are never rewritten on either engine; Rust cgen
+   unboxed `~[T]` scalar path (flat `(elems, len, cap)` storage in
+   scalar-path fns; emitted C differs from the Python emitter
+   only for programs engaging it — feature-gated UL runtime
+   section, behavior identical, adapter copy-back preserves
+   mutation visibility; see SPEC.md sec.11); native
+   object-cache keys (Rust mixes `CGEN_EPOCH` — currently `cg2` —
+   into `compile_c`'s `.o` key and the `run --native` binary tag
+   — the frozen Python key has no epoch, so crossing engines
+   recompiles once per C body; results identical).
 
 ## Version bumps (checklist)
 

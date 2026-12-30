@@ -5,8 +5,9 @@
 
 use std::collections::{HashMap, HashSet};
 
+use rift_core::ast::{CasePayload, Stmt, TyArg};
 use rift_core::json::{py_float_repr, Json};
-use rift_core::types::Ty;
+use rift_core::types::{FnSig, Ty};
 use rift_rir::RirFn;
 
 use crate::{c_str, ig, ii, ii_opt, term_get, term_kind, CGen};
@@ -18,6 +19,11 @@ pub fn scalar_ctype(kind: &str) -> &'static str {
         "u64" => "uint64_t",
         "f64" => "double",
         "bool" => "int",
+        "u8" => "uint8_t",
+        "ul_i64" => "UL_i64 *",
+        "ul_u64" => "UL_u64 *",
+        "ul_f64" => "UL_f64 *",
+        "ul_u8" => "UL_u8 *",
         _ => "int64_t",
     }
 }
@@ -70,6 +76,159 @@ pub fn scalar_sig_type(ty: &Ty) -> Option<&'static str> {
         Ty::Float(64) => Some("f64"),
         Ty::Bool => Some("bool"),
         _ => None,
+    }
+}
+
+/// Unboxed-list element kind for a scalar `Ty` (i64/u64/f64/u8).
+pub fn ul_elem_kind_of_ty(ty: &Ty) -> Option<&'static str> {
+    match ty {
+        Ty::Int(true, 64) => Some("i64"),
+        Ty::Int(false, 64) => Some("u64"),
+        Ty::Float(64) => Some("f64"),
+        Ty::Int(false, 8) => Some("u8"),
+        _ => None,
+    }
+}
+
+pub fn ul_kind_of_elem(ek: &str) -> Option<&'static str> {
+    match ek {
+        "i64" => Some("ul_i64"),
+        "u64" => Some("ul_u64"),
+        "f64" => Some("ul_f64"),
+        "u8" => Some("ul_u8"),
+        _ => None,
+    }
+}
+
+pub fn ul_kind_of_name(name: &str) -> Option<&'static str> {
+    ul_kind_of_elem(name)
+}
+
+/// Elem kind ("i64"...) of an unboxed-list kind ("ul_i64"...).
+pub fn ul_elem(ulk: &'static str) -> &'static str {
+    match ulk {
+        "ul_i64" => "i64",
+        "ul_u64" => "u64",
+        "ul_f64" => "f64",
+        "ul_u8" => "u8",
+        _ => "i64",
+    }
+}
+
+pub fn is_ul_kind(k: &str) -> bool {
+    k.starts_with("ul_")
+}
+
+/// Unboxed-list kind for a param: `~[T]` (own "~") with scalar elem
+/// T. Heap `[T]` params stay boxed — their mutations are visible
+/// through the shared Val list and cannot be reproduced by a
+/// by-value unboxed copy without tracking every alias.
+pub fn ul_sig_kind(p: &(String, Ty, String, bool)) -> Option<&'static str> {
+    if p.2 != "~" {
+        return None;
+    }
+    match &p.1 {
+        Ty::List(e) => ul_elem_kind_of_ty(e).and_then(ul_kind_of_elem),
+        _ => None,
+    }
+}
+
+/// Scalar-path signature kind for a param: plain scalar or unboxed list.
+pub fn sig_kind(p: &(String, Ty, String, bool)) -> Option<&'static str> {
+    scalar_sig_type(&p.1).or_else(|| ul_sig_kind(p))
+}
+
+/// Like `sig_kind`, but recovers the `~` of the `xs: ~[i64]`
+/// spelling from the decl: `FnSig` own only mirrors `Param.own`
+/// (the `~xs:` spelling), while the type-position `~` lives on
+/// the decl param's `TyRef`.
+pub fn param_sig_kind(
+    sig: &FnSig,
+    idx: usize,
+    p: &(String, Ty, String, bool),
+) -> Option<&'static str> {
+    if let Some(k) = sig_kind(p) {
+        return Some(k);
+    }
+    let decl = sig.decl.as_ref()?;
+    let dp = decl.params.get(idx)?;
+    let own_ok = if !dp.own.is_empty() {
+        dp.own == "~"
+    } else {
+        dp.ty.as_ref().map(|t| t.own == "~").unwrap_or(false)
+    };
+    if !own_ok {
+        return None;
+    }
+    match &p.1 {
+        Ty::List(e) => ul_elem_kind_of_ty(e).and_then(ul_kind_of_elem),
+        _ => None,
+    }
+}
+
+pub fn ul_const_fits(cv: &Json, ek: &str) -> bool {
+    match ek {
+        "i64" => matches!(cv, Json::Int(i) if sc_fits(*i, "i64")),
+        "u64" => matches!(cv, Json::Int(i) if sc_fits(*i, "u64")),
+        "f64" => matches!(cv, Json::Int(_) | Json::Float(_)),
+        "u8" => matches!(cv, Json::Int(i) if *i >= 0 && *i <= 255),
+        _ => false,
+    }
+}
+
+/// Can register type `t` feed an unboxed list of elem kind `ek`?
+pub fn ul_elem_ok(t: &RegType, ek: &str) -> bool {
+    match t {
+        RegType::Kind(k) => *k == ek,
+        RegType::Const(cv) => ul_const_fits(cv, ek),
+    }
+}
+
+/// Index/length register: i64/u64/u8 kind or an int const.
+pub fn int_reg_ok(t: &RegType) -> bool {
+    match t {
+        RegType::Kind(k) => matches!(*k, "i64" | "u64" | "u8"),
+        RegType::Const(cv) => matches!(cv, Json::Int(_)),
+    }
+}
+
+/// Collect `name -> ul kind` seeds from `let` annotations with
+/// list-of-scalar types (`x: [i64]`, `x: ~[i64]`). Seeding is only
+/// a hint: the scalar analysis still validates every store/use, so
+/// a wrong seed can only miss the fast path, never miscompile.
+/// Conflicting annotations for one name drop the seed.
+pub fn collect_let_seeds(
+    stmts: &[Stmt],
+    map: &mut HashMap<String, &'static str>,
+    bad: &mut HashSet<String>,
+) {
+    for s in stmts {
+        if s.kind == "let" {
+            if let Some(ty) = &s.ty {
+                if ty.name == "list" {
+                    if let Some(TyArg::Ref(inner)) = ty.args.first() {
+                        if let Some(ulk) = ul_kind_of_name(&inner.name) {
+                            match map.get(&s.name) {
+                                Some(&e) if e == ulk => {}
+                                Some(_) => {
+                                    bad.insert(s.name.clone());
+                                }
+                                None => {
+                                    map.insert(s.name.clone(), ulk);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        collect_let_seeds(&s.then, map, bad);
+        collect_let_seeds(&s.els, map, bad);
+        for c in &s.cases {
+            if let CasePayload::Block(b) = &c.payload {
+                collect_let_seeds(b, map, bad);
+            }
+        }
     }
 }
 
@@ -213,6 +372,10 @@ pub fn sc_unbox(v: &str, kind: &str) -> String {
         "i64" => format!("(int64_t){}->i", v),
         "u64" => format!("(uint64_t){}->i", v),
         "f64" => format!("({}->tag == T_FLOAT ? {}->f : (double){}->i)", v, v, v),
+        "ul_i64" => format!("ul_from_val_i64({})", v),
+        "ul_u64" => format!("ul_from_val_u64({})", v),
+        "ul_f64" => format!("ul_from_val_f64({})", v),
+        "ul_u8" => format!("ul_from_val_u8({})", v),
         _ => format!("({}->i != 0)", v),
     }
 }
@@ -231,6 +394,8 @@ pub fn sc_box(v: &str, kind: &str) -> String {
 pub fn sc_zero(kind: &str) -> &'static str {
     if kind == "f64" {
         "0.0"
+    } else if kind.starts_with("ul_") {
+        "NULL"
     } else {
         "0"
     }
@@ -241,6 +406,9 @@ pub struct ScalarMeta {
     pub ret: &'static str,
     pub regtypes: HashMap<i64, RegType>,
     pub slottypes: HashMap<String, &'static str>,
+    /// Per-param: does this fn mutate the (unboxed-list) param?
+    /// Drives copy-back in the Val* adapter. False for scalars.
+    pub mutates: Vec<bool>,
 }
 
 impl<'a> CGen<'a> {
@@ -257,13 +425,22 @@ impl<'a> CGen<'a> {
             if scalar_sig_type(&sig.ret).is_none() {
                 continue;
             }
-            if sig.params.iter().any(|p| scalar_sig_type(&p.1).is_none()) {
+            if sig
+                .params
+                .iter()
+                .enumerate()
+                .any(|(i, p)| param_sig_kind(sig, i, p).is_none())
+            {
                 continue;
             }
             eligible.insert(qname.clone());
         }
         let mut metas: HashMap<String, ScalarMeta> = HashMap::new();
         loop {
+            let prev_mut: HashMap<String, Vec<bool>> = metas
+                .iter()
+                .map(|(q, m)| (q.clone(), m.mutates.clone()))
+                .collect();
             let mut changed = false;
             let mut order: Vec<String> = eligible.iter().cloned().collect();
             order.sort();
@@ -271,7 +448,7 @@ impl<'a> CGen<'a> {
                 if !eligible.contains(&qname) {
                     continue;
                 }
-                match self.scalar_check(&qname, &eligible) {
+                match self.scalar_check(&qname, &eligible, &metas) {
                     None => {
                         eligible.remove(&qname);
                         metas.remove(&qname);
@@ -282,14 +459,31 @@ impl<'a> CGen<'a> {
                     }
                 }
             }
-            if !changed {
+            let cur_mut: HashMap<String, Vec<bool>> = metas
+                .iter()
+                .map(|(q, m)| (q.clone(), m.mutates.clone()))
+                .collect();
+            if !changed && cur_mut == prev_mut {
                 break;
             }
         }
+        self.uses_ul = metas.values().any(|m| {
+            m.params.iter().any(|k| is_ul_kind(k))
+                || m.slottypes.values().any(|k| is_ul_kind(k))
+                || m
+                    .regtypes
+                    .values()
+                    .any(|t| matches!(t, RegType::Kind(k) if is_ul_kind(k)))
+        });
         self.scalar = metas;
     }
 
-    fn scalar_check(&self, qname: &str, eligible: &HashSet<String>) -> Option<ScalarMeta> {
+    fn scalar_check(
+        &self,
+        qname: &str,
+        eligible: &HashSet<String>,
+        metas: &HashMap<String, ScalarMeta>,
+    ) -> Option<ScalarMeta> {
         let sig = self.prog.fns.get(qname)?;
         let fn_ = self.fn_get(qname)?;
         if fn_.extern_sym.is_some() {
@@ -301,8 +495,8 @@ impl<'a> CGen<'a> {
             }
         }
         let mut pk: Vec<&'static str> = Vec::new();
-        for p in &sig.params {
-            pk.push(scalar_sig_type(&p.1)?);
+        for (i, p) in sig.params.iter().enumerate() {
+            pk.push(param_sig_kind(sig, i, p)?);
         }
         let rk = scalar_sig_type(&sig.ret)?;
         let param_slots = &fn_.param_slots;
@@ -313,6 +507,36 @@ impl<'a> CGen<'a> {
         for (s, k) in param_slots.iter().zip(pk.iter()) {
             slottypes.insert(s.clone(), k);
         }
+        // Seed local slots from `let x: [T]` / `x: ~[T]` annotations
+        // (slot names are `x#<n>`; the analysis still validates).
+        if let Some(decl) = &sig.decl {
+            let mut seedmap: HashMap<String, &'static str> = HashMap::new();
+            let mut seed_bad: HashSet<String> = HashSet::new();
+            collect_let_seeds(&decl.body, &mut seedmap, &mut seed_bad);
+            for slot in &fn_.slots {
+                let name = slot.split('#').next().unwrap_or("");
+                if seed_bad.contains(name) {
+                    continue;
+                }
+                if let Some(k) = seedmap.get(name) {
+                    slottypes.entry(slot.clone()).or_insert(*k);
+                }
+            }
+        }
+        // Param-taint for adapter copy-back: param i's taint bit
+        // flows through loads/stores/calls; push/indexset on a
+        // tainted reg marks that param mutated.
+        let np = pk.len();
+        let mut reg_taint: HashMap<i64, Vec<bool>> = HashMap::new();
+        let mut slot_taint: HashMap<String, Vec<bool>> = HashMap::new();
+        for (i, s) in param_slots.iter().enumerate() {
+            let mut v = vec![false; np];
+            if i < np {
+                v[i] = true;
+            }
+            slot_taint.insert(s.clone(), v);
+        }
+        let mut mutates = vec![false; np];
         let mut regtypes: HashMap<i64, RegType> = HashMap::new();
 
         fn set_reg(regtypes: &mut HashMap<i64, RegType>, r: Option<i64>, t: RegType) -> bool {
@@ -379,6 +603,9 @@ impl<'a> CGen<'a> {
                         };
                         let t = RegType::Kind(st);
                         let r = ii_opt(inst, "dst");
+                        if let (Some(rv), Some(tt)) = (r, slot_taint.get(&slot).cloned()) {
+                            reg_taint.insert(rv, tt);
+                        }
                         if reg_conflict(&regtypes, r, &t) {
                             return None;
                         }
@@ -388,13 +615,36 @@ impl<'a> CGen<'a> {
                     }
                     "store" => {
                         let src = ii_opt(inst, "src");
-                        let st = match src.and_then(|s| regtypes.get(&s)) {
-                            Some(x) => x.clone(),
-                            None => continue,
-                        };
                         let slot = match ig(inst, "slot") {
                             Some(Json::Str(s)) => s.clone(),
                             _ => String::new(),
+                        };
+                        if let Some(srcreg) = src {
+                            if let Some(t) = reg_taint.get(&srcreg).cloned() {
+                                let e = slot_taint
+                                    .entry(slot.clone())
+                                    .or_insert_with(|| vec![false; np]);
+                                for (i, bit) in t.iter().enumerate() {
+                                    if *bit && i < e.len() {
+                                        e[i] = true;
+                                    }
+                                }
+                            }
+                        }
+                        let st = match src.and_then(|s| regtypes.get(&s)) {
+                            Some(x) => x.clone(),
+                            None => {
+                                // Empty list literal (`alloc`) stored
+                                // into a seeded ul slot: type reg from slot.
+                                if let Some(sk) = slottypes.get(&slot).cloned() {
+                                    if is_ul_kind(sk)
+                                        && set_reg(&mut regtypes, src, RegType::Kind(sk))
+                                    {
+                                        changed = true;
+                                    }
+                                }
+                                continue;
+                            }
                         };
                         let cur = slottypes.get(&slot).cloned();
                         match st {
@@ -437,6 +687,11 @@ impl<'a> CGen<'a> {
                             (Some(x), Some(y)) => (x, y),
                             _ => continue,
                         };
+                        if matches!(&ta, RegType::Kind(k) if is_ul_kind(k))
+                            || matches!(&tb, RegType::Kind(k) if is_ul_kind(k))
+                        {
+                            return None;
+                        }
                         let bop = match ig(inst, "bin") {
                             Some(Json::Str(s)) => s.clone(),
                             _ => String::new(),
@@ -530,8 +785,8 @@ impl<'a> CGen<'a> {
                             None => return None,
                         };
                         let mut cpk: Vec<&'static str> = Vec::new();
-                        for p in &csig.params {
-                            match scalar_sig_type(&p.1) {
+                        for (i, p) in csig.params.iter().enumerate() {
+                            match param_sig_kind(&csig, i, p) {
                                 Some(k) => cpk.push(k),
                                 None => return None,
                             }
@@ -570,7 +825,321 @@ impl<'a> CGen<'a> {
                         if !ready {
                             continue;
                         }
+                        // Taint: passing a param-derived ul to a callee
+                        // that mutates that param mutates ours too.
+                        // Unknown (not-yet-analysed) callee: assume it
+                        // mutates (the fixpoint refines this).
+                        let cmut: Vec<bool> = match metas.get(&callee) {
+                            Some(cm) => cm.mutates.clone(),
+                            None => vec![true; cpk.len()],
+                        };
+                        for (j, av) in args.iter().enumerate() {
+                            if j < cmut.len() && cmut[j] {
+                                if let Some(ar) = av.as_int().map(|v| v as i64) {
+                                    if let Some(t) = reg_taint.get(&ar).cloned() {
+                                        for (i, bit) in t.iter().enumerate() {
+                                            if *bit && i < mutates.len() {
+                                                mutates[i] = true;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         let rt = RegType::Kind(crk);
+                        let r = ii_opt(inst, "dst");
+                        if reg_conflict(&regtypes, r, &rt) {
+                            return None;
+                        }
+                        if set_reg(&mut regtypes, r, rt) {
+                            changed = true;
+                        }
+                    }
+                    "alloc" => {
+                        // Typing arrives via `listlit` (same dst reg) or
+                        // the store-seed rule (empty literal).
+                    }
+                    "listlit" => {
+                        let elems = crate::iarr(inst, "elems");
+                        let mut ek: Option<&'static str> = None;
+                        let mut saw_float = false;
+                        let mut saw_big = false;
+                        let mut ready = true;
+                        for e in elems {
+                            let er = e.as_int().map(|v| v as i64);
+                            let t = match er.and_then(|r| regtypes.get(&r)).cloned() {
+                                Some(t) => t,
+                                None => {
+                                    ready = false;
+                                    break;
+                                }
+                            };
+                            match t {
+                                RegType::Kind(k) => {
+                                    if is_ul_kind(k) || k == "bool" {
+                                        return None;
+                                    }
+                                    match ek {
+                                        None => ek = Some(k),
+                                        Some(e0) => {
+                                            if e0 != k {
+                                                return None;
+                                            }
+                                        }
+                                    }
+                                }
+                                RegType::Const(cv) => {
+                                    match &cv {
+                                        Json::Float(_) => saw_float = true,
+                                        Json::Int(i) => {
+                                            if !sc_fits(*i, "i64") {
+                                                saw_big = true;
+                                            }
+                                        }
+                                        _ => return None,
+                                    }
+                                    if let Some(e0) = ek {
+                                        if !ul_const_fits(&cv, e0) {
+                                            return None;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if !ready {
+                            continue;
+                        }
+                        let ek = match ek {
+                            Some(k) => k,
+                            None => {
+                                if elems.is_empty() {
+                                    continue;
+                                }
+                                if saw_float {
+                                    "f64"
+                                } else if saw_big {
+                                    "u64"
+                                } else {
+                                    "i64"
+                                }
+                            }
+                        };
+                        let ulk = match ul_kind_of_elem(ek) {
+                            Some(u) => u,
+                            None => return None,
+                        };
+                        let rt = RegType::Kind(ulk);
+                        let r = ii_opt(inst, "dst");
+                        if reg_conflict(&regtypes, r, &rt) {
+                            return None;
+                        }
+                        if set_reg(&mut regtypes, r, rt) {
+                            changed = true;
+                        }
+                    }
+                    "indexget" => {
+                        let arr = ii_opt(inst, "arr");
+                        let at = match arr.and_then(|r| regtypes.get(&r)).cloned() {
+                            Some(t) => t,
+                            None => continue,
+                        };
+                        let ak = match &at {
+                            RegType::Kind(k) if is_ul_kind(k) => *k,
+                            _ => return None,
+                        };
+                        let it = match ii_opt(inst, "idx")
+                            .and_then(|r| regtypes.get(&r))
+                            .cloned()
+                        {
+                            Some(t) => t,
+                            None => continue,
+                        };
+                        if !int_reg_ok(&it) {
+                            return None;
+                        }
+                        let rt = RegType::Kind(ul_elem(ak));
+                        let r = ii_opt(inst, "dst");
+                        if reg_conflict(&regtypes, r, &rt) {
+                            return None;
+                        }
+                        if set_reg(&mut regtypes, r, rt) {
+                            changed = true;
+                        }
+                    }
+                    "indexset" => {
+                        let arr = ii_opt(inst, "arr");
+                        let at = match arr.and_then(|r| regtypes.get(&r)).cloned() {
+                            Some(t) => t,
+                            None => continue,
+                        };
+                        let ak = match &at {
+                            RegType::Kind(k) if is_ul_kind(k) => *k,
+                            _ => return None,
+                        };
+                        let it = match ii_opt(inst, "idx")
+                            .and_then(|r| regtypes.get(&r))
+                            .cloned()
+                        {
+                            Some(t) => t,
+                            None => continue,
+                        };
+                        if !int_reg_ok(&it) {
+                            return None;
+                        }
+                        let vt = match ii_opt(inst, "val")
+                            .and_then(|r| regtypes.get(&r))
+                            .cloned()
+                        {
+                            Some(t) => t,
+                            None => continue,
+                        };
+                        if !ul_elem_ok(&vt, ul_elem(ak)) {
+                            return None;
+                        }
+                        if let Some(ar) = arr {
+                            if let Some(t) = reg_taint.get(&ar).cloned() {
+                                for (i, bit) in t.iter().enumerate() {
+                                    if *bit && i < mutates.len() {
+                                        mutates[i] = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    "len" => {
+                        let ot = match ii_opt(inst, "obj")
+                            .and_then(|r| regtypes.get(&r))
+                            .cloned()
+                        {
+                            Some(t) => t,
+                            None => continue,
+                        };
+                        match &ot {
+                            RegType::Kind(k) if is_ul_kind(k) => {}
+                            _ => return None,
+                        }
+                        let rt = RegType::Kind("i64");
+                        let r = ii_opt(inst, "dst");
+                        if reg_conflict(&regtypes, r, &rt) {
+                            return None;
+                        }
+                        if set_reg(&mut regtypes, r, rt) {
+                            changed = true;
+                        }
+                    }
+                    "method" => {
+                        let obj = ii_opt(inst, "obj");
+                        let ot = match obj.and_then(|r| regtypes.get(&r)).cloned() {
+                            Some(t) => t,
+                            None => continue,
+                        };
+                        let ak = match &ot {
+                            RegType::Kind(k) if is_ul_kind(k) => *k,
+                            _ => return None,
+                        };
+                        let mname = match ig(inst, "method") {
+                            Some(Json::Str(s)) => s.clone(),
+                            _ => return None,
+                        };
+                        let args = crate::iarr(inst, "args");
+                        match mname.as_str() {
+                            "len" => {
+                                if !args.is_empty() {
+                                    return None;
+                                }
+                                let rt = RegType::Kind("i64");
+                                let r = ii_opt(inst, "dst");
+                                if reg_conflict(&regtypes, r, &rt) {
+                                    return None;
+                                }
+                                if set_reg(&mut regtypes, r, rt) {
+                                    changed = true;
+                                }
+                            }
+                            "push" => {
+                                if args.len() != 1 {
+                                    return None;
+                                }
+                                let at = match args[0]
+                                    .as_int()
+                                    .map(|v| v as i64)
+                                    .and_then(|r| regtypes.get(&r))
+                                    .cloned()
+                                {
+                                    Some(t) => t,
+                                    None => continue,
+                                };
+                                if !ul_elem_ok(&at, ul_elem(ak)) {
+                                    return None;
+                                }
+                                if let Some(oregs) = obj {
+                                    if let Some(t) = reg_taint.get(&oregs).cloned() {
+                                        for (i, bit) in t.iter().enumerate() {
+                                            if *bit && i < mutates.len() {
+                                                mutates[i] = true;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            "slice" => {
+                                if args.len() != 2 {
+                                    return None;
+                                }
+                                let mut ready = true;
+                                for a in args {
+                                    let t = match a
+                                        .as_int()
+                                        .map(|v| v as i64)
+                                        .and_then(|r| regtypes.get(&r))
+                                        .cloned()
+                                    {
+                                        Some(t) => t,
+                                        None => {
+                                            ready = false;
+                                            break;
+                                        }
+                                    };
+                                    if !int_reg_ok(&t) {
+                                        return None;
+                                    }
+                                }
+                                if !ready {
+                                    continue;
+                                }
+                                let rt = RegType::Kind(ak);
+                                let r = ii_opt(inst, "dst");
+                                if reg_conflict(&regtypes, r, &rt) {
+                                    return None;
+                                }
+                                if set_reg(&mut regtypes, r, rt) {
+                                    changed = true;
+                                }
+                            }
+                            _ => return None,
+                        }
+                    }
+                    "range" => {
+                        let mut ready = true;
+                        for key in ["lo", "hi"] {
+                            let t = match ii_opt(inst, key)
+                                .and_then(|r| regtypes.get(&r))
+                                .cloned()
+                            {
+                                Some(t) => t,
+                                None => {
+                                    ready = false;
+                                    break;
+                                }
+                            };
+                            if !int_reg_ok(&t) {
+                                return None;
+                            }
+                        }
+                        if !ready {
+                            continue;
+                        }
+                        let rt = RegType::Kind("ul_i64");
                         let r = ii_opt(inst, "dst");
                         if reg_conflict(&regtypes, r, &rt) {
                             return None;
@@ -673,6 +1242,7 @@ impl<'a> CGen<'a> {
             ret: rk,
             regtypes,
             slottypes,
+            mutates,
         })
     }
 
@@ -947,7 +1517,8 @@ impl<'a> CGen<'a> {
                 let cpk: Vec<&'static str> = csig
                     .params
                     .iter()
-                    .map(|p| scalar_sig_type(&p.1).expect("scalar callee param kind"))
+                    .enumerate()
+                    .map(|(i, p)| param_sig_kind(&csig, i, p).expect("scalar callee param kind"))
                     .collect();
                 let args: Vec<String> = crate::iarr(inst, "args")
                     .iter()
@@ -955,6 +1526,127 @@ impl<'a> CGen<'a> {
                     .map(|(av, k)| format!("({})v{}", scalar_ctype(k), av.as_int().map(|v| v as i64).unwrap_or(0)))
                     .collect();
                 l.push(format!("    v{} = {}_s({});", dst, sy(&callee), args.join(", ")));
+            }
+            "alloc" => {
+                if let Some(RegType::Kind(k)) = regtypes.get(&dst) {
+                    if is_ul_kind(k) {
+                        l.push(format!("    v{} = ul_new_{}(0);", dst, ul_elem(k)));
+                    }
+                }
+            }
+            "listlit" => {
+                let ak = match regtypes.get(&dst) {
+                    Some(RegType::Kind(k)) => *k,
+                    _ => "ul_i64",
+                };
+                let ek = ul_elem(ak);
+                let elems = crate::iarr(inst, "elems");
+                l.push(format!("    v{} = ul_new_{}({});", dst, ek, elems.len()));
+                for (j, e) in elems.iter().enumerate() {
+                    let er = e.as_int().map(|v| v as i64).unwrap_or(0);
+                    l.push(format!(
+                        "    v{}->elems[{}] = ({})v{};",
+                        dst,
+                        j,
+                        scalar_ctype(ek),
+                        er
+                    ));
+                }
+            }
+            "indexget" => {
+                let arr = ii(inst, "arr");
+                let idx = ii(inst, "idx");
+                let elided = matches!(ig(inst, "elided"), Some(Json::Bool(true)));
+                if !elided {
+                    l.push(format!(
+                        "    {{ long long __i = (long long)v{}; if (__i < 0 || __i >= (long long)v{}->len) {{ char m[128]; snprintf(m, sizeof(m), \"index out of bounds: %lld (len %lld)\", __i, (long long)v{}->len); trap_now(\"E150\", m, {}); }} }}",
+                        idx, arr, arr, sym
+                    ));
+                }
+                l.push(format!(
+                    "    v{} = v{}->elems[(uint64_t)v{}];",
+                    dst, arr, idx
+                ));
+            }
+            "indexset" => {
+                let arr = ii(inst, "arr");
+                let idx = ii(inst, "idx");
+                let val = ii(inst, "val");
+                let ak = match regtypes.get(&arr) {
+                    Some(RegType::Kind(k)) => *k,
+                    _ => "ul_i64",
+                };
+                let elided = matches!(ig(inst, "elided"), Some(Json::Bool(true)));
+                if !elided {
+                    l.push(format!(
+                        "    {{ long long __i = (long long)v{}; if (__i < 0 || __i >= (long long)v{}->len) {{ char m[128]; snprintf(m, sizeof(m), \"index out of bounds: %lld (len %lld)\", __i, (long long)v{}->len); trap_now(\"E150\", m, {}); }} }}",
+                        idx, arr, arr, sym
+                    ));
+                }
+                l.push(format!(
+                    "    v{}->elems[(uint64_t)v{}] = ({})v{};",
+                    arr,
+                    idx,
+                    scalar_ctype(ul_elem(ak)),
+                    val
+                ));
+            }
+            "len" => {
+                let obj = ii(inst, "obj");
+                l.push(format!("    v{} = (int64_t)v{}->len;", dst, obj));
+            }
+            "method" => {
+                let obj = ii(inst, "obj");
+                let mname = match ig(inst, "method") {
+                    Some(Json::Str(s)) => s.clone(),
+                    _ => String::new(),
+                };
+                let ak = match regtypes.get(&obj) {
+                    Some(RegType::Kind(k)) => *k,
+                    _ => "ul_i64",
+                };
+                let ek = ul_elem(ak);
+                let args: Vec<i64> = crate::iarr(inst, "args")
+                    .iter()
+                    .map(|av| av.as_int().map(|v| v as i64).unwrap_or(0))
+                    .collect();
+                match mname.as_str() {
+                    "len" => {
+                        l.push(format!("    v{} = (int64_t)v{}->len;", dst, obj));
+                    }
+                    "push" => {
+                        if !args.is_empty() {
+                            l.push(format!(
+                                "    ul_push_{}(v{}, ({})v{});",
+                                ek,
+                                obj,
+                                scalar_ctype(ek),
+                                args[0]
+                            ));
+                        }
+                    }
+                    "slice" => {
+                        if args.len() == 2 {
+                            l.push(format!(
+                                "    v{} = ul_slice_{}(v{}, (int64_t)v{}, (int64_t)v{});",
+                                dst, ek, obj, args[0], args[1]
+                            ));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            "range" => {
+                let lo = ii(inst, "lo");
+                let hi = ii(inst, "hi");
+                let incl = matches!(ig(inst, "incl"), Some(Json::Bool(true)));
+                l.push(format!(
+                    "    v{} = ul_range_i64((int64_t)v{}, (int64_t)v{}, {});",
+                    dst,
+                    lo,
+                    hi,
+                    if incl { 1 } else { 0 }
+                ));
             }
             _ => {}
         }
@@ -965,22 +1657,43 @@ impl<'a> CGen<'a> {
         let pk = &meta.params;
         let rk = meta.ret;
         let params: Vec<String> = (0..pk.len()).map(|i| format!("Val *a{}", i)).collect();
-        let args: Vec<String> = pk
-            .iter()
-            .enumerate()
-            .map(|(i, k)| sc_unbox(&format!("a{}", i), k))
-            .collect();
-        [
-            format!("static Val *{}_impl({}) {{", sy(qname), params.join(", ")),
-            format!(
-                "    {} __r = {}_s({});",
-                scalar_ctype(rk),
-                sy(qname),
-                args.join(", ")
-            ),
-            format!("    return {};", sc_box("__r", rk)),
-            "}".to_string(),
-        ]
-        .join("\n")
+        let mut lines: Vec<String> =
+            vec![format!("static Val *{}_impl({}) {{", sy(qname), params.join(", "))];
+        let mut args: Vec<String> = Vec::new();
+        for (i, k) in pk.iter().enumerate() {
+            if is_ul_kind(k) {
+                lines.push(format!(
+                    "    {} __u{} = {};",
+                    scalar_ctype(k),
+                    i,
+                    sc_unbox(&format!("a{}", i), k)
+                ));
+                args.push(format!("__u{}", i));
+            } else {
+                args.push(sc_unbox(&format!("a{}", i), k));
+            }
+        }
+        lines.push(format!(
+            "    {} __r = {}_s({});",
+            scalar_ctype(rk),
+            sy(qname),
+            args.join(", ")
+        ));
+        // Copy-back for mutated ul params: the caller's boxed list
+        // observes pushes/indexsets made inside the scalar callee.
+        // (Two aliased ul params to one call: last copy-back wins.)
+        for (i, k) in pk.iter().enumerate() {
+            if is_ul_kind(k) && meta.mutates.get(i).cloned().unwrap_or(false) {
+                lines.push(format!(
+                    "    ul_writeback_{}(a{}, __u{});",
+                    ul_elem(k),
+                    i,
+                    i
+                ));
+            }
+        }
+        lines.push(format!("    return {};", sc_box("__r", rk)));
+        lines.push("}".to_string());
+        lines.join("\n")
     }
 }

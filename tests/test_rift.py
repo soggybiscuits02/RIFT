@@ -2115,8 +2115,8 @@ test "calc fails":
         a = self._rift(["mcp", d], cwd="/", stdin=reqs)
         b = cli(["mcp", d], cwd="/", stdin=reqs)
         self.assertEqual(a.returncode, 0, a.stderr)
-        # v0.5: Rust binary reports version 0.5.0; Python frozen at 0.4.0
-        self.assertEqual(a.stdout.replace('"0.5.0"', '"0.4.0"'), b.stdout)
+        # v0.5.x: Rust binary reports its release version; Python frozen at 0.4.0
+        self.assertEqual(a.stdout.replace('"0.5.1"', '"0.4.0"'), b.stdout)
 
     def test_bindgen_import_migrate_parity(self):
         d = self._proj()

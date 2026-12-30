@@ -1,0 +1,13 @@
+fn build_and_sum(n: i64) -> i64:
+  mut xs: ~[i64] = []
+  mut i: i64 = 0
+  while i < n:
+    xs.push(i % 1000)
+    i = i + 1
+  mut s: i64 = 0
+  for x in xs:
+    s = s + x
+  ret s
+
+fn main() !IO:
+  print(str(build_and_sum(1000000)))
