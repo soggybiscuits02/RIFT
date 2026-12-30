@@ -2838,5 +2838,270 @@ class TestShebang(unittest.TestCase):
         self.assertEqual([d.id for d in diags], [])
 
 
+class TestMessyProofs(unittest.TestCase):
+    """v0.4 #5: compositional callee summaries (prove the callee's
+    req at the call site before assuming its ens; fresh result
+    constrained by return-type invariants even without ens;
+    old(param) rewritten to the caller's pre-call argument;
+    havoc only mutable collection arguments) and the E232 ->
+    Tier-1 fuzz fallback (counterexample refutes; a pass is only
+    ever unproved_fuzz_ok, never proved)."""
+
+    CLAMP = """\
+fn clamp(x: i64) -> i64:
+  req x >= 0
+  ens res >= 0
+  ens res <= 1000000
+  ens res == old(x) + 1
+  mut i = 0
+  while i < x:
+    i = i + 1
+  ret x + 1
+"""
+
+    def _cli_env(self, args, cwd, extra_env):
+        e = dict(os.environ)
+        e.update(extra_env)
+        return subprocess.run([sys.executable, LAUNCHER] + args, cwd=cwd,
+                              capture_output=True, text=True, timeout=300,
+                              env=e)
+
+    def _proj(self, src):
+        import shutil
+        d = tempfile.mkdtemp()
+        self.addCleanup(lambda: shutil.rmtree(d, ignore_errors=True))
+        with open(os.path.join(d, "main.rf"), "w") as fh:
+            fh.write(src)
+        return d
+
+    def test_summary_saves_caller_and_rewrites_old(self):
+        _solver_or_skip(self)
+        bump = _prove_entry(self.CLAMP + """
+@verify
+fn bump(x: i64) -> i64:
+  req x >= 0
+  ens res >= 1
+  ens res <= 1000001
+  ret clamp(x) + 1
+""", "::bump")
+        self.assertEqual(bump["status"], "proved", bump["detail"])
+        # old(x) in clamp's ens becomes the caller's argument:
+        # res == old(x) + 1 is exactly strong enough for step.
+        step = _prove_entry(self.CLAMP + """
+@verify
+fn step(x: i64) -> i64:
+  req x >= 0
+  ens res == x + 1
+  ret clamp(x)
+""", "::step")
+        self.assertEqual(step["status"], "proved", step["detail"])
+
+    def test_summary_req_is_caller_obligation(self):
+        _solver_or_skip(self)
+        bad = _prove_entry(self.CLAMP + """
+@verify
+fn bad_req(x: i64) -> i64:
+  req x >= 0
+  ens res >= 0
+  ret clamp(x - 1)
+""", "::bad_req")
+        self.assertEqual(bad["status"], "refuted")
+        reqobs = [o for o in bad["detail"] if o["kind"] == "req"]
+        self.assertEqual(len(reqobs), 1)
+        self.assertIn("clamp", reqobs[0]["msg"])
+        self.assertEqual(reqobs[0]["counterexample"], {"x": 0})
+
+    def test_fresh_result_constrained_by_return_type(self):
+        _solver_or_skip(self)
+        # mkport has no ens at all; the u16 return-type invariant
+        # alone (0 <= res <= 65535) must be enough for useport.
+        e = _prove_entry("""\
+fn mkport() -> u16:
+  mut i: u64 = 0
+  while i < 3:
+    i = i + 1
+  ret 8080
+
+@verify
+fn useport() -> u64:
+  ens res <= 65535
+  let p = mkport()
+  ret p
+""", "::useport")
+        self.assertEqual(e["status"], "proved", e["detail"])
+
+    def test_scalar_args_keep_facts_collection_args_havoced(self):
+        _solver_or_skip(self)
+        kept = _prove_entry(self.CLAMP + """
+@verify
+fn scalar_probe(x: i64) -> i64:
+  req x >= 0
+  ens res == x
+  let y = clamp(x)
+  ret x
+""", "::scalar_probe")
+        self.assertEqual(kept["status"], "proved", kept["detail"])
+        # ...but a collection argument may be mutated by the callee:
+        # xs.len() after grow(xs) is havoced, so the assert is
+        # (correctly) unprovable.
+        havoc = _prove_entry("""\
+fn grow(xs: [i64]) -> [i64]:
+  mut ys = xs
+  ys.push(1)
+  ret ys
+
+@verify
+fn havoc2(xs: [i64]) -> u64:
+  ens res >= 0
+  let n0 = xs.len()
+  let ys = grow(xs)
+  assert xs.len() == n0
+  ret xs.len()
+""", "::havoc2")
+        self.assertEqual(havoc["status"], "refuted")
+
+    def test_branch_local_assumptions_are_guarded(self):
+        _solver_or_skip(self)
+        ok = _prove_entry(self.CLAMP + """
+@verify
+fn branchy_ok(x: i64) -> i64:
+  req x >= 0
+  req x <= 99
+  ens res >= 0
+  if x < 50:
+    ret clamp(x)
+  ret 0
+""", "::branchy_ok")
+        self.assertEqual(ok["status"], "proved", ok["detail"])
+        bad = _prove_entry(self.CLAMP + """
+@verify
+fn branchy_bad(x: i64) -> i64:
+  req x >= 0
+  req x <= 99
+  ens res >= 0
+  if x < 50:
+    ret clamp(x)
+  ret x - 200
+""", "::branchy_bad")
+        self.assertEqual(bad["status"], "refuted")
+
+    def test_fuzz_fallback_never_proves(self):
+        d = self._proj(self.CLAMP + """
+@verify
+fn bump(x: i64) -> i64:
+  req x >= 0
+  ens res >= 1
+  ens res <= 1000001
+  ret clamp(x) + 1
+""")
+        r = self._cli_env(["check", "--prove", "--agent", d], "/",
+                          {"RIFT_FORCE_SMT_UNKNOWN": "1"})
+        self.assertEqual(r.returncode, 1)
+        self.assertIn('"id":"E232"', r.stdout)
+        summary = [json.loads(l) for l in r.stdout.splitlines()
+                   if '"symbol"' in l][0]
+        self.assertEqual(summary["status"], "unproved_fuzz_ok")
+        self.assertEqual(summary["fuzz"]["passed"], True)
+        self.assertEqual(summary["fuzz"]["cases"], 256)
+
+    def test_fuzz_fallback_refutes_on_counterexample(self):
+        d = self._proj("""\
+@verify
+fn liar(x: i64) -> i64:
+  req x >= 0
+  ens res == x + 2
+  mut i = 0
+  while i < x:
+    i = i + 1
+  ret x + 1
+""")
+        r = self._cli_env(["check", "--prove", "--agent", d], "/",
+                          {"RIFT_FORCE_SMT_UNKNOWN": "1"})
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("Tier-1 fuzz counterexample", r.stdout)
+        summary = [json.loads(l) for l in r.stdout.splitlines()
+                   if '"symbol"' in l][0]
+        self.assertEqual(summary["status"], "refuted")
+        self.assertEqual(summary["fuzz"]["passed"], False)
+
+    def test_fuzz_fallback_skips_unmockable_cleanly(self):
+        d = self._proj("""\
+@verify
+fn needs_fs(path: str) -> u64 !FS:
+  ens res >= 0
+  ret path.len()
+
+@verify
+fn via_task(t: Task[u64]) -> u64:
+  ens res >= 0
+  ret 0
+""")
+        r = self._cli_env(["check", "--prove", "--agent", d], "/",
+                          {"RIFT_FORCE_SMT_UNKNOWN": "1"})
+        self.assertEqual(r.returncode, 1)
+        summaries = {json.loads(l)["symbol"]: json.loads(l)
+                     for l in r.stdout.splitlines() if '"symbol"' in l}
+        fs = summaries["main::needs_fs"]
+        self.assertEqual(fs["status"], "unknown")
+        self.assertTrue(fs["fuzz"]["skipped"])
+        self.assertIn("unmocked effects", fs["fuzz"]["reason"])
+        task = summaries["main::via_task"]
+        self.assertEqual(task["status"], "unknown")
+        self.assertIn("unsupported param type", task["fuzz"]["reason"])
+
+    def test_total_never_proved_by_fuzz(self):
+        _solver_or_skip(self)
+        d = self._proj("""\
+@total(dec(n))
+fn countdown(n: u64) -> u64:
+  if n == 0:
+    ret 0
+  ret countdown(n - 1)
+""")
+        # Real SMT proves termination...
+        r = self._cli_env(["check", "--prove", d], "/", {})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("main::countdown: proved", r.stdout)
+        # ...but under SMT-unknown the fuzz fallback (deep-but-
+        # terminating recursion is sampled, resource traps are
+        # skipped samples) must never claim a proof.
+        r = self._cli_env(["check", "--prove", "--agent", d], "/",
+                          {"RIFT_FORCE_SMT_UNKNOWN": "1"})
+        self.assertEqual(r.returncode, 1)
+        summary = [json.loads(l) for l in r.stdout.splitlines()
+                   if '"symbol"' in l][0]
+        self.assertEqual(summary["status"], "unproved_fuzz_ok")
+        self.assertTrue(summary["fuzz"]["passed"])
+
+    @unittest.skipUnless(os.path.exists(RIFT_BIN), "native rift binary required")
+    def test_rust_binary_summary_parity(self):
+        import shutil
+        _solver_or_skip(self)
+        d = self._proj(self.CLAMP + """
+@verify
+fn bump(x: i64) -> i64:
+  req x >= 0
+  ens res >= 1
+  ens res <= 1000001
+  ret clamp(x) + 1
+
+@verify
+fn bad_req(x: i64) -> i64:
+  req x >= 0
+  ens res >= 0
+  ret clamp(x - 1)
+""")
+        env = dict(os.environ)
+        env["PATH"] = os.path.dirname(shutil.which("z3") or "/nonexistent") \
+            + os.pathsep + env.get("PATH", "")
+        a = subprocess.run([RIFT_BIN, "check", "--prove", d],
+                           cwd="/", capture_output=True, text=True,
+                           timeout=300, env=env)
+        b = self._cli_env(["check", "--prove", d], "/", {})
+        self.assertEqual(a.returncode, b.returncode, a.stderr)
+        self.assertEqual(a.stdout, b.stdout)
+        self.assertIn("main::bump: proved", a.stdout)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

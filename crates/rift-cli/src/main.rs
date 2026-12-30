@@ -548,7 +548,23 @@ fn py_dict_repr(v: &Json) -> String {
 
 fn cmd_prove(loaded: &LoadedProgram, emit_smt: bool, g: &G) -> i32 {
     let prog = &loaded.checker.prog;
-    let results = rift_interp::prove::prove_program(prog, true);
+    let fns = rift_rir::lower_program(prog, &loaded.checker);
+    let workdir = cwd();
+    let make_machine = |sd: i64| -> rift_interp::Machine<'_> {
+        let ctx = rift_interp::make_ctx(
+            Some(10_000_000),
+            None,
+            false,
+            sd as i128,
+            Some(workdir.clone()),
+            false,
+            0,
+            Vec::new(),
+        );
+        rift_interp::Machine::new(Some(prog), fns.clone(), ctx, true)
+    };
+    let results =
+        rift_interp::prove::prove_program_fuzz(prog, true, &make_machine);
     if emit_smt {
         for r in &results {
             println!(";; {} status={}", r.symbol, r.status);
@@ -619,15 +635,16 @@ fn cmd_prove(loaded: &LoadedProgram, emit_smt: bool, g: &G) -> i32 {
             }
         }
         if g.agent {
-            println!(
-                "{}",
-                agent_line(vec![
-                    ("symbol", js(&r.symbol)),
-                    ("status", js(&r.status)),
-                    ("obligations", Json::Int(r.obligations as i128)),
-                    ("unsupported", Json::Int(r.unsupported as i128)),
-                ])
-            );
+            let mut pairs: Vec<(&str, Json)> = vec![
+                ("symbol", js(&r.symbol)),
+                ("status", js(&r.status)),
+                ("obligations", Json::Int(r.obligations as i128)),
+                ("unsupported", Json::Int(r.unsupported as i128)),
+            ];
+            if let Some(fz) = &r.fuzz {
+                pairs.push(("fuzz", fz.clone()));
+            }
+            println!("{}", agent_line(pairs));
         } else {
             println!(
                 "{}: {} ({} obligations, {} unsupported)",

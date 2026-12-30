@@ -317,6 +317,13 @@ fn value_repr(v: &ExprValue) -> String {
     }
 }
 
+/// `old_key` for a bare variable name (the key `old_key` produces
+/// for a `var` expr) — used by the prover's summary substitution,
+/// which only has parameter names, not exprs.
+pub(crate) fn old_var_key(name: &str) -> String {
+    format!("var:{}", py_str_repr(name))
+}
+
 pub fn old_key(expr: &Expr) -> String {
     match expr.kind.as_str() {
         "int" | "float" | "str" | "bool" | "var" => {

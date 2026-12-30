@@ -18,14 +18,21 @@ proved (unsat), E230 with a counterexample model (sat), E232 on
 solver unknown/timeout — never silently "proved".
 
 Body modelling is a straight-line symbolic execution over the AST
-(let/assign/ret/assert, push/pop/slice, simple ifs). Anything
-outside the translatable subset (loops, user calls, struct fields)
-is counted as `unsupported`, which downgrades the fn status rather
-than being dropped silently. Solvers: z3/bitwuzla/cvc5 binary on
+(let/assign/ret/assert, push/pop/slice, simple ifs). Plain calls
+are summarized compositionally (v0.4 #5): the callee's `req` becomes
+call-site obligations, its modelled `ens` becomes path-local
+assumptions over a fresh result constrained by return-type ranges,
+`old(param)` rewrites to the pre-call argument, and only mutable
+collection arguments are havoc'd. Callee bodies are never examined,
+so a messy callee cannot poison its callers. Anything else outside
+the translatable subset (loops, struct fields) is counted as
+`unsupported`, which downgrades the fn status rather than being
+dropped silently. Solvers: z3/bitwuzla/cvc5 binary on
 PATH, else the `z3` Python package if importable.
 """
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import subprocess
@@ -134,6 +141,9 @@ def solve_query(text, timeout_ms=TIMEOUT_MS):
     Returns (status, model) with status in
     proved|refuted|unknown|solver-missing; model maps solver var
     names to raw ints when refuted (bitvector values unsigned)."""
+    if os.environ.get("RIFT_FORCE_SMT_UNKNOWN") == "1":
+        # Test/debug seam: force the E232 path deterministically.
+        return "unknown", None
     binary = _find_binary()
     if binary:
         try:
@@ -248,9 +258,31 @@ def _ty_prim(ty):
     return (ty.name or "") if ty else ""
 
 
+def _classify_ty(ty):
+    """Summary modelling class for a resolved checker Ty tuple:
+    ("int", signed) | ("bool",) | ("len",) | None (unmodeled)."""
+    if not ty:
+        return None
+    k = ty[0]
+    if k == "int":
+        return ("int", bool(ty[1]))
+    if k == "bool":
+        return ("bool",)
+    if k == "refined":
+        base = ty[1]
+        if base[0] == "int":
+            return ("int", bool(base[1]))
+        if base[0] == "str":
+            return ("len",)
+        return None
+    if k in ("list", "str"):
+        return ("len",)
+    return None
+
+
 class _State:
     __slots__ = ("scalar", "group_of", "group_len", "group_ver", "elem_memo",
-                 "pending", "_ret", "_poisoned")
+                 "pending", "asserts", "_ret", "_poisoned")
 
     def __init__(self):
         self.scalar = {}      # name -> (smt, is_bool, signed)
@@ -258,7 +290,12 @@ class _State:
         self.group_len = {}   # gid -> smt len expr
         self.group_ver = {}   # gid -> int (mutation version)
         self.elem_memo = {}   # (gid, idx_smt, ver) -> smt
-        self.pending = []     # [(cond_smt, res_smt, res_len_smt)]
+        self.pending = []     # [(cond_smt, res_smt, res_len_smt, asserts)]
+        # Path-local assumptions (callee-summary ens + result type
+        # ranges + havoc lengths). Branch-local entries are wrapped
+        # in (=> guard ...) at merges, so snapshots are sound in any
+        # obligation context.
+        self.asserts = []
         self._ret = None      # (scalar_tuple | "unknown" | None, len_smt|None)
         self._poisoned = False
 
@@ -270,6 +307,7 @@ class _State:
         s.group_ver = dict(self.group_ver)
         s.elem_memo = dict(self.elem_memo)
         s.pending = list(self.pending)
+        s.asserts = list(self.asserts)
         s._ret = self._ret
         s._poisoned = self._poisoned
         return s
@@ -278,9 +316,13 @@ class _State:
 class _SymExec:
     """Symbolic execution of one @verify fn into obligations."""
 
-    def __init__(self, decl, bv, total_mode=False):
+    def __init__(self, decl, bv, total_mode=False, prog=None, caller_qname=None):
         self.decl = decl
         self.bv = bv
+        # v0.4 #5: prog enables compositional callee summaries (None
+        # keeps the legacy behaviour — used by the @total walker).
+        self.prog = prog
+        self.caller_module = caller_qname.split("::", 1)[0] if caller_qname else None
         # total_mode (@total panic-freedom): plain user calls return a
         # fresh unconstrained value instead of counting unsupported, so
         # recursive fns can still get overflow/div obligations for
@@ -386,15 +428,20 @@ class _SymExec:
             lo2 = f"(ite (< {lo} 0) 0 (ite (> {lo} {base_len}) {base_len} {lo}))"
             hi2 = f"(ite (< {hi} 0) 0 (ite (> {hi} {base_len}) {base_len} {hi}))"
             return f"(ite (<= {hi2} {lo2}) 0 (- {hi2} {lo2}))"
+        if k == "call" and self.prog is not None:
+            resolved = self._resolve_callee(expr)
+            if resolved is not None and _classify_ty(resolved[1].ret) == ("len",):
+                return self._summary_call(expr, st, path, resolved, want_len=True)
         raise _Unsupported(f"len of {k}")
 
     # ------------------------------------------------------------ scalars
-    def _obligation(self, kind, expr, goal, path, msg, fix=None):
+    def _obligation(self, kind, expr, goal, path, msg, fix=None, asserts=None):
         self.obligations.append({
             "kind": kind, "line": expr.span.line if expr.span else 0,
-            "msg": msg, "goal": goal, "path": list(path), "fix": fix})
+            "msg": msg, "goal": goal, "path": list(path), "fix": fix,
+            "asserts": list(asserts) if asserts else []})
 
-    def _record_overflow(self, expr, result, a, b, op, signed, path):
+    def _record_overflow(self, expr, result, a, b, op, signed, path, asserts=None):
         if not self._obl_on:
             return
         if self.bv:
@@ -405,7 +452,8 @@ class _SymExec:
                 goal = f"(bvuge {a} {b})"
                 self._obligation("overflow", expr, goal, path,
                                  "arithmetic '-' may underflow u64",
-                                 {"ins": "guard against 64-bit underflow (see E152)"})
+                                 {"ins": "guard against 64-bit underflow (see E152)"},
+                                 asserts=asserts)
                 return
             bop = {"+" : "bvadd", "-": "bvsub", "*": "bvmul"}[op]
             hi = f"{ext}({bop} {ea} {eb}))"
@@ -425,7 +473,8 @@ class _SymExec:
                 goal = f"(and (>= {result} 0) (<= {result} {U64_MASK}))"
                 fix = "guard against u64 overflow (see E152)"
         self._obligation("overflow", expr, goal, path,
-                         f"arithmetic '{op}' may overflow", {"ins": fix})
+                         f"arithmetic '{op}' may overflow", {"ins": fix},
+                         asserts=asserts)
 
     def tx(self, expr, st, path):
         """Translate a scalar expr -> (smt, is_bool, signed)."""
@@ -463,7 +512,8 @@ class _SymExec:
                             "overflow", expr,
                             f"(not (= {a} {_lit(I64_MIN, True)}))", path,
                             "unary '-' may overflow i64 (INT_MIN)",
-                            {"ins": "guard: if a == INT_MIN the negation traps (E152)"})
+                            {"ins": "guard: if a == INT_MIN the negation traps (E152)"},
+                            asserts=list(st.asserts))
                     return f"(bvneg {a})", False, signed
                 return f"(- {a})", False, signed
             raise _Unsupported(f"unop {expr.value}")
@@ -487,7 +537,8 @@ class _SymExec:
                 "bounds", expr,
                 f"(and (>= {idx} 0) (< {idx} {ln}))", path,
                 f"index {idx_txt} may be out of bounds for '{arr.value}'",
-                {"ins": f"req {idx_txt} < {arr.value}.len()"})
+                {"ins": f"req {idx_txt} < {arr.value}.len()"},
+                asserts=list(st.asserts))
             key = (gid, idx, st.group_ver.get(gid, 0))
             hit = st.elem_memo.get(key)
             if hit is None:
@@ -526,18 +577,21 @@ class _SymExec:
                 m = {"+" : "bvadd", "-": "bvsub", "*": "bvmul"}[op]
                 nat = {"+" : "+", "-": "-", "*": "*"}[op]
                 res = f"({m} {a} {b})"
-                self._record_overflow(expr, res, a, b, nat, signed, path)
+                self._record_overflow(expr, res, a, b, nat, signed, path,
+                                      asserts=list(st.asserts))
                 return res, False, signed
             m = {"+" : "+", "-": "-", "*": "*"}[op]
             res = f"({m} {a} {b})"
-            self._record_overflow(expr, res, a, b, op, signed, path)
+            self._record_overflow(expr, res, a, b, op, signed, path,
+                                  asserts=list(st.asserts))
             return res, False, signed
         if op in ("/", "%"):
             zero = _lit(0, self.bv)
             if self._obl_on:
                 self._obligation("divzero", expr, f"(not (= {b} {zero}))", path,
                                  f"divisor of '{op}' may be zero",
-                                 {"ins": f"req the divisor of '{op}' is non-zero"})
+                                 {"ins": f"req the divisor of '{op}' is non-zero"},
+                                 asserts=list(st.asserts))
             if self.bv:
                 if signed:
                     if op == "/" and self._obl_on:
@@ -546,7 +600,8 @@ class _SymExec:
                             f"(not (and (= {a} {_lit(I64_MIN, True)}) "
                             f"(= {b} {_lit(-1, True)})))", path,
                             "signed division INT_MIN / -1 overflows",
-                            {"ins": "guard INT_MIN / -1 (E152)"})
+                            {"ins": "guard INT_MIN / -1 (E152)"},
+                            asserts=list(st.asserts))
                     return f"(bvsdiv {a} {b})" if op == "/" else f"(bvsrem {a} {b})", False, signed
                 return f"(bvudiv {a} {b})" if op == "/" else f"(bvurem {a} {b})", False, signed
             m = "div" if op == "/" else "mod"
@@ -565,34 +620,238 @@ class _SymExec:
             return f"({m} {a} {b})", True, False
         raise _Unsupported(f"binop {op}")
 
+    def _resolve_callee(self, expr):
+        # (qname, FnSig) for a plain `g(args)` or dotted `mod.g(args)`
+        # call in self.prog, else None. Caller-module first, then a
+        # unique short-name match (checker-resolved names win).
+        callee = expr.a
+        if callee is None or self.prog is None:
+            return None
+        fns = self.prog.fns
+        cands = []
+        if callee.kind == "var":
+            if self.caller_module:
+                cands.append(f"{self.caller_module}::{callee.value}")
+            cands.append(callee.value)
+        elif callee.kind == "field" and callee.a is not None \
+                and callee.a.kind == "var":
+            cands.append(f"{callee.a.value}::{callee.value}")
+            cands.append(f"std::{callee.a.value}::{callee.value}")
+        for q in cands:
+            sig = fns.get(q)
+            if sig is not None:
+                return (q, sig)
+        if callee.kind == "var":
+            hits = [q for q in fns if q.split("::")[-1] == callee.value]
+            if len(hits) == 1:
+                return (hits[0], fns[hits[0]])
+        return None
+
+    def _range_asserts(self, ty, smt):
+        # Type-invariant asserts for a fresh summary result of type ty
+        # (refined ranges honored in both modes; int-mode narrow and
+        # 64-bit full ranges included so fresh results are usable).
+        out = []
+        rng = None
+        if ty[0] == "refined" and ty[1][0] == "int":
+            rng = (int(ty[2][0]), int(ty[2][1]))
+        elif ty[0] == "int":
+            signed, bits = bool(ty[1]), int(ty[2])
+            if bits >= 64:
+                rng = (I64_MIN, I64_MAX) if signed else (0, U64_MASK)
+            elif signed:
+                rng = (-(1 << (bits - 1)), (1 << (bits - 1)) - 1)
+            else:
+                rng = (0, (1 << bits) - 1)
+        if rng is not None:
+            lo, hi = rng
+            if self.bv:
+                if lo >= 0:
+                    out.append(f"(bvule {smt} {_lit(hi, True)})")
+                    if lo:
+                        out.append(f"(bvuge {smt} {_lit(lo, True)})")
+                else:
+                    out.append(f"(and (bvsle {smt} {_lit(hi, True)}) "
+                               f"(bvsge {smt} {_lit(lo, True)}))")
+            else:
+                out.append(f"(and (>= {smt} {lo}) (<= {smt} {hi}))")
+        return out
+
+    def _summary_call(self, expr, st, path, resolved, want_len):
+        # Compositional opaque summary (v0.4 #5): prove the callee's
+        # req at the call site, bind a fresh result constrained by its
+        # return type, assert its modelled ens (old(param) := the
+        # pre-call argument SMT), and havoc only mutable collection
+        # arguments. All fallible translation happens before any
+        # state mutation, so _Unsupported leaves st untouched.
+        qname, sig = resolved
+        decl = sig.decl
+        ret_cls = _classify_ty(sig.ret)
+        if ret_cls is None:
+            raise _Unsupported("summary ret type")
+        if want_len != (ret_cls == ("len",)):
+            raise _Unsupported("summary ret kind")
+        sig_params = sig.params
+        args = list(expr.items or [])
+        if len(args) != len(sig_params):
+            raise _Unsupported("summary arity")
+        param_cls = []
+        for (_pn, pty, _o, _sec) in sig_params:
+            pc = _classify_ty(pty)
+            if pc is None:
+                raise _Unsupported("summary param type")
+            param_cls.append(pc)
+        if self.bv and (ret_cls == ("len",)
+                        or any(c == ("len",) for c in param_cls)):
+            raise _Unsupported("summary len in bv mode")
+        # translate arguments in the caller state (pre-call values)
+        bindings = []  # [(cls, value, arg_expr)]
+        for ((_pn, _pty, _o, _sec), pc, argexpr) in zip(sig_params, param_cls, args):
+            if pc[0] == "len":
+                bindings.append((pc, self.tx_len(argexpr, st, path), argexpr))
+            elif pc[0] == "bool":
+                v = self.tx(argexpr, st, path)
+                if not v[1]:
+                    raise _Unsupported("summary arg not bool")
+                bindings.append((pc, v, argexpr))
+            else:
+                v = self.tx(argexpr, st, path)
+                if v[1]:
+                    raise _Unsupported("summary arg not int")
+                bindings.append((pc, v, argexpr))
+        if decl is not None and len(decl.params) == len(args):
+            pnames = [pp.name for pp in decl.params]
+        else:
+            pnames = [pp[0] for pp in sig_params]
+        # substitution environment: callee params := argument SMTs
+        cst = _State()
+        for pname, (pc, val, _ae) in zip(pnames, bindings):
+            if pc[0] == "len":
+                cst.group_of[pname] = self.new_group(cst, val)
+            else:
+                cst.scalar[pname] = val
+        # callee req clauses -> call-site obligations (translated now,
+        # recorded at apply time; unmodelled req -> type-only summary)
+        req_goals = []
+        req_ok = True
+        if decl is not None and decl.reqs:
+            saved = self._obl_on
+            self._obl_on = False
+            try:
+                for r in decl.reqs:
+                    v, isb, _sg = self.tx(r, cst, [])
+                    if not isb:
+                        raise _Unsupported("req non-bool")
+                    req_goals.append((r, v))
+            except _Unsupported:
+                req_ok = False
+                req_goals = []
+            finally:
+                self._obl_on = saved
+        # fresh result + return-type invariants
+        new_asserts = []
+        res_tuple = None
+        res_len = None
+        if ret_cls == ("len",):
+            res_len = self.fresh("reslen")
+            new_asserts.append(f"(>= {res_len} 0)")
+            if sig.ret[0] == "refined" and sig.ret[1][0] == "str" \
+                    and len(sig.ret) > 3 and sig.ret[3]:
+                new_asserts.append(f"(>= {res_len} {int(sig.ret[3])})")
+        elif ret_cls == ("bool",):
+            res_tuple = (self.fresh("res", "Bool"), True, False)
+        else:
+            res_smt = self.fresh("res")
+            res_tuple = (res_smt, False, ret_cls[1])
+            new_asserts.extend(self._range_asserts(sig.ret, res_smt))
+        # modelled ens clauses -> path-local assumptions (each clause
+        # skipped cleanly when it uses unmodelled constructs: fewer
+        # assumes is always sound)
+        if decl is not None and req_ok and decl.enss:
+            est = cst.copy()
+            if res_tuple is not None:
+                est.scalar["res"] = res_tuple
+            if res_len is not None:
+                est.group_of["res"] = self.new_group(est, res_len)
+            swapped = dict(self.old_map)
+            for pname, (pc, val, _ae) in zip(pnames, bindings):
+                key = f"var:{pname!r}"
+                if pc[0] == "len":
+                    swapped[key] = ("len", val)
+                elif pc[0] == "int":
+                    swapped[key] = ("scalar", val[0])
+            # bool params intentionally absent: old(bool) is
+            # unsupported, mirroring run_symexec's entry handling
+            saved_map = self.old_map
+            saved = self._obl_on
+            self.old_map = swapped
+            self._obl_on = False
+            try:
+                for e in decl.enss:
+                    try:
+                        v, isb, _sg = self.tx(e, est, [])
+                        if isb:
+                            new_asserts.append(v)
+                    except _Unsupported:
+                        pass
+            finally:
+                self._obl_on = saved
+                self.old_map = saved_map
+        # ---- apply effects (nothing fallible past here) ----
+        if req_ok:
+            for r, goal in req_goals:
+                self._obligation(
+                    "req", expr, goal, path,
+                    f"call to {qname} may violate its req: {_expr_text(r)}",
+                    {"ins": f"add a req ruling out the counterexample, "
+                            f"or fix the argument (see {qname})"},
+                    asserts=list(st.asserts))
+        st.asserts.extend(new_asserts)
+        # havoc only mutable/aliased (collection) var arguments;
+        # immutable scalar arguments keep their caller facts
+        for (pc, _val, argexpr) in bindings:
+            if pc[0] == "len" and argexpr.kind == "var":
+                gid = st.group_of.get(argexpr.value)
+                if gid is not None:
+                    havoc = self.fresh("havoclen")
+                    st.asserts.append(f"(>= {havoc} 0)")
+                    st.group_len[gid] = havoc
+                    st.group_ver[gid] = st.group_ver.get(gid, 0) + 1
+        return res_len if want_len else res_tuple
+
     def _tx_call(self, expr, st, path):
         callee = expr.a
-        if callee is None or callee.kind != "field":
-            if self.total_mode and callee is not None and callee.kind == "var":
-                for a in expr.items or []:
-                    self.tx(a, st, path)
-                return self.fresh("call"), False, False
-            raise _Unsupported("call")
-        method = callee.value
-        if method == "len":
-            return self.tx_len(callee.a, st, path), False, False
-        if method == "pop" and callee.a.kind == "var":
-            name = callee.a.value
-            gid = st.group_of.get(name)
-            if gid is None:
-                raise _Unsupported("pop of untracked")
-            for arg in expr.items:
-                self.tx(arg, st, path)
-            ln = st.group_len[gid]
-            if self.bv:
-                raise _Unsupported("pop in bv mode")
-            st.group_len[gid] = f"(ite (> {ln} 0) (- {ln} 1) 0)"
-            st.group_ver[gid] = st.group_ver.get(gid, 0) + 1
-            return self.fresh("pop"), False, False
-        if method == "push" and callee.a.kind == "var":
-            self._do_push(callee.a.value, expr.items, st, path)
-            raise _Unsupported("push as value")
-        raise _Unsupported(f"method {method}")
+        if callee is not None and callee.kind == "field":
+            method = callee.value
+            if method == "len":
+                return self.tx_len(callee.a, st, path), False, False
+            if method == "pop" and callee.a.kind == "var":
+                name = callee.a.value
+                gid = st.group_of.get(name)
+                if gid is None:
+                    raise _Unsupported("pop of untracked")
+                for arg in expr.items:
+                    self.tx(arg, st, path)
+                ln = st.group_len[gid]
+                if self.bv:
+                    raise _Unsupported("pop in bv mode")
+                st.group_len[gid] = f"(ite (> {ln} 0) (- {ln} 1) 0)"
+                st.group_ver[gid] = st.group_ver.get(gid, 0) + 1
+                return self.fresh("pop"), False, False
+            if method == "push" and callee.a.kind == "var":
+                self._do_push(callee.a.value, expr.items, st, path)
+                raise _Unsupported("push as value")
+            # other dotted shapes fall through to module summaries
+        if self.prog is not None:
+            resolved = self._resolve_callee(expr)
+            if resolved is not None:
+                return self._summary_call(expr, st, path, resolved,
+                                          want_len=False)
+        if self.total_mode and callee is not None and callee.kind == "var":
+            for a in expr.items or []:
+                self.tx(a, st, path)
+            return self.fresh("call"), False, False
+        raise _Unsupported("call")
 
     def _do_push(self, name, args, st, path):
         gid = st.group_of.get(name)
@@ -631,6 +890,13 @@ class _SymExec:
             st.group_of[name] = self.new_group(st, ln)
             st.scalar.pop(name, None)
             return
+        if expr.kind == "call" and self.prog is not None:
+            resolved = self._resolve_callee(expr)
+            if resolved is not None and _classify_ty(resolved[1].ret) == ("len",):
+                ln = self._summary_call(expr, st, path, resolved, want_len=True)
+                st.group_of[name] = self.new_group(st, ln)
+                st.scalar.pop(name, None)
+                return
         if expr.kind == "paren":
             return self._assign_value(name, expr.a, st, path)
         # scalar path
@@ -705,6 +971,16 @@ class _SymExec:
                 except _Unsupported:
                     self.unsupported += 1
                 return "fall"
+            if e is not None and e.kind == "call" and self.prog is not None:
+                resolved = self._resolve_callee(e)
+                if resolved is not None:
+                    try:
+                        self._summary_call(
+                            e, st, path, resolved,
+                            want_len=_classify_ty(resolved[1].ret) == ("len",))
+                    except _Unsupported:
+                        self.unsupported += 1
+                    return "fall"
             try:
                 self.tx(e, st, path)
             except _Unsupported:
@@ -722,7 +998,8 @@ class _SymExec:
                     txt = "assert"
                 self._obligation("assert", stmt.expr, cond, path,
                                  f"assert may fail: {txt}",
-                                 {"ins": "prove this assert with a req, or fix the condition"})
+                                 {"ins": "prove this assert with a req, or fix the condition"},
+                                 asserts=list(st.asserts))
             except _Unsupported:
                 self.unsupported += 1
             return "fall"
@@ -741,6 +1018,7 @@ class _SymExec:
         except _Unsupported:
             self.unsupported += 1
             return "fall"
+        base_asserts = list(st.asserts)
         then_st = st.copy()
         else_st = st.copy()
         then_st._ret = None
@@ -756,23 +1034,38 @@ class _SymExec:
         else_ret = getattr(else_st, "_ret", None)
         if t_flow == "ret" and e_flow == "ret" and then_ret and else_ret:
             st._ret = self._merge_ret_vals(cond, then_ret, else_ret)
+            # ens context needs both branches' (guarded) assumptions
+            _bset = set(base_asserts)
+            for _a in then_st.asserts:
+                if _a not in _bset:
+                    st.asserts.append(f"(=> {cond} {_a})")
+            for _a in else_st.asserts:
+                if _a not in _bset:
+                    st.asserts.append(f"(=> (not {cond}) {_a})")
             return "ret"
         if t_flow == "ret" and then_ret:
-            st.pending.append((cond,) + tuple(then_ret))
+            _bset = set(base_asserts)
+            _ga = [a if a in _bset else f"(=> {cond} {a})"
+                   for a in then_st.asserts]
+            st.pending.append((cond,) + tuple(then_ret) + (_ga,))
             self._wrap_pending(else_st, f"(not {cond})")
             # statements after the if only run on the else path:
             # thread that condition into their obligation paths.
             path.append(f"(not {cond})")
-            self._adopt(st, else_st)
+            self._adopt(st, else_st, guard=f"(not {cond})", base=base_asserts)
             return "fall"
         if e_flow == "ret" and else_ret:
-            st.pending.append((f"(not {cond})",) + tuple(else_ret))
+            _bset = set(base_asserts)
+            _ga = [a if a in _bset else f"(=> (not {cond}) {a})"
+                   for a in else_st.asserts]
+            st.pending.append((f"(not {cond})",) + tuple(else_ret) + (_ga,))
             self._wrap_pending(then_st, cond)
             path.append(cond)
-            self._adopt(st, then_st)
+            self._adopt(st, then_st, guard=cond, base=base_asserts)
             return "fall"
         # both fall through: merge states with ite on differing values
-        self._adopt(st, self._merge_states(cond, then_st, else_st))
+        self._adopt(st, self._merge_states(cond, then_st, else_st,
+                                            base=base_asserts))
         return "fall"
 
     def _merge_ret_vals(self, cond, t, e):
@@ -791,21 +1084,43 @@ class _SymExec:
         return ("unknown", None)
 
     def _wrap_pending(self, st, wrapper):
-        st.pending = [((f"(and {wrapper} {c})" if c else wrapper), rv, rl)
-                      for (c, rv, rl) in st.pending]
+        st.pending = [((f"(and {wrapper} {c})" if c else wrapper), rv, rl, ra)
+                      for (c, rv, rl, ra) in st.pending]
 
-    def _adopt(self, dst, src):
+    def _adopt(self, dst, src, guard=None, base=None):
         dst.scalar = src.scalar
         dst.group_of = src.group_of
         dst.group_len = src.group_len
         dst.group_ver = src.group_ver
         dst.elem_memo = src.elem_memo
         dst.pending = list(dst.pending) + list(src.pending)
+        if guard is None:
+            dst.asserts = list(src.asserts)
+        else:
+            # Post-if code runs only under `guard`: wrap branch-local
+            # assumptions so they stay sound in later contexts.
+            base_set = set(base or [])
+            dst.asserts = [a if a in base_set else f"(=> {guard} {a})"
+                           for a in src.asserts]
         if getattr(src, "_poisoned", False):
             dst._poisoned = True
 
-    def _merge_states(self, cond, t, e):
+    def _merge_states(self, cond, t, e, base=None):
         merged = t.copy()
+        # asserts: pre-branch facts stay bare; facts derived on both
+        # sides stay bare; branch-local facts get their guard.
+        base_set = set(base or [])
+        merged_asserts = []
+        for a in t.asserts:
+            if a in base_set or a in e.asserts:
+                merged_asserts.append(a)
+            else:
+                merged_asserts.append(f"(=> {cond} {a})")
+        for a in e.asserts:
+            if a in base_set or a in t.asserts:
+                continue
+            merged_asserts.append(f"(=> (not {cond}) {a})")
+        merged.asserts = merged_asserts
         # scalars: ite-merge differences
         for name in set(t.scalar) | set(e.scalar):
             tv = t.scalar.get(name)
@@ -838,10 +1153,10 @@ class _SymExec:
                 keep = True
             if not keep:
                 merged.group_of.pop(name, None)
-        merged.pending = ([(f"(and {cond} {c})" if c else cond, rv, rl)
-                           for (c, rv, rl) in t.pending] +
-                          [(f"(and (not {cond}) {c})" if c else f"(not {cond})", rv, rl)
-                           for (c, rv, rl) in e.pending])
+        merged.pending = ([(f"(and {cond} {c})" if c else cond, rv, rl, ra)
+                           for (c, rv, rl, ra) in t.pending] +
+                          [(f"(and (not {cond}) {c})" if c else f"(not {cond})", rv, rl, ra)
+                           for (c, rv, rl, ra) in e.pending])
         if getattr(t, "_poisoned", False) or getattr(e, "_poisoned", False):
             merged._poisoned = True
         return merged
@@ -855,9 +1170,10 @@ def _expr_text(expr):
         return expr.kind
 
 
-def run_symexec(decl, bv, total_mode=False):
+def run_symexec(decl, bv, total_mode=False, prog=None, caller_qname=None):
     """Build obligations for one fn. Returns the populated _SymExec."""
-    sx = _SymExec(decl, bv, total_mode=total_mode)
+    sx = _SymExec(decl, bv, total_mode=total_mode, prog=prog,
+                  caller_qname=caller_qname)
     st = _State()
     st._ret = None
     st._poisoned = False
@@ -928,15 +1244,15 @@ def run_symexec(decl, bv, total_mode=False):
     final_ret = ret
     final_path = []
     if final_ret is not None:
-        candidates.append((None, final_ret[0], final_ret[1]))
+        candidates.append((None, final_ret[0], final_ret[1], []))
     elif flow != "ret":
-        candidates.append((None, "unknown", None))
+        candidates.append((None, "unknown", None, []))
     if final_ret is not None and not st.pending:
         _set_res(sx, final_ret)
     elif candidates:
         # innermost-first fold: build ite chain
         cur = None
-        for cond, rv, rl in reversed(candidates):
+        for cond, rv, rl, _ra in reversed(candidates):
             if rv == "unknown":
                 cur = ("unknown", None)
                 continue
@@ -964,6 +1280,12 @@ def run_symexec(decl, bv, total_mode=False):
     # a counterexample against a weakened context would be noise)
     if decl.enss and not sx.req_failed:
         est = st.copy()
+        # branch-returned paths contribute their guarded assumptions
+        # (pending snapshots) alongside the final state's asserts
+        for (_c, _rv, _rl, ra) in candidates:
+            for a in ra:
+                if a not in est.asserts:
+                    est.asserts.append(a)
         if sx.res_known and sx.res is not None:
             est.scalar["res"] = sx.res
         if sx.res_known and sx.res_len is not None and not bv:
@@ -978,7 +1300,8 @@ def run_symexec(decl, bv, total_mode=False):
                 sx._obligation(
                     "ens", e, goal, [],
                     f"ens unproven: {_expr_text(e)}",
-                    {"ins": "add a req ruling out the counterexample, or fix the returned value"})
+                    {"ins": "add a req ruling out the counterexample, or fix the returned value"},
+                    asserts=list(est.asserts))
             except _Unsupported:
                 sx.unsupported += 1
     sx.final_state = st
@@ -1037,6 +1360,8 @@ def _script_text(sx):
         lines.append("(push)")
         for a in ob["path"]:
             lines.append(f"(assert {a})")
+        for a in ob.get("asserts", []):
+            lines.append(f"(assert {a})")
         lines.append(f"(assert (not {ob['goal']}))")
         lines.append("(check-sat)")
         lines.append("(pop)")
@@ -1047,7 +1372,7 @@ def _solve_obligations(sx, bv):
     results = []
     base = list(sx.entry_asserts) + list(sx.req_asserts)
     for ob in sx.obligations:
-        context = base + list(ob["path"])
+        context = base + list(ob["path"]) + list(ob.get("asserts", []))
         text = _query_text(sx, context, f"(not {ob['goal']})")
         status, model = solve_query(text)
         entry = {"kind": ob["kind"], "line": ob["line"], "msg": ob["msg"],
@@ -1080,7 +1405,7 @@ def emit_for_fn(prog, qname):
         return {"symbol": qname, "error": "not found", "smt": ""}
     attrs = {a.name: a for a in decl.attrs}
     bv = "bv" in (attrs.get("verify").args if attrs.get("verify") else [])
-    sx = run_symexec(decl, bv)
+    sx = run_symexec(decl, bv, prog=prog, caller_qname=qname)
     return {"symbol": qname, "smt": _script_text(sx),
             "unsupported": sx.unsupported,
             "obligations": sx.obligations,
@@ -1533,8 +1858,8 @@ def prove_equiv(prog, old_q, new_q, bv=False):
         np_.name = op.name
     _rename_param_vars(nd, mapping)
     try:
-        sxo = run_symexec(old_decl, bv)
-        sxn = run_symexec(nd, bv)
+        sxo = run_symexec(old_decl, bv, prog=prog, caller_qname=old_q)
+        sxn = run_symexec(nd, bv, prog=prog, caller_qname=new_q)
     except Exception:
         out["status"] = "unsupported"
         return out
@@ -1560,17 +1885,21 @@ def prove_equiv(prog, old_q, new_q, bv=False):
         m = decl_re.search(d)
         if m:
             old_names.add(m.group(1))
-    new_texts = list(n_declares) + list(sxn.entry_asserts) + list(sxn.req_asserts)
+    n_asserts = list(sxn.final_state.asserts)
+    new_texts = (list(n_declares) + list(sxn.entry_asserts) + n_asserts
+                 + list(sxn.req_asserts))
     new_texts = _uniquify_smt_names(new_texts, old_names, shared)
+    _cut = len(n_declares) + len(sxn.entry_asserts) + len(n_asserts)
     n_declares, n_entry, n_req = (new_texts[:len(n_declares)],
-                                  new_texts[len(n_declares):len(n_declares) + len(sxn.entry_asserts)],
-                                  new_texts[len(n_declares) + len(sxn.entry_asserts):])
+                                  new_texts[len(n_declares):_cut],
+                                  new_texts[_cut:])
     n_res = _uniquify_smt_names([sxn.res[0]], old_names, shared)[0]
     lines = [f"(set-option :timeout {TIMEOUT_MS})",
              f"(set-logic {'QF_BV' if bv else 'QF_LIA'})"]
     lines.extend(sxo.declares)
     lines.extend(n_declares)
-    for a in list(sxo.entry_asserts) + list(sxo.req_asserts) + n_entry + n_req:
+    for a in (list(sxo.entry_asserts) + list(sxo.req_asserts)
+              + list(sxo.final_state.asserts) + n_entry + n_req):
         lines.append(f"(assert {a})")
     goal = f"(= {sxo.res[0]} {n_res})"
     lines.append(f"(assert (not {goal}))")
@@ -1594,7 +1923,137 @@ def proven_results(prog):
     return prove_program(prog, only_marked=True)
 
 
-def prove_program(prog, only_marked=True):
+FUZZ_FALLBACK_ITERATIONS = 256
+_FUZZ_SUPPORTED_TYS = {"int", "refined", "bool", "str", "bytes", "list",
+                       "dict", "set", "result", "opt", "enum", "struct",
+                       "vec", "float"}
+
+
+def _fuzz_value_json(v):
+    if isinstance(v, tuple):
+        return [_fuzz_value_json(x) for x in v]
+    if isinstance(v, list):
+        return [_fuzz_value_json(x) for x in v]
+    if isinstance(v, dict):
+        return {str(k): _fuzz_value_json(x) for k, x in v.items()}
+    return v
+
+
+def _fuzz_gen(ty, rng, prog, depth=0):
+    # gen_value with wide ints recentered around 0 a third of the
+    # time (mirrors equiv._equiv_gen): gen_value's window is
+    # anchored at the type's lo bound, so reqs like x >= 0 on i64
+    # would never be exercised.
+    from .fuzz import _bounds, gen_value
+    if ty and ty[0] == "int":
+        if rng.random() < 0.35:
+            lo, hi = _bounds(ty)
+            return max(lo, min(hi, rng.randint(-100, 100)))
+    elif ty and ty[0] == "refined" and ty[1][0] == "int":
+        if rng.random() < 0.35:
+            lo, hi = ty[2]
+            nlo, nhi = max(lo, -100), min(hi, 100)
+            if nlo <= nhi:
+                return rng.randint(nlo, nhi)
+    return gen_value(ty, rng, prog, depth)
+
+
+def _fuzz_run(prog, qname, decl, param_tys, make_machine):
+    # run_prop-shaped loop targeting FUZZ_FALLBACK_ITERATIONS
+    # *executed* (req-satisfying) cases within an attempt budget.
+    # Returns {"ok", "executed", "skipped", and on failure
+    # "values"/"error"} with the counterexample delta-shrunk.
+    import random
+    from .fuzz import _reqs_hold, _shrink
+    from .runtime import RiftTrap
+    rng = random.Random(0)
+    machine = make_machine(0)
+    executed = 0
+    skipped = 0
+    attempts = 0
+    while executed < FUZZ_FALLBACK_ITERATIONS and attempts < 8192:
+        attempts += 1
+        args = [_fuzz_gen(param_tys[i] if i < len(param_tys) else ("any",),
+                          rng, prog)
+                for i in range(len(decl.params))]
+        env = {prm.name: v for prm, v in zip(decl.params, args)}
+        try:
+            if not _reqs_hold(decl, env, qname):
+                skipped += 1
+                continue
+        except RiftTrap:
+            skipped += 1
+            continue
+        executed += 1
+        try:
+            machine.call_checked(qname, args)
+        except RiftTrap as trap:
+            if trap.code == "E171" and trap.detail.get("kind") == "req":
+                executed -= 1
+                skipped += 1
+                continue
+            if trap.code in ("E901", "E902", "E163", "E903"):
+                # Resource/capability trap (fuel, memory, call
+                # depth): an execution-model artifact, never a
+                # contract counterexample — count as skipped and
+                # keep sampling (e.g. deep-but-terminating @total
+                # recursion). @total termination itself is never
+                # affected by fuzzing either way.
+                executed -= 1
+                skipped += 1
+                continue
+            counter = _shrink(make_machine, prog, qname, decl, param_tys,
+                              args, trap)
+            return {"ok": False, "executed": executed, "skipped": skipped,
+                    "values": counter[0],
+                    "error": f"{trap.code}: {trap.msg}"}
+    return {"ok": executed > 0, "executed": executed, "skipped": skipped}
+
+
+def _fuzz_safety_fallback(prog, qname, decl, make_machine):
+    # Tier-1 prop-fuzz fallback after SMT unknown (E232): a found
+    # counterexample is a real refutation; a clean run is only ever
+    # "unproved_fuzz_ok" (never "proved", so it can never elide
+    # checks in cgen — only SMT unsat does that). @total termination
+    # is untouched. Returns (payload, counterexample_or_None, error).
+    effects = set(getattr(decl, "effects", []) or [])
+    bad = sorted(effects - {"IO"})
+    if bad:
+        return ({"skipped": True,
+                 "reason": "unmocked effects: " + ", ".join(bad)}, None, None)
+    sig = prog.fns.get(qname)
+    param_tys = [pty for (_n, pty, _o, _s) in sig.params] if sig else []
+    for ty in param_tys:
+        if not ty or ty[0] not in _FUZZ_SUPPORTED_TYS:
+            return ({"skipped": True,
+                     "reason": "unsupported param type for fuzzing"}, None, None)
+    param_tys = list(param_tys) + [("any",)] * max(0, len(decl.params) - len(param_tys))
+    try:
+        res = _fuzz_run(prog, qname, decl, param_tys, make_machine)
+    except Exception as ex:
+        return ({"skipped": True, "reason": f"fuzz error: {ex}"}, None, None)
+    executed = int(res.get("executed", 0))
+    skipped_n = int(res.get("skipped", 0))
+    if res.get("ok"):
+        if executed <= 0:
+            return ({"skipped": True,
+                     "reason": "no req-satisfying inputs generated",
+                     "cases": 0}, None, None)
+        return ({"cases": executed, "skipped": skipped_n,
+                 "passed": True}, None, None)
+    if executed <= 0 and not res.get("values"):
+        return ({"skipped": True,
+                 "reason": "no req-satisfying inputs generated",
+                 "cases": 0}, None, None)
+    cx = {}
+    values = res.get("values") or []
+    for i, prm in enumerate(decl.params):
+        if i < len(values):
+            cx[prm.name] = _fuzz_value_json(values[i])
+    return ({"cases": executed, "skipped": skipped_n, "passed": False}, cx,
+            str(res.get("error", "fuzz counterexample")))
+
+def prove_program(prog, only_marked=True, make_machine=None):
     results = []
     for qname, sig in sorted(prog.fns.items()):
         decl = sig.decl
@@ -1622,7 +2081,8 @@ def prove_program(prog, only_marked=True):
                  "term_obligations": len(term_info["obligations"]) if term_info else 0}
         if is_verify or is_total:
             bv = bool(is_verify and "bv" in attrs["verify"].args)
-            sx = run_symexec(decl, bv, total_mode=bool(is_total))
+            sx = run_symexec(decl, bv, total_mode=bool(is_total),
+                             prog=prog, caller_qname=qname)
             entry["mode"] = "bv" if bv else "int"
             entry["smt"] = _script_text(sx)
             if term_info and term_info["queries"]:
@@ -1660,5 +2120,24 @@ def prove_program(prog, only_marked=True):
                 if agg == "proved" and eq["status"] == "unsupported":
                     agg = "unsupported"
                 entry["status"] = agg
+        # E232 -> Tier-1 fuzz fallback (make_machine supplied by CLI
+        # callers with a lowered program; elision paths pass None).
+        # A fuzz pass is never "proved"; @total status is untouched.
+        if entry.get("status") == "unknown" and make_machine is not None:
+            payload, cx, err = _fuzz_safety_fallback(prog, qname, decl,
+                                                     make_machine)
+            if cx is not None:
+                entry["status"] = "refuted"
+                entry["fuzz"] = payload
+                entry["detail"] = list(entry.get("detail") or []) + [{
+                    "kind": "fuzz", "line": 0,
+                    "msg": f"Tier-1 fuzz counterexample (after E232): {err}",
+                    "status": "refuted", "fix": None, "counterexample": cx}]
+                entry["obligations"] = len(entry["detail"])
+            elif payload.get("passed"):
+                entry["status"] = "unproved_fuzz_ok"
+                entry["fuzz"] = payload
+            else:
+                entry["fuzz"] = payload
         results.append(entry)
     return results

@@ -3,11 +3,12 @@
 //! Python uses generators (`yield from`) for scheduling points;
 //! this port uses an explicit frame stack with the same semantics:
 //! a frame steps until it yields, completes, or traps. Scheduler
-//! activity (`_sched_active`) is reproduced exactly, including the
-//! depth-accounting quirk (execute_gen increments, both
-//! execute_gen and _exec_gen decrement in their finally blocks for
-//! a net -1 per completed checked call, and -1 per poll/branch
-//! frame).
+//! activity (`_sched_active`) is reproduced exactly. Depth
+//! accounting is balanced (+1 in execute_gen's entry, -1 when the
+//! Exec frame pops — `owe`); an earlier Python double-decrement
+//! (net -1 per call) drifted the counter negative under repeated
+//! deep calls, disabling the E163 depth check — fixed in both
+//! engines so MAX_DEPTH fires at true nesting depth.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -449,7 +450,7 @@ impl<'a> Machine<'a> {
             stop_bids: Vec::new(),
             sizes: sizes_map(fn_rc),
             freed: Vec::new(),
-            owe: 2,
+            owe: 1,
             pending: None,
             child: None,
         })))
@@ -832,7 +833,7 @@ fn poll_step(m: &mut Machine, p: &mut PollFrame, children: &mut Vec<Frame>) -> T
             stop_bids: Vec::new(),
             sizes: sizes_map(&pfn),
             freed: Vec::new(),
-            owe: 1,
+            owe: 0,
             pending: None,
             child: None,
         }));
@@ -1908,7 +1909,7 @@ fn make_sched_par(m: &Machine, e: &ExecFrame, inst: &Json) -> Frame {
             stop_bids: vec![stop],
             sizes: sizes_map(&e.fn_rc),
             freed: Vec::new(),
-            owe: 1,
+            owe: 0,
             pending: None,
             child: None,
         }))]);

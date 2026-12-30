@@ -552,8 +552,12 @@ class Machine:
             return rv.value
         except _ReturnNone:
             return None
-        finally:
-            self.depth -= 1
+        # NOTE: depth is incremented/decremented by execute_gen
+        # only. (An earlier _exec_gen finally also decremented,
+        # netting -1 per call: the counter drifted negative under
+        # repeated deep calls, E163 went inert, and the Python
+        # interpreter eventually blew the C stack. Balanced now;
+        # MAX_DEPTH fires at true nesting depth in both engines.)
 
     # ------------------------------------------------------------ helpers
     def _bindings(self, slots):

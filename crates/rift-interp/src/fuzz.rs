@@ -378,7 +378,7 @@ fn fails<'a>(
     }
 }
 
-fn shrink<'a>(
+pub(crate) fn shrink<'a>(
     make_machine: &dyn Fn(i64) -> Machine<'a>,
     prog: &Prog,
     qname: &str,

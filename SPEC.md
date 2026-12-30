@@ -257,8 +257,24 @@ division-by-zero becomes an individual obligation under a 2s solver
 timeout: `unsat` proves it, `sat` yields `E230` with the filtered
 counterexample model (params and `<param>_len`), `unknown` yields
 `E232` — never a silent pass. Constructs outside the modelled subset
-(loop bodies, user calls, struct fields) count as `unsupported` and
-downgrade the fn status instead of being dropped.
+(loop bodies, struct fields) count as `unsupported` and downgrade
+the fn status instead of being dropped. User calls are handled by
+compositional opaque summaries: the callee's `req` clauses become
+caller obligations (proved before its `ens` is assumed), the result
+is a fresh variable constrained by the return-type invariants
+(refined ranges honored in both modes) and by the modelled `ens`
+clauses with `old(param)` rewritten to the caller's pre-call
+argument, branch-local assumptions are guard-wrapped on merge, and
+only mutable (collection) arguments are havoced — so messy callees
+(loop bodies, `extern`s) stay summarised while their callers remain
+provable. On `E232` (SMT unknown) the prover falls back to Tier-1
+prop-fuzzing (256 executed req-valid cases): a shrunk counterexample
+refutes (`E230`), a clean run is reported as `unproved_fuzz_ok`
+(still `E232`, with a `fuzz:{cases,skipped,passed}` payload) —
+never `proved`, so fuzzing can never elide runtime checks in cgen
+(only SMT `unsat` does); `@total` termination is diagnostic-only
+under fuzzing, and unmocked effects (`!FS`, `!Net`, ...) or
+unsupported parameter types degrade to a clean `fuzz_skipped`.
 
 `@equiv(ref)` on a fn declares it equivalent to `ref` (same module, or
 `mod::fn`); the checker requires the target to exist with matching
@@ -444,9 +460,10 @@ backend and asserts byte-identical stdout and trap lines.
    keys), `Result`, `try`, and closures (including `callval`,
    `map`/`filter` callbacks, and `Mutex.with_lock`).
    Cranelift/LLVM remain roadmap for the Rust port.
-2. **Tier-2 SMT** covers the modelled subset above; full functional
-   translation (loops with invariants, interprocedural summaries,
-   array contents beyond lengths) is roadmap.
+2. **Tier-2 SMT** covers the modelled subset above plus opaque
+   callee summaries (§6); full functional translation (loops with
+   invariants, deeper interprocedural summaries, array contents
+   beyond lengths) is roadmap.
 3. `@derive(...)` supports `Eq`, `Hash`, `Json`, `Cli` on struct
    types and `Eq`, `Hash`, `Json` on enums (see §3). `Sql` and
    other traits, `Cli` on enums, and `@derive` on aliases are

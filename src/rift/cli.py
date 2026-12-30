@@ -641,7 +641,16 @@ def _cmd_prove(args, loaded, agent):
     if diags:
         emit_diags(diags, filemap, agent)
         return 1
-    results = prove_program(prog, only_marked=True)
+    from .interp import Machine as _Machine
+    from .runtime import Ctx as _Ctx
+    _fns, _h, _k, _b = lower_cached(prog, checker, root, files)
+
+    def _make_machine(seed):
+        _ctx = _Ctx(fuel=10_000_000, seed=int(seed), deterministic=True,
+                    fs_root=os.getcwd(), net_allowed=False)
+        return _Machine(prog, _fns, _ctx, enforce_contracts=True)
+
+    results = prove_program(prog, only_marked=True, make_machine=_make_machine)
     if args.emit_smt:
         for r in results:
             print(f";; {r['symbol']} status={r['status']}")
@@ -683,10 +692,12 @@ def _cmd_prove(args, loaded, agent):
                     eprint(f"{r['symbol']}:{line}: E232 {diag['msg']}")
                 worst = 1
         if agent:
-            print(json.dumps({"symbol": r["symbol"], "status": r["status"],
-                              "obligations": r["obligations"],
-                              "unsupported": r["unsupported"]},
-                             separators=(",", ":")))
+            _line = {"symbol": r["symbol"], "status": r["status"],
+                     "obligations": r["obligations"],
+                     "unsupported": r["unsupported"]}
+            if r.get("fuzz") is not None:
+                _line["fuzz"] = r["fuzz"]
+            print(json.dumps(_line, separators=(",", ":")))
         else:
             print(f"{r['symbol']}: {r['status']} "
                   f"({r['obligations']} obligations, {r['unsupported']} unsupported)")
