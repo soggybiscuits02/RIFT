@@ -1,12 +1,14 @@
-# RIFT v0.1 — Locked Specification
+# RIFT v0.4 — Locked Specification
 
 RIFT is a programming language optimized for AI coding agents: minimal
 tokens, canonical byte-exact formatting, explicit effects/contracts,
 tiered verification, and a single-binary toolchain (`rift`).
 
-This document is the normative v0.1 spec for the implementation in
-`src/rift/`. Where the implementation is a deliberate subset, it says
-so under *v0.1 limitations*.
+This document is the normative v0.4 spec for the implementations in
+`src/rift/` (Python reference) and `crates/` (Rust port) — both
+byte-identical on every surface (see RUST_PORT.md). Where the
+implementation is a deliberate subset, it says so under
+*limitations* (§10).
 
 ## 1. Lexical structure
 
@@ -318,8 +320,9 @@ bindings; prop failures carry the shrunk minimal counterexample.
 
 ## 8. CLI
 
-One binary: `rift init|check|run|build|test|sandbox|fmt|map|slice|
-patch|record|replay|mcp|spec|eval|migrate|import-py|import-ts`.
+One binary: `rift init|check|run|sandbox|record|replay|test|equiv|
+build|fmt|map|impact|slice|patch|tools|mutate|bindgen|mcp|dev-mcp|
+daemon|spec|eval|migrate|import-py|import-ts` (25 subcommands).
 
 Two entry points ship with identical agent/human rendering:
 `python3 -m rift` (the full surface) and the single static native
@@ -354,10 +357,11 @@ the threaded/wasm/trace mode conflicts).
 - `equiv <old> <new> [--all] [--prove] [--fuel=N] [--iterations=N] [--seed=N]` — differential equivalence of two fns (or, with `--all`, every `@equiv` pair in the program): Tier-1 fuzz feeds identical req-valid inputs to fresh identical seeded machines and greedily shrinks any divergence (value, trap code, or captured output); `--prove` first tries the Tier-2 SMT proof and only believes a refutation that reproduces under the interpreter. Exit 0 = equivalent/proved, 1 = divergent/refuted, 2 = unresolved (unsupported / solver-missing) or error; `--agent` emits one JSON object.
 - `bindgen <header.h> [-o OUT]` — generate `extern fn` declarations
   from simple C prototypes (unsupported constructs → TODO comments).
-- `build [--release] [--wasm] [--emit-c] [-o OUT] [--threaded] [--link-obj=FILE]... [--link=LIB]...`
+- `build [--release] [--wasm] [--emit-c] [--zipapp|--lib] [-o OUT] [--threaded] [--link-obj=FILE]... [--link=LIB]...`
   — native binary (`--wasm`: WASI module; `--emit-c`: write the
   generated C source to `OUT.c` instead of compiling — byte-identical
-  across engines). `--release` is an opt-in
+  across engines; `--zipapp`/`--lib`: single-file self-contained
+  Python executable). `--release` is an opt-in
   production profile: `-O3`, no fuel/depth metering (`E901`/`E163`
   do not fire), tail-recursive scalar fns lowered to loops (TCO).
   Tier-2-proved `@verify`/`@total` fns additionally skip overflow /
@@ -468,7 +472,7 @@ All three backends (interpreter, native, WASI) agree exactly:
 `tests/test_backends.py` runs the same programs on every available
 backend and asserts byte-identical stdout and trap lines.
 
-## 10. v0.1 limitations (explicit, not hidden)
+## 10. Limitations (explicit, not hidden)
 
 1. **Execution engines**: RIR runs on three backends with locked
    cross-backend semantics (see "Cross-backend semantics" below):

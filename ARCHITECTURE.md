@@ -1,9 +1,11 @@
-# RIFT v0.1 — Architecture
+# RIFT v0.4 — Architecture
 
-A complete, working compiler pipeline in a single stdlib-only Python
-package (`src/rift/`), structured so each module maps 1:1 onto the
-planned Rust crates. The design goal is the pipeline shape that makes
-the agent-economics properties (canonical text, content-addressed
+Two complete implementations of one design: a stdlib-only Python
+reference (`src/rift/`) and a zero-dependency Rust port (`crates/`)
+shipping as a single static binary. Both run the identical pipeline
+and agree byte-for-byte on diagnostics, caches, generated C, and
+execution. The design goal is the pipeline shape that makes the
+agent-economics properties (canonical text, content-addressed
 caching, NDJSON diagnostics, capability sandbox) structural rather
 than bolted on.
 
@@ -25,37 +27,48 @@ rir.py              RIR lowering (register IR) + passes:
 interp.py           RIR executor under runtime.Ctx:
   │                   fuel E901 / mem E902 / caps E903, mocks, .rlog
   ▼
-cli.py              rift binary: check/run/test/sandbox/build/fmt/
-                    map/slice/patch/record/replay/mcp/spec/eval/...
+cli.py              rift binary (25 subcommands): init/check/run/
+                    sandbox/build/test/equiv/fmt/map/slice/patch/
+                    tools/mutate/bindgen/mcp/dev-mcp/daemon/spec/
+                    eval/migrate/import-py/import-ts/record/replay
 ```
 
 Supporting modules: `store.py` (content-addressed item index +
 cache), `fuzz.py` (Tier-1 prop/verify), `contracts.py` (req/ens
-runtime evaluation), `prove.py` (Tier-2 SMT-LIB2), `mcp.py`
-(`@tool` → MCP stdio), `migrate.py` (import-py/import-ts/migrate),
-`spec_text.py` (bundled compact spec).
+runtime evaluation), `prove.py` (Tier-2 SMT-LIB2), `equiv.py`
+(`@equiv` differential fuzz + Tier-2 fallback), `mutate.py`
+(mutation testing), `dialect.py` (Python-accented source tolerance:
+warn-and-canonicalize), `devmcp.py` (`rift dev-mcp` + warm daemon,
+incl. transactional `rift_tx`), `mcp.py` (`@tool` → MCP stdio),
+`bindgen.py` (C headers → `extern fn`), `migrate.py`
+(import-py/import-ts/migrate), `spec_text.py` (bundled compact
+spec). The Rust crates mirror this 1:1 (see table below).
 
-## Why Python for v0.1
+## Two implementations, one semantics
 
-The sandbox that produced this codebase has no Rust toolchain, and
-RIFT's own axiom #1 is *zero setup*. Stdlib Python is the fastest
-path to a genuinely runnable, testable compiler on any machine.
-Every module is deliberately dependency-free and mirrors the Rust
-crate it will become:
+Python came first (zero setup: stdlib only, runnable anywhere) and
+remains the reference oracle. The Rust port (`crates/`, zero
+external crates — BLAKE2b and JSON are in-tree) transcribes it
+module-for-module; parity is enforced by the golden corpus, the
+cross-backend suite (Python interp ≡ Rust interp ≡ native ≡ WASI),
+binary-level CLI parity tests, and byte-identical generated C.
+`scripts/build-rift.sh` produces the single static `rift` binary
+(cold start ~2 ms, no interpreter); `rift build --zipapp` packages
+the Python toolchain the other way. See [RUST_PORT.md](RUST_PORT.md).
 
-| Python module | Rust crate (roadmap) | Responsibility |
+| Python module | Rust crate | Responsibility |
 |---|---|---|
-| `lexer.py`, `parser.py`, `ast_nodes.py`, `fmt.py` | `rift-syntax` | tokens, AST, canonical printer |
-| `types.py` | `rift-types` | Tier-0 checker |
-| `rir.py` | `rift-rir` | RIR + Perceus/fuel passes |
-| `interp.py`, `runtime.py` | `rift-rt` + `rift-codegen` | Ctx runtime; interpreter today, Cranelift JIT in the same seat tomorrow |
-| `store.py` | `rift-store` | item index, slice/patch, BLAKE2b content cache (BLAKE3 in Rust) |
-| `fuzz.py`, `prove.py` | `rift-verify` | Tier-1/Tier-2 |
-| `cli.py`, `mcp.py`, `migrate.py` | `rift-cli`, `rift-mcp` | binary + agent surfaces |
+| `lexer.py`, `parser.py`, `ast_nodes.py`, `fmt.py`, `ast_projection.py` | `rift-core` (syntax) | tokens, AST, canonical printer, tagged-JSON projection |
+| `types.py`, `derive.py`, `dialect.py` | `rift-core` (checker) | Tier-0 checker, `@derive` lowering, dialect tolerance |
+| `store.py` | `rift-core` (store) | item index, slice/patch, BLAKE2b content cache |
+| `rir.py` | `rift-rir` | RIR lowering + Perceus/fuel passes (byte-identical RIR JSON) |
+| `interp.py`, `runtime.py`, `contracts.py`, `fuzz.py`, `prove.py`, `equiv.py`, `mutate.py` | `rift-interp` | interpreter, Ctx runtime, verifier, prover |
+| `cgen.py` | `rift-cgen` | RIR → C11 emitter + gcc/zig-cc driver (byte-identical C) |
+| `cli.py`, `mcp.py`, `devmcp.py`, `bindgen.py`, `migrate.py`, zipapp | `rift-cli` (+ `riftd`) | static binary: full CLI, MCP servers, daemon, packaging |
 
 The RIR is plain JSON-serialisable dicts precisely so the cache,
-the `--wasm` payload, and a future Cranelift backend all consume
-the *same* IR.
+both interpreters, both C emitters, and the `--wasm` payload all
+consume the *same* IR.
 
 ## Key design decisions
 
@@ -105,16 +118,16 @@ and shrinks those to a minimal counterexample.
 - Cache: second `check` reports 3 hits / 0 misses for the admin
   example; comment-only edits keep hits.
 
-These are interpreter numbers; the architecture's latency claims
-(Cranelift JIT <30ms) belong to the Rust port roadmap in SPEC.md
-§10 and are **not** claimed for v0.1. Native codegen exists today:
-RIR -> C -> gcc (native) and the same C via `zig cc` (WASI) —
-`cgen.py`. Measured on `bench/fib.rf` (30 x fib(22), best of 5,
-this sandbox; see `bench/RESULTS.md`): interpreter
-10993.8 ms, native 5.6 ms, WASI under Node 38.0 ms (scalar-specialized
-codegen; raw C ≈2 ms) — identical output on
-all three, and identical trap behaviour per SPEC.md
-"Cross-backend semantics". The same harness (`bench/bench.py`)
+Native codegen: RIR -> C -> gcc (native) and the same C via
+`zig cc` (WASI) — `cgen.py` / `rift-cgen`, byte-identical output.
+Measured on `bench/fib.rf` (30 x fib(22), best of 5, this sandbox;
+see `bench/RESULTS.md`): interpreter 10184.4 ms, native 5.6 ms,
+native `--release` 1.0 ms (process-start floor), WASI under Node
+37.2 ms (scalar-specialized codegen; raw C ≈2 ms) — identical
+output on all backends, and identical trap behaviour per SPEC.md
+"Cross-backend semantics". The static Rust binary itself starts
+cold in ~2 ms and `check` auto-daemonizes to ~1 ms warm
+round-trips, removing interpreter startup from the agent loop. The same harness (`bench/bench.py`)
 also tracks the agent metrics: context tokens for an edit task
 (raw file vs `rift slice` vs `rift map`, chars as the exact proxy)
 and edit-to-diagnosis latency via `rift patch --verify --agent`
@@ -123,49 +136,30 @@ and edit-to-diagnosis latency via `rift patch --verify --agent`
 
 ## Roadmap (in order)
 
-1. Native codegen v2: RIR → Cranelift (JIT for `run`/`test`,
-   object for `build`) in the Rust port. The v0.1 C backend
-   (gcc native + zig WASI, `cgen.py`) is the working reference.
-   Interim throughput work in `cgen.py`: `Val` structs bump-allocate
-   from a per-thread arena (generated code never frees `Val`s;
-   memory accounting stays logical), measured 2026-12-29 on this
-   sandbox (best-of-5, bench/fib.rf): native 369.5→240.8ms across
-   machines/runs is NOT the claim — same-machine arena-vs-calloc was
-   ~1.4x, and WASI improved 2411.9→344.5ms in the regenerated table
-   (wasi-libc calloc dominated). **Scalar-signature specialization
-   landed**: fns with all-scalar signatures (`i64/u64/f64/bool`) and
-   scalar-only RIR bodies (conservative eligibility fixpoint; dead
-   blocks excluded via reachability) get unboxed `_s` C helpers with
-   checked arithmetic, behind thin `Val` adapters — measured
-   2026-12-29 (best-of-5 incl. startup): native 240.8→5.6ms, WASI
-   344.5→38.0ms on bench/fib.rf; raw C `-O2` reference ≈2ms.
-   `req`/`ens`/`old()` also lowered to native guards
-   (`contractcheck`/`snapcopy`, spliced at entry/exit; straight-line
-   contract exprs on regular fns), closing the last backend parity
-   hole except `async` + branching contract expressions.
-2. Rust port crate-by-crate per the table above (the Python
-   implementation is the reference semantics + test oracle).
-3. SMT: Tier-2 landed for the modelled subset (`@verify` QF_LIA
-   length/slice axioms + `@verify(bv)` QF_BV overflow obligations,
-   `E230` counterexamples, `E232` timeouts, `old()` snapshots);
-   remaining: full functional translation (loop invariants,
-   interprocedural summaries, array contents). `@total(dec x)`
-   termination landing: direct self-calls must decrease the measure,
-   whiles decrease it or raise a counter to a fixed bound (`E221`
-   counterexamples); mutual recursion is unsupported, loudly.
-4. Threaded native `par` — **landed** (`--threaded`, native only):
-   cgen extracts each par branch's block range into its own C
-   function run on a pthread (`pthread_create`/`pthread_join`),
-   with a per-branch arg struct (slot pointers + captured registers)
-   and per-thread fuel/memory state merged back at join; `Mutex`
-   becomes a real `pthread_mutex_t`. Sequential remains the default
-   everywhere (deterministic `.rlog` replay); `--threaded` combined
-   with `--wasm`/`--trace`/`record`/`replay` fails loudly (`E095`).
-   Worker traps (`E901`/`E902`/`E152`/…) record into the branch arg
-   header (`tp_on_worker_trap` hook in `trap_now`, `pthread_exit`)
-   and re-trap deterministically at join in branch order.
-   (`par`/`Mutex[@lvl]` lower with Tier-0 E150/E151 checks and
-   interpreter interleaving exploration; stackless `async` lowers
-   to poll state machines; `@derive` lowers AST-to-AST in
-   `prepare_program`.)
-5. `riftd` daemon + LMDB store replacing the file cache.
+Landed: native codegen (RIR → C → gcc/zig-cc) with scalar-signature
+specialization and arena allocation, threaded native `par`
+(`--threaded`, `pthread_mutex_t`, worker traps deterministically
+re-raised at join), the complete Rust port with zero-Python parity
+(static binary + byte-identical C + `--emit-c` + `--zipapp`),
+`riftd` daemon/MCP serving, warm auto-daemon `check`, Tier-2
+`@verify`/`@verify(bv)`/`@total` over the modelled subset plus
+compositional callee summaries with fuzz fallback, `@equiv`
+differential equivalence, and transactional `rift_tx` patching with
+spec locking. (Historical detail: `RUST_PORT.md`.)
+
+Remaining, in order:
+
+1. **Cranelift backend** in the Rust port (JIT for `run`/`test`,
+   object for `build`) — the C backend is the working reference and
+   would be replaced, not extended, by Cranelift.
+2. **Full SMT**: loop invariants, deeper interprocedural summaries,
+   array contents beyond lengths, mutual `@total` (today: modelled
+   subset + opaque summaries; unmodelled constructs downgrade to
+   `unsupported`/`E232`, never silent).
+3. **Capability stdlib batteries** (`regex`, `proc`, `db`) behind
+   effect tags; today native libraries bind via `extern fn` +
+   `--link` (e.g. sqlite3), and `env`/`fs`/`net`/`http`/`clock`/
+   `rand` are built in.
+4. **Broader native coverage**: branching contract expressions and
+   contracts on `async` fns (interpreter-enforced today), unboxed
+   slice/struct specialization for vectorizable hot loops.
