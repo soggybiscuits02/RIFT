@@ -13,6 +13,7 @@
 - [Tech Stack](#tech-stack)
 - [Getting Started](#getting-started)
 - [Usage](#usage)
+- [Integrating into your harness](#integrating-into-your-harness)
 - [Roadmap](#roadmap)
 - [Contributing](#contributing)
 - [License](#license)
@@ -219,6 +220,151 @@ fn main() !IO:
 ```
 
 More examples (contracts, derives, `par`, async, FFI): [`examples/`](examples/). Every command: `rift <cmd> --help`. Agent cheat-sheet: `rift spec --compact`.
+
+## Integrating into your harness
+
+RIFT is built to sit inside an agent loop. There are four ways in —
+pick by how your harness talks:
+
+| Path | Use when | Cost |
+|---|---|---|
+| **CLI + `--agent`** | any language, subprocess per call | cold ~2 ms (static binary) / ~80 ms (Python) |
+| **`rift dev-mcp`** (MCP stdio) | your harness speaks MCP | one persistent process |
+| **`rift daemon`** (unix socket) | custom harness, lowest latency | ~1 ms/call, warm |
+| **`rift mcp` / `rift tools`** | expose *your* RIFT fns as tools | per-program server or schema export |
+
+`check` bridges the first two for you: the first `rift check` against
+a target auto-spawns a detached warm daemon for it (per-target
+socket under `$TMPDIR`, idle-exit after 15 minutes), so even plain
+CLI calls get warm round-trips after the first one.
+
+### 1. CLI subprocess + NDJSON (zero dependencies)
+
+Every command supports `--agent` (or `RIFT_AGENT=1`): one JSON
+object per line on stdout, diagnostics with exact byte spans,
+`have`/`need`, and machine-applicable fixes:
+
+```sh
+rift check --agent main.rf
+# {"id":"E201","loc":"main.rf:2:3","sym":"main::main","msg":"missing effect !IO in function signature","have":"pure","need":"!IO","fix":{"line":2,"col":3,"offset":9,"ins":" !IO"}}
+```
+
+Exit codes: `0` ok · `1` diagnostics/tests failed · `2` usage ·
+`3` solver missing (Tier-2 only). The loop an agent needs is a
+handful of subcommands — `map` (project skeleton, ~60 tokens),
+`slice`/`impact` (one symbol's context + callers), `check`,
+`test --blame` (failures carry the causal blame slice), `patch
+--verify`, `equiv`, `mutate`. Minimal Python driver:
+
+```python
+import json, subprocess
+
+def rift(*args):
+    p = subprocess.run(["rift", *args], capture_output=True, text=True)
+    rows = [json.loads(x) for x in p.stdout.splitlines() if x.strip()]
+    return p.returncode, rows
+
+rc, rows = rift("check", "--agent", "main.rf")
+for d in rows:  # diagnostic rows carry an "id"; the summary row does not
+    if "id" in d:
+        print(d["id"], d.get("loc"), d["msg"], "| need:", d.get("need", ""))
+test_rc, _ = rift("test", "--agent", "--blame", "main.rf")
+```
+
+### 2. MCP: `rift dev-mcp` (recommended for agent harnesses)
+
+One stdio process serves the whole editing loop as MCP tools —
+standard MCP client config (Claude Code, Cursor, custom):
+
+```json
+{
+  "mcpServers": {
+    "rift": {
+      "command": "rift",
+      "args": ["dev-mcp", "."],
+      "env": { "RIFT_LOCK_SPEC": "1" }
+    }
+  }
+}
+```
+
+Tools (server name `rift-dev-mcp`, protocol 2024-11-05):
+
+| Tool | Does | Key parameters |
+|---|---|---|
+| `rift_map` | project skeleton (`level="modules"` for counts-only) | `module`, `query` |
+| `rift_slice` | one symbol's current source (+ hash) | `symbol` |
+| `rift_impact` | callers + affected tests for a symbol | `symbol` |
+| `rift_patch` | replace one symbol; verified in memory, written only when clean | `verify_mode`: `check`\|`test`\|`prove`\|`none`; `expect_hash` (E090 stale guard); `include_slice` (fresh slice inline on failure); `auto_fix` |
+| `rift_tx` | atomic multi-symbol transaction — whole program verified, all files written or none (`rolled_back: true` on failure) | `patches[]`, `verify_mode`, `lock_spec` (E092) |
+| `rift_check` | Tier-0 diagnostics | `auto_fix`, `include_slice`, `lock_spec` |
+| `rift_test` | run `test`/`prop`/`verify` suites | `filter`, `blame: true` |
+| `rift_equiv` | differential equivalence of two fns | `prove: true` for Tier-2 first |
+| `rift_mutate` | surviving mutants of one symbol | `max_mutants` |
+
+Results: `tools/call` returns the JSON payload as `content[0].text`
+(and `structuredContent` where applicable); `rift_map`/`rift_slice`
+return plain text. Failures are data, never crashes:
+`{"ok": false, "id": "E090", "msg": ...}`, and a failed patch/tx
+never touches a file. Set `expect_hash` from the slice header to
+make concurrent edits fail loudly instead of clobbering.
+
+### 3. Warm daemon socket (custom harnesses, lowest latency)
+
+Same handlers over a unix socket, newline-delimited JSON —
+`{"id": 1, "tool": "rift_patch", "arguments": {...}}` →
+`{"id": 1, "result": {...}}`:
+
+```sh
+rift daemon /tmp/rift.sock . &   # ~1 ms/call, detects out-of-band edits
+```
+
+```python
+from rift.devmcp import daemon_call  # ships with the Python toolchain
+
+res = daemon_call("/tmp/rift.sock", "rift_patch", {
+    "symbol": "add",
+    "replacement": "@tool\npub fn add(a: i64, b: i64) -> i64:\n  ret a + b + 0\n",
+    "verify_mode": "test",
+})
+assert res["ok"], res  # nothing was written if this fails
+```
+
+`RIFT_DAEMON_SOCK` points the auto-daemon at your socket;
+`RIFT_NO_DAEMON=1` (or `check --no-daemon`) forces in-process.
+
+### 4. Expose your own RIFT functions as tools
+
+Mark functions `@tool pub fn` and either serve them over MCP
+(`rift mcp .` — `initialize`/`tools/list`/`tools/call`, results in
+`structuredContent`) or export schemas for an SDK you already use —
+one JSON value on stdout, ready to splice into a request:
+
+```sh
+rift tools --format=openai .       # OpenAI function calling
+rift tools --format=anthropic .    # Anthropic tool_use
+rift tools --format=jsonschema .   # raw names + JSON Schemas
+rift tools --format=mcp .          # MCP tool list
+```
+
+### Integration contract
+
+- **Deterministic**: seeded RNG/clock, canonical formatting — safe
+  to cache, diff, and replay (`record`/`replay` .rlog traces).
+- **Never writes on failure**: `patch`/`rift_tx` verify in memory
+  first (unless `verify_mode="none"`); `--lock-spec` additionally
+  refuses edits that weaken locked `req`/`ens`/`@total`/`@verify`/
+  `@equiv` headers (E092).
+- **Fixes are data**: `fix = {line, col, offset, ins}` is a byte
+  insertion an agent can apply directly; `check --fix` applies the
+  safe subset itself.
+- **Env knobs**: `RIFT_AGENT=1` (NDJSON everywhere) ·
+  `RIFT_NO_DAEMON=1` · `RIFT_DAEMON_SOCK` · `RIFT_LOCK_SPEC=1`.
+
+Measured end-to-end (scripted agent, [bench/AGENT_EVAL.md](bench/AGENT_EVAL.md)):
+warm daemon vs cold baseline — same passes, **3.84× fewer tokens,
+1.9× fewer turns, 4.2× faster wall**. Full CLI reference: SPEC.md §8;
+harness-driving notes for agents: [AGENTS.md](AGENTS.md) §3.
 
 ## Roadmap
 
