@@ -30,8 +30,11 @@ first table; the v0.5 battery (second table) is **Rust binary only**
 | `abort` | `(msg: str) !Unsafe -> ()` | unconditional trap |
 
 Methods (not builtins): `xs.len()`, `xs.push(v)`, `xs.slice(lo,hi)`
-(clamped), `m.get(k, default)`, `s.add(v)`, derived-type codecs
-(`to_json`/`from_json`/`to_cli`/`from_cli`/`hash`).
+(clamped), `m.get(k, default)`, `s.add(v)`, `m.with_lock(|v| ...)`
+(scoped mutex lock; unheld `get`/`set` is `E154`, Rust binary),
+derived-type codecs (`to_json`/`from_json`/`to_cli`/`from_cli`/`hash`,
+plus Rust-only `@derive(Sql)` CRUD: `create_sql`/`insert_sql`/
+`to_sql_params`/`from_row` over `std/db`).
 
 ## v0.5 battery — Rust binary only
 

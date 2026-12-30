@@ -9,7 +9,7 @@
 
 ---
 
-You are integrating **RIFT v0.5** (Rust binary; the Python engine is
+You are integrating **RIFT v0.5.1** (Rust binary; the Python engine is
 frozen at v0.4 — the `std/{proc,regex,db}` battery, `rift refactor`,
 and the `rift_refactor` tool below are Rust-binary only) into this
 project's agent harness.
@@ -24,7 +24,7 @@ end (format at the bottom).
 
 ## Step 0 — Get a working `rift` command
 
-Try in order, stop at the first that prints `rift 0.5.0` (the Python
+Try in order, stop at the first that prints `rift 0.5.1` (the Python
 toolchain prints `rift 0.4.0` and lacks the v0.5 surfaces — prefer
 the static binary):
 
@@ -225,14 +225,17 @@ script against.
   parameters by value (never interpolate SQL) and has no WASI
   build. In tests prefer `Proc.mock`/`DB.mock` scopes — real
   `proc.run` in a sandbox harness will be denied by design.
+  v0.5.1 also Rust-only: `@derive(Sql)` CRUD over `std/db`, `inv <expr>`
+  loop invariants for Tier-2, `E154` on unheld `Mutex.get/.set` (use
+  `with_lock`), and `rift_refactor` ops `add_param`/`change_ret`.
 
 ## Step 4 — Verify (must pass before you report success)
 
 Run these and keep the outputs for your report:
 
 ```sh
-RIFT_CMD --version                       # expect: rift 0.5.0 (Rust binary; Python prints 0.4.0)
-RIFT_CMD spec --compact | head -3        # expect: RIFT v0.5 — compact spec…
+RIFT_CMD --version                       # expect: rift 0.5.1 (Rust binary; Python prints 0.4.0)
+RIFT_CMD spec --compact | head -3        # expect: RIFT v0.5.1 — compact spec…
 RIFT_CMD check --agent .                 # expect: exit 0 + {"ok":true,…} on a clean tree
 ```
 

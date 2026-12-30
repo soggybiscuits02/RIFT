@@ -1591,12 +1591,129 @@ impl<'a> SymExec<'a> {
                 false
             }
             "if" => self._exec_if(stmt, st, path),
+            "while" => self._exec_while(stmt, st, path),
+            // Stray `inv` outside a loop head: a no-op here (the
+            // while handler reads it positionally).
+            "inv" => false,
             _ => {
                 self.unsupported += 1;
                 st.poisoned = true;
                 false
             }
         }
+    }
+
+    /// `while` with an inductive invariant (`inv <expr>` as the
+    /// first body statement, v0.5.1): emits base (entry) and
+    /// step (preservation) obligations and exports `inv ∧ ¬cond`
+    /// (final-state terms) into the continuation path, so body
+    /// asserts and post-loop obligations can use them — the
+    /// classic Hoare triple for the loop. Without `inv` the
+    /// historical behaviour is kept (unsupported + poisoned).
+    fn _exec_while(&mut self, stmt: &Stmt, st: &mut State, path: &mut Vec<String>) -> bool {
+        let fail_poison = |me: &mut Self, st: &mut State| {
+            me.unsupported += 1;
+            st.poisoned = true;
+        };
+        let cond_expr = match stmt.cond.as_deref() {
+            Some(c) => c,
+            None => {
+                fail_poison(self, st);
+                return false;
+            }
+        };
+        let inv_stmt = stmt.then.first().filter(|s| s.kind == "inv");
+        let inv_expr = match inv_stmt.and_then(|s| s.expr.as_deref()) {
+            Some(e) => e,
+            None => {
+                fail_poison(self, st);
+                return false;
+            }
+        };
+        // Condition (for the unsupported count parity the tx
+        // itself may record obligations side-effects identically
+        // to an `if`).
+        let cond = match self.tx(cond_expr, st, path) {
+            Ok((c, isb, _)) if isb => c,
+            _ => {
+                fail_poison(self, st);
+                return false;
+            }
+        };
+        // Base: invariant translated in the pre-loop state.
+        let inv_pre = {
+            let mut p = path.clone();
+            match self.tx(inv_expr, st, &mut p) {
+                Ok((t, isb, _)) if isb => t,
+                _ => {
+                    fail_poison(self, st);
+                    return false;
+                }
+            }
+        };
+        let inv_txt = format_expr(inv_expr, 0, 0);
+        self._obligation_with(
+            "invariant",
+            inv_expr,
+            inv_pre.clone(),
+            path,
+            format!("loop invariant may not hold on entry: {}", inv_txt),
+            Some("strengthen the invariant or fix the pre-loop state".to_string()),
+            st.asserts.clone(),
+        );
+        // Step: execute the body once under cond ∧ inv.
+        let mut bst = st.clone();
+        let mut bpath: Vec<String> = path.clone();
+        bpath.push(cond.clone());
+        bpath.push(inv_pre.clone());
+        let _ = self.exec_stmts(&stmt.then, &mut bst, &mut bpath);
+        let mut exit_inv: Option<String> = None;
+        if !bst.poisoned {
+            let mut p = bpath.clone();
+            match self.tx(inv_expr, &mut bst, &mut p) {
+                Ok((t, isb, _)) if isb => {
+                    self._obligation_with(
+                        "invariant",
+                        inv_expr,
+                        t.clone(),
+                        &bpath,
+                        format!(
+                            "loop invariant may not be preserved by the body: {}",
+                            inv_txt
+                        ),
+                        Some(
+                            "strengthen the invariant or fix the body updates"
+                                .to_string(),
+                        ),
+                        bst.asserts.clone(),
+                    );
+                    exit_inv = Some(t);
+                }
+                _ => {
+                    self.unsupported += 1;
+                }
+            }
+        }
+        // Exit: loop-assigned names lose their scalar terms (the
+        // loop may run zero times); inv ∧ ¬cond over final-state
+        // terms joins the continuation path.
+        let then_names = assigned_names_stmts(&stmt.then);
+        for nm in &then_names {
+            st.scalar.remove(nm);
+            st.group_of.remove(nm);
+        }
+        if let Some(inv_post) = exit_inv {
+            let mut p = bpath.clone();
+            match self.tx(cond_expr, &mut bst, &mut p) {
+                Ok((ct, isb, _)) if isb => {
+                    path.push(format!("(and {} (not {}))", inv_post, ct));
+                }
+                _ => {
+                    path.push(inv_post);
+                }
+            }
+        }
+        false
     }
 
     fn _exec_if(&mut self, stmt: &Stmt, st: &mut State, path: &mut Vec<String>) -> bool {

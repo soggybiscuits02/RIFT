@@ -1,4 +1,4 @@
-# RIFT v0.4 — Architecture
+# RIFT v0.5.1 — Architecture
 
 Two complete implementations of one design: a stdlib-only Python
 reference (`src/rift/`) and a zero-dependency Rust port (`crates/`)

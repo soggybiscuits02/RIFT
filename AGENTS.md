@@ -142,8 +142,9 @@ re-slicing after a failed patch.
    `bench/bench.py` — regenerate, never hand-edit.
 8. **Rust must compile and pass `cargo test --release`.** The port
    is complete (zero-Python parity on shared surfaces); both engines
-   change together — **exception (v0.5):** `std/{proc,regex,db}`,
-   `!Proc`, `rift refactor`/`rift_refactor` are Rust-only and
+   change together — **exceptions (v0.5/v0.5.1):**
+   `std/{proc,regex,db}`, `!Proc`, `rift refactor`/`rift_refactor`,
+   `@derive(Sql)`, `inv`, `E154` held-lock tracking are Rust-only and
    `src/rift/` is frozen at v0.4 (SPEC.md §11); shared surfaces stay
    parity-bound. A Python-side behavioral change without its Rust mirror (or vice
    versa) is a parity bug. No toolchain? `./scripts/install-rust.sh`
@@ -216,7 +217,7 @@ byte insertion point) whenever a safe fix exists.
 - [ ] Backend-affecting change → parity test added/updated (both engines).
 - [ ] RIR/semantics change → `CACHE_VERSION` bumped in both engines
       (v0.5 Rust-only battery deliberately kept `rir-v12`; see SPEC.md §11).
-- [ ] Rust-only v0.5 surface → Python untouched; divergence documented
+- [ ] Rust-only v0.5.x surface → Python untouched; divergence documented
       in SPEC.md §11 + `crates/port.md` accepted divergences.
 - [ ] AST/fmt/diag change → golden regenerated.
 - [ ] Perf claim → `bench/bench.py` regenerated `bench/RESULTS.md`

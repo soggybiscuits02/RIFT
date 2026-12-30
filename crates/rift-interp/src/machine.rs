@@ -2455,7 +2455,7 @@ impl<'a> Machine<'a> {
             "upper" => Ok(Value::Str(py_str(obj).to_uppercase())),
             "lower" => Ok(Value::Str(py_str(obj).to_lowercase())),
             "strip" | "trim" => Ok(Value::Str(py_str(obj).trim().to_string())),
-            "eq" | "equals" | "hash" | "to_json" | "to_cli" => {
+            "eq" | "equals" | "hash" | "to_json" | "to_cli" | "to_sql_params" => {
                 let suffix = if method == "equals" { "eq" } else { method };
                 let mut tnames: Vec<String> = Vec::new();
                 if let Value::Dict(_) = obj {

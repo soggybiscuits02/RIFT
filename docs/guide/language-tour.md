@@ -92,7 +92,10 @@ fn main() !IO:
 
 `@derive(Eq, Hash, Json, Cli)` on structs (and `Eq, Hash, Json` on
 enums) generates `==`/`hash()`/`to_json`/`from_json`/`to_cli`/
-`from_cli`. Unsupported derives are `E180`.
+`from_cli`. Rust-only `@derive(Sql)` on flat scalar structs
+generates `Type.create_sql()` / `Type.insert_sql()` /
+`a.to_sql_params() -> [DbVal]` / `Type.from_row(row) -> Type?`
+over `std/db`. Unsupported derives are `E180`.
 
 **Enums** — variants may be qualified (`Color.Red`). The builtin
 `DbVal` (Rust binary) is the one payload enum: variants construct
@@ -136,8 +139,9 @@ pattern/subject mismatch is `E111`. Guards like
 fn inc(m: Mutex[u64, @lvl(1)]) -> u64:
   m.lock()
   m.set(m.get() + 1)
+  let v = m.get()
   m.unlock()
-  ret m.get()
+  ret v
 
 fn main() !IO:
   mut m: Mutex[u64, @lvl(1)] = Mutex(0)
@@ -147,6 +151,8 @@ fn main() !IO:
 
 `Mutex[T, @lvl(N)]` carries a static lock level; acquiring level
 `L` while holding `>= L` is `E150` lock-order inversion.
+`m.with_lock(|v| expr)` is the scoped form; `get`/`set` without
+holding the lock is `E154` (Rust binary).
 
 ## Collections & common methods
 
@@ -180,7 +186,7 @@ prop "add commutes on samples":
 verify "mutex-guarded increments compose":
   mut m: Mutex[u64, @lvl(1)] = Mutex(0)
   let rs = par [inc(m), inc(m), inc(m)]
-  assert m.get() == 3
+  assert m.with_lock(|v| v) == 3
 ```
 
 `rift test` runs all three suites; `verify` blocks explore every
@@ -190,7 +196,10 @@ verify "mutex-guarded increments compose":
 
 Python-accented slips (`def` for `fn`, `True`/`None`, missing
 colons) load with warnings and canonicalize instead of hard-failing
-— handy when an LLM drafts Python-flavored RIFT. `rift fmt`
+— handy when an LLM drafts Python-flavored RIFT. The Rust
+loader additionally rewrites `nil` -> `None`, match-arm `=>` ->
+`->`, and strips trailing `;` (dialect fallback only; canonical
+programs are never rewritten). `rift fmt`
 rewrites to canonical form; formatting is idempotent and
 byte-exact (that is what makes content hashes stable).
 

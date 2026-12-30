@@ -13,6 +13,33 @@ Best of 5 runs, wall-clock including process start.
 Overflow program traps identically on the interpreter: `ERROR E152 integer overflow (at overflow::main)`
 (cross-backend tests assert the native/WASI trap lines match byte-for-byte).
 
+## Data-loop benchmark (v0.5.1): `bench/vec_sum.rf`
+
+Workload: build a 1,000,000-element `[i64]` (`i % 1000`), then sum
+it (print result). Best of 3–5 runs, wall-clock including process
+start (binaries prebuilt; compile time excluded).
+
+| backend | time (ms) | output |
+|---|---:|---:|
+| interpreter (`rift run`, Rust binary) | 12574.0 | `499500000` |
+| native (RIR -> C -> gcc -O2) | 558.2 | `499500000` |
+| native release (`rift build --release`, -O3) | 642.9 | `499500000` |
+| WASI under Node (preview1) | 1888.3 | `499500000` |
+
+All four backends agree byte-for-byte. Native is ~22x the
+interpreter here (vs ~1000x on the scalar fib recursion), which
+quantifies the current data-loop ceiling: C lists hold boxed
+`Value*` handles, so every `push` allocates and every element
+load/store goes through ARC refcounting — the loop cannot
+vectorize and the sum is allocation-bound, not ALU-bound. Flat
+unboxed `~[i64]` storage (raw arrays + pointer arithmetic in
+codegen) is the known fix and is deliberately deferred: it
+changes the C value representation, which would break the
+byte-parity contract with the frozen Python v0.4 codegen for
+all existing programs. Interp/native parity on this workload is
+the regression guard until that representation change lands as
+its own versioned PR.
+
 ## Agent differential metrics
 
 Task: edit `main` in `examples/derive.rf`. Chars are the exact

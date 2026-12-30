@@ -66,6 +66,10 @@ is defined in exactly one module — ambiguous short-name resolution
 is left alone). Verified whole-program before writing; CLI mirror:
 `rift refactor rename <sym> <new-name> [target] [--dry-run]
 [--no-verify]`. Use `rift_impact` first to preview blast radius.
+`op="add_param"` (`param` + `default` spliced at every call site,
+`position=start|end`) and `op="change_ret"` (declared return type
+only) run in the same verify/rollback transaction; CLI mirror:
+`rift refactor add-param|change-ret ...`.
 
 ## CLI equivalents
 

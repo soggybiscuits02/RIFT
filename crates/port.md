@@ -82,8 +82,13 @@ cargo test -p rift-core                       # one crate
    (v0.5):** the `std/{proc,regex,db}` battery, `!Proc`, payload-enum
    construction for builtin `DbVal`, `rift refactor`, and the
    `rift_refactor` tool are Rust-binary-only; `src/rift/` is frozen
-   at v0.4. Byte-identity still holds on every shared surface
-   (battery-free C included — battery C sections are feature-gated).
+   at v0.4. **v0.5.1 adds** (likewise Rust-binary-only): `@derive(Sql)`,
+   `inv` loop invariants, Tier-0 `E154` held-lock tracking for
+   `Mutex.get/.set`, the extra dialect reflexes (`nil`, match-arm
+   `=>`, trailing `;`), and `rift_refactor` ops
+   `add_param`/`change_ret`. Byte-identity still holds on every
+   shared surface (battery-free C included — battery C sections
+   are feature-gated).
 2. **Byte spans everywhere; hash inputs are canonical bytes, never
    JSON.** Store hashes cover `fmt` output text; the AST
    projection is a diffing artifact only.
@@ -107,7 +112,13 @@ cargo test -p rift-core                       # one crate
    for underdetermined models (statuses agree); Rust-only v0.5
    surfaces (battery names appear in Rust did-you-mean candidates,
    `rift --version`/`spec`/dev-mcp tool list differ — 26
-   subcommands / 10 tools in Rust vs 25 / 9 in Python); native
+   subcommands / 10 tools in Rust vs 25 / 9 in Python); v0.5.1
+   Rust-only syntax (`inv`, `@derive(Sql)`) is a parse/derive
+   error on the frozen Python engine, Rust `E154` is stricter
+   than Python's checker (lock-guarded code — e.g. the updated
+   `examples/par.rf` — is accepted by both), and the extended
+   dialect reflexes only fire on parse failure, so canonical
+   programs are never rewritten on either engine; native
    object-cache keys (Rust mixes `CGEN_EPOCH` into `compile_c`'s
    `.o` key and the `run --native` binary tag — the frozen Python
    key has no epoch, so crossing engines recompiles once per C
@@ -117,9 +128,10 @@ cargo test -p rift-core                       # one crate
 
 All of these carry the release version — update together:
 
-- `crates/*/Cargo.toml` (`version = "0.5.0"` in each of the 6 crates)
+- `crates/*/Cargo.toml` (`version = "0.5.1"` in each of the 6 crates)
 - `crates/rift-cli/src/main.rs` (`const VERSION`)
-- `crates/rift-cli/src/mcp.rs` (serverInfo)
+- `crates/rift-cli/src/mcp.rs` (serverInfo) and
+  `crates/riftd/src/server.rs` (dev-mcp `serverInfo`)
 - Python stays frozen at `0.4.0` (`src/rift/__init__.py`, `src/rift/mcp.py`)
   until a deliberate unfreeze; `CACHE_VERSION` (`rir-v12`) is *not*
   part of the version bump while the frozen engine shares bundles.
@@ -127,9 +139,12 @@ All of these carry the release version — update together:
 ## Troubleshooting
 
 - **Stale daemon after a rebuild** serves old code: kill by PID —
-  `for p in $(pgrep -x rift); do kill $p; done` — then remove
+  `for p in $(pgrep -x riftd); do kill $p; done` — then remove
   `/tmp/rift-daemon-*.sock`. Never `pkill -f "rift daemon"`
-  (matches your own shell).
+  (matches your own shell). The on-disk RIR cache
+  (`~/.rift/cache`, keyed by source hash + `CACHE_VERSION`) can
+  similarly mask codegen/checker changes while probing — clear
+  it (and `./.rift`) when a rebuild seems to have no effect.
 - **Native build fails `E300` but interp runs fine:** clear caches
   (`rm -rf ~/.rift/cache ./.rift`), then compile the cached C in
   `~/.rift/cache/native/<hash>.c` with gcc directly — the CLI

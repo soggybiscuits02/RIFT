@@ -49,7 +49,7 @@ mod mcp;
 mod migrate;
 mod zipapp;
 
-const VERSION: &str = "0.5.0";
+const VERSION: &str = "0.5.1";
 const SPEC_COMPACT: &str = include_str!("spec_compact.txt");
 
 // ------------------------------------------------------------------ small helpers
@@ -2221,12 +2221,15 @@ fn cmd_patch(rest: &[String], g: &G) -> i32 {
 /// --dry-run after a clean check). Mirrors the dev-mcp
 /// `rift_refactor` tool (which verifies in memory).
 fn cmd_refactor(rest: &[String], g: &G) -> i32 {
-    let p = P::parse(rest, &[]);
-    let usage = "usage: rift refactor rename <symbol> <new-name> [target] [--dry-run] [--no-verify]";
-    if p.pos1(0).as_deref() != Some("rename") {
-        eprintln!("{}", usage);
-        return 2;
-    }
+    let p = P::parse(rest, &["position"]);
+    let usage = "usage: rift refactor rename <symbol> <new-name> [target] [--dry-run] [--no-verify] | add-param <symbol> '<name: Type>' <default-expr> [target] [--position start|end] [--dry-run] [--no-verify] | change-ret <symbol> <new-ret-type> [target] [--dry-run] [--no-verify]";
+    let op = match p.pos1(0).as_deref() {
+        Some(o @ ("rename" | "add-param" | "change-ret")) => o.to_string(),
+        _ => {
+            eprintln!("{}", usage);
+            return 2;
+        }
+    };
     let symbol = match p.pos1(1) {
         Some(s) => s,
         None => {
@@ -2234,14 +2237,70 @@ fn cmd_refactor(rest: &[String], g: &G) -> i32 {
             return 2;
         }
     };
-    let new_name = match p.pos1(2) {
-        Some(s) => s,
-        None => {
-            eprintln!("{}", usage);
-            return 2;
+    // Op-specific positionals (target last in each form).
+    let (new_name, param_decl, default_expr, new_ret, target) = match op.as_str() {
+        "add-param" => {
+            let pd = match p.pos1(2) {
+                Some(s) => s,
+                None => {
+                    eprintln!("{}", usage);
+                    return 2;
+                }
+            };
+            let de = match p.pos1(3) {
+                Some(s) => s,
+                None => {
+                    eprintln!("{}", usage);
+                    return 2;
+                }
+            };
+            (
+                String::new(),
+                pd,
+                de,
+                String::new(),
+                p.pos1(4).unwrap_or_else(|| ".".to_string()),
+            )
+        }
+        "change-ret" => {
+            let nr = match p.pos1(2) {
+                Some(s) => s,
+                None => {
+                    eprintln!("{}", usage);
+                    return 2;
+                }
+            };
+            (
+                String::new(),
+                String::new(),
+                String::new(),
+                nr,
+                p.pos1(3).unwrap_or_else(|| ".".to_string()),
+            )
+        }
+        _ => {
+            let nn = match p.pos1(2) {
+                Some(s) => s,
+                None => {
+                    eprintln!("{}", usage);
+                    return 2;
+                }
+            };
+            (
+                nn,
+                String::new(),
+                String::new(),
+                String::new(),
+                p.pos1(3).unwrap_or_else(|| ".".to_string()),
+            )
         }
     };
-    let target = p.pos1(3).unwrap_or_else(|| ".".to_string());
+    let position = p.val("position").unwrap_or_else(|| "end".to_string());
+    let verb_key = match op.as_str() {
+        "add-param" => "param_added",
+        "change-ret" => "ret_changed",
+        _ => "renamed",
+    };
     let dry_run = p.flag("dry-run");
     let no_verify = p.flag("no-verify");
     let fail090 = |msg: &str| -> i32 {
@@ -2255,7 +2314,7 @@ fn cmd_refactor(rest: &[String], g: &G) -> i32 {
         }
         1
     };
-    if !rift_core::refactor::valid_new_name(&new_name) {
+    if op == "rename" && !rift_core::refactor::valid_new_name(&new_name) {
         return fail090(&format!("'{}' is not a valid identifier", new_name));
     }
     let store = match store_for(&target) {
@@ -2280,14 +2339,25 @@ fn cmd_refactor(rest: &[String], g: &G) -> i32 {
             return 1;
         }
     };
-    if !matches!(item.kind.as_str(), "fn" | "type" | "enum") {
+    if op != "rename" {
+        if item.kind != "fn" {
+            return fail090(&format!(
+                "rift_refactor {} applies to fn symbols, not '{}' ({})",
+                op, symbol, item.kind
+            ));
+        }
+    } else if !matches!(item.kind.as_str(), "fn" | "type" | "enum") {
         return fail090(&format!(
             "rift_refactor renames fn/type/enum symbols, not '{}' ({})",
             symbol, item.kind
         ));
     }
-    let new_qname = format!("{}::{}", item.module, new_name);
-    if store.resolve(&new_qname).is_some() {
+    let new_qname = if op == "rename" {
+        format!("{}::{}", item.module, new_name)
+    } else {
+        item.symbol.clone()
+    };
+    if op == "rename" && store.resolve(&new_qname).is_some() {
         return fail090(&format!("symbol '{}' already exists", new_qname));
     }
     let mut meta: std::collections::HashMap<String, (String, String)> =
@@ -2312,13 +2382,31 @@ fn cmd_refactor(rest: &[String], g: &G) -> i32 {
             });
         }
     }
-    let plan = match rift_core::refactor::plan_rename(
-        &files,
-        &item.module,
-        &item.name,
-        &new_name,
-        &defining,
-    ) {
+    let plan = match op.as_str() {
+        "add-param" => rift_core::refactor::plan_add_param(
+            &files,
+            &item.module,
+            &item.name,
+            &param_decl,
+            &default_expr,
+            &position,
+            &defining,
+        ),
+        "change-ret" => rift_core::refactor::plan_change_ret(
+            &files,
+            &item.module,
+            &item.name,
+            &new_ret,
+        ),
+        _ => rift_core::refactor::plan_rename(
+            &files,
+            &item.module,
+            &item.name,
+            &new_name,
+            &defining,
+        ),
+    };
+    let plan = match plan {
         Ok(pl) => pl,
         Err(m) => return fail090(&m),
     };
@@ -2377,7 +2465,7 @@ fn cmd_refactor(rest: &[String], g: &G) -> i32 {
                 "{}",
                 agent_line(vec![
                     ("ok", Json::Bool(false)),
-                    ("renamed", js(&item.symbol)),
+                    (verb_key, js(&item.symbol)),
                     ("to", js(&new_qname)),
                 ])
             );
@@ -2397,7 +2485,7 @@ fn cmd_refactor(rest: &[String], g: &G) -> i32 {
     if g.agent {
         let mut pairs: Vec<(&str, Json)> = vec![
             ("ok", Json::Bool(true)),
-            ("renamed", js(&item.symbol)),
+            (verb_key, js(&item.symbol)),
             ("to", js(&new_qname)),
             ("files", Json::Array(touched_disp)),
             ("edits", Json::Int(plan.edit_count as i128)),
@@ -2407,21 +2495,53 @@ fn cmd_refactor(rest: &[String], g: &G) -> i32 {
         }
         println!("{}", agent_line(pairs));
     } else if dry_run {
-        println!(
-            "would rename {} -> {} ({} edits in {} file(s), dry run)",
-            item.symbol,
-            new_qname,
-            plan.edit_count,
-            plan.new_srcs.len()
-        );
+        match op.as_str() {
+            "add-param" => println!(
+                "would add param '{}' to {} ({} edits in {} file(s), dry run)",
+                param_decl,
+                item.symbol,
+                plan.edit_count,
+                plan.new_srcs.len()
+            ),
+            "change-ret" => println!(
+                "would change return type of {} to {} ({} edits in {} file(s), dry run)",
+                item.symbol,
+                new_ret,
+                plan.edit_count,
+                plan.new_srcs.len()
+            ),
+            _ => println!(
+                "would rename {} -> {} ({} edits in {} file(s), dry run)",
+                item.symbol,
+                new_qname,
+                plan.edit_count,
+                plan.new_srcs.len()
+            ),
+        }
     } else {
-        println!(
-            "renamed {} -> {} ({} edits in {} file(s))",
-            item.symbol,
-            new_qname,
-            plan.edit_count,
-            plan.new_srcs.len()
-        );
+        match op.as_str() {
+            "add-param" => println!(
+                "added param '{}' to {} ({} edits in {} file(s))",
+                param_decl,
+                item.symbol,
+                plan.edit_count,
+                plan.new_srcs.len()
+            ),
+            "change-ret" => println!(
+                "changed return type of {} to {} ({} edits in {} file(s))",
+                item.symbol,
+                new_ret,
+                plan.edit_count,
+                plan.new_srcs.len()
+            ),
+            _ => println!(
+                "renamed {} -> {} ({} edits in {} file(s))",
+                item.symbol,
+                new_qname,
+                plan.edit_count,
+                plan.new_srcs.len()
+            ),
+        }
     }
     0
 }

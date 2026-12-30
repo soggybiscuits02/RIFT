@@ -406,6 +406,7 @@ fn stmt_lines(st: &Stmt, ind: usize) -> Vec<String> {
         },
         "expr" => vec![format!("{}{}", pad, expr_or_none(&st.expr, ind))],
         "assert" => vec![format!("{}assert {}", pad, expr_or_none(&st.expr, ind))],
+        "inv" => vec![format!("{}inv {}", pad, expr_or_none(&st.expr, ind))],
         "assign" => vec![format!(
             "{}{} = {}",
             pad,

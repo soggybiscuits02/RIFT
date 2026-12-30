@@ -1104,6 +1104,7 @@ impl<'a> CGen<'a> {
             "hash" => Some("hash"),
             "to_json" => Some("to_json"),
             "to_cli" => Some("to_cli"),
+            "to_sql_params" => Some("to_sql_params"),
             _ => None,
         };
         if let Some(suffix) = derive_suffix {

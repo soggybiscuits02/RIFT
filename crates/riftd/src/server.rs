@@ -219,7 +219,7 @@ pub fn serve_mcp_stdio(default_target: &str, python_sock: Option<String>) -> i32
                                 "serverInfo",
                                 obj(vec![
                                     ("name", js("rift-dev-mcp")),
-                                    ("version", js("0.1.0")),
+                                    ("version", js("0.5.1")),
                                 ]),
                             ),
                         ]),

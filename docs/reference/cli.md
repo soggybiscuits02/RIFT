@@ -44,6 +44,8 @@ subcommands. Python reference (0.4.0, frozen): the same minus
 | `slice <symbol> [target]` | | self-contained source buffer for one symbol |
 | `patch <symbol> [target]` | `--expect-hash H`, `--from FILE` \| `-`, `--verify` | replace one symbol; `--verify` Tier-0-checks before writing |
 | `refactor rename <symbol> <new> [target]` | `--dry-run`, `--no-verify` | **Rust only** — whole-program verified rename |
+| `refactor add-param <symbol> '<name: Type>' <default> [target]` | `--position start\|end`, `--dry-run`, `--no-verify` | **Rust only** — add a parameter + default at every call site, verified |
+| `refactor change-ret <symbol> <new-type> [target]` | `--dry-run`, `--no-verify` | **Rust only** — rewrite declared return type, verified |
 | `mutate [symbol] [target]` | `--max-mutants N` | surviving mutants only |
 | `eval <expr...>` | `--fuel` | one-shot expression evaluation |
 | `spec` | `--compact` | bundled 1-file agent spec |

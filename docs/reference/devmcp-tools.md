@@ -25,7 +25,7 @@ auto-daemon behind `rift check` — identical handlers.
 | `rift_slice` | `symbol` | `target` | symbol source text **+ content hash header** |
 | `rift_patch` | `symbol`, `replacement` | `verify_mode`, `verify` (legacy), `include_slice`, `auto_fix`, `expect_hash`, `lock_spec` | `{ok, patched, hash, diagnostics}` (+ `test`/`prove` when run) |
 | `rift_tx` | `patches[]` | `verify_mode`, `lock_spec`, `filter` | `{ok, applied, hashes, diagnostics, rolled_back}` |
-| `rift_refactor` *(Rust)* | `symbol`, `new_name` | `verify_mode`, `dry_run`, `lock_spec`, `filter` | `{ok, renamed, to, files, edits, diagnostics, rolled_back}` |
+| `rift_refactor` *(Rust)* | `symbol` (+ `new_name` for `op=rename`, `param`+`default` for `add_param`, `new_ret` for `change_ret`) | `op` (`rename`\|`add_param`\|`change_ret`), `position`, `verify_mode`, `dry_run`, `lock_spec`, `filter` | `{ok, renamed\|param_added\|ret_changed, to, op, files, edits, diagnostics, rolled_back}` |
 | `rift_equiv` | `old`, `new` | `prove`, `iterations` (200), `seed` (0) | `{ok, status, tier2, iterations, counterexample, old_outcome, new_outcome}` |
 | `rift_check` | — | `symbol`, `auto_fix`, `include_slice`, `lock_spec` | NDJSON-shaped diagnostics |
 | `rift_mutate` | `symbol` | `max_mutants` (20) | surviving mutants only |

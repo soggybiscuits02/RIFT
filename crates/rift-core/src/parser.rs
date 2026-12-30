@@ -936,6 +936,22 @@ impl Parser {
                 ..Default::default()
             });
         }
+        if self.at_ident("inv") {
+            // Loop invariant (v0.5.1, Rust prover): `inv <expr>`
+            // as the first statement of a while body. Runtime
+            // no-op (lowerer skips unknown kinds); the Tier-2
+            // prover emits base/step/exit obligations for it.
+            let sp = self.next_tok().span;
+            let expr = self.parse_expr(0)?;
+            let ek = expr.kind.clone();
+            self.stmt_end(Some(&ek))?;
+            return Ok(Stmt {
+                kind: "inv".to_string(),
+                span: sp,
+                expr: Some(Box::new(expr)),
+                ..Default::default()
+            });
+        }
         if self.looks_like_assign() {
             let atom = self.parse_atom()?;
             let target = self.parse_postfix(atom)?;

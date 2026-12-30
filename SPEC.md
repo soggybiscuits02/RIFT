@@ -115,11 +115,12 @@ aliases, and function types `fn(T1, T2) -> R` (empty params `fn() -> R`).
   matching `E`) unwraps an `Ok` payload, returns an `Err` unchanged,
   and converts a fallible trap raised inside `e` into a synthetic
   `Err({code, msg})` value; `?` on a `Result` is `E185` (use `try`).
-- **Derives**: `@derive(Eq, Hash, Json, Cli)` on a struct type
+- **Derives**: `@derive(Eq, Hash, Json, Cli[, Sql])` on a struct type
   (and `Eq`, `Hash`, `Json` on a payload-less enum) lowers
   (AST-to-AST, in `prepare_program`) to generated functions
   `Type__eq` / `Type__hash` / `Type__to_json` / `Type__from_json` /
-  `Type__to_cli` / `Type__from_cli`, callable directly or via methods
+  `Type__to_cli` / `Type__from_cli` / `Type__create_sql` /
+  `Type__insert_sql` / `Type__to_sql_params` / `Type__from_row`, callable directly or via methods
   (`a.eq(b)`, `a.hash()`, `a.to_json()`, `a.to_cli()`) and static
   constructors (`Type.from_json(s)`, `Type.from_cli(args)`).
   `Eq` is fieldwise structural equality (name equality on enums);
@@ -131,8 +132,15 @@ aliases, and function types `fn(T1, T2) -> R` (empty params `fn() -> R`).
   pairs in declaration order and parses them back in any order
   (each field required exactly once; `None` on unknown/missing
   flags or bad values; scalar fields are raw tokens, list/struct/
-  opt fields are JSON tokens, `None` shows as `null`). Unknown
-  traits (e.g. `Sql`), non-struct/enum targets, `Cli` on an enum,
+  opt fields are JSON tokens, `None` shows as `null`). `Sql`
+  (Rust binary only) on flat scalar structs (int/float/bool/str
+  fields, each optionally `?`) generates `Type.create_sql()` /
+  `Type.insert_sql()` (parameterized) / `a.to_sql_params() ->
+  [DbVal]` / `Type.from_row(row) -> Type?` over `std/db` (table =
+  snake_cased type name; columns = fields, all nullable; `u64`
+  values above `i64::MAX` wrap at the db boundary). Unknown
+  traits, non-struct/enum targets, `Cli`/`Sql` on an enum, `Sql`
+  on non-scalar fields,
   hand-written collisions
   with generated names, and calling a derive that was not declared
   are `E180`/`E103` diagnostics, never silent no-ops.
@@ -145,8 +153,13 @@ aliases, and function types `fn(T1, T2) -> R` (empty params `fn() -> R`).
   branches may not both perform the same mutating capability.
   Read-only sharing and independent `own` moves are allowed.
   `Mutex[T, @lvl(N)]` (constructed `Mutex(v)`, methods `lock()` /
-  `unlock()` / `get()` / `set(v)`) makes shared mutation legal when
-  access is lock-guarded. Locks form a static acquisition stack:
+  `unlock()` / `get()` / `set(v)`, plus the scoped
+  `m.with_lock(|v| expr) -> R`) makes shared mutation legal when
+  access is lock-guarded. Calling `get`/`set` on a mutex variable
+  whose lock is not held (plain-variable receivers; field/computed
+  receivers are untracked), and leaving a lock held at fn exit,
+  are Tier-0 `E154` diagnostics in the Rust binary (the frozen
+  Python checker accepts unheld access). Locks form a static acquisition stack:
   acquiring level `L` while holding max `M >= L` is
   `E150 lock_order_inversion` (fix: acquire in ascending `@lvl`
   order), as is an unlock that does not match the stack top.
@@ -279,8 +292,15 @@ division-by-zero becomes an individual obligation under a 2s solver
 timeout: `unsat` proves it, `sat` yields `E230` with the filtered
 counterexample model (params and `<param>_len`), `unknown` yields
 `E232` — never a silent pass. Constructs outside the modelled subset
-(loop bodies, struct fields) count as `unsupported` and downgrade
-the fn status instead of being dropped. User calls are handled by
+(loop bodies without an `inv`, struct fields) count as `unsupported`
+and downgrade the fn status instead of being dropped. A `while`
+whose first body statement is `inv <expr>` (Rust binary only)
+is modelled Hoare-style: base (entry) and step (preservation)
+by one iteration become `invariant` obligations, and
+`inv and not-cond` over final-state terms joins the continuation
+path — body asserts (e.g. index bounds) and post-loop obligations
+over non-loop-assigned vars can then use it, while loop-assigned
+vars are poisoned after the loop as usual. User calls are handled by
 compositional opaque summaries: the callee's `req` clauses become
 caller obligations (proved before its `ens` is assumed), the result
 is a fresh variable constrained by the return-type invariants
@@ -411,9 +431,10 @@ the threaded/wasm/trace mode conflicts).
   patch call; `include_slice` attaches the symbol slice to failures),
   `rift_tx` (atomic multi-symbol transaction: every patch applied in memory, the WHOLE program Tier-0 checked together so signature changes + caller updates land or fail as one, files written only when verification passes — on any failure nothing is written and the store rolls back (`rolled_back:true`); `verify_mode="test"` runs the suites in memory before writing, `"prove"` Tier-2-checks patched symbols, `lock_spec` refuses locked-header changes with `E092`), `rift_equiv` (differential equivalence of two fns: Tier-1 fuzz plus optional Tier-2 `prove`; shrunk counterexamples with old/new outcomes), `rift_check`, `rift_test`, `rift_impact` (reverse call graph:
   direct/transitive dependents + affected tests), and v0.5's
-  `rift_refactor` (Rust binary only: rename a fn/type/enum across
-  the whole program with `rift_tx`-style whole-program verification
-  and rollback; `verify_mode`/`dry_run` as in §11). Any MCP-capable
+  `rift_refactor` (Rust binary only: verified rename / add_param /
+  change_ret across the whole program with `rift_tx`-style
+  whole-program verification and rollback; `verify_mode`/`dry_run`
+  as in §11). Any MCP-capable
   agent harness gets map/slice context budgeting and verified edits
   without shelling out. `rift map`/`rift impact` CLI mirror the tools.
 - `daemon <socket> [target]` — the same handlers served by a
@@ -504,12 +525,14 @@ backend and asserts byte-identical stdout and trap lines.
    `map`/`filter` callbacks, and `Mutex.with_lock`).
    Cranelift/LLVM remain roadmap for the Rust port.
 2. **Tier-2 SMT** covers the modelled subset above plus opaque
-   callee summaries (§6); full functional translation (loops with
-   invariants, deeper interprocedural summaries, array contents
-   beyond lengths) is roadmap.
+   callee summaries (§6); full functional translation (deeper
+   interprocedural summaries, array contents beyond lengths) is
+   roadmap — loops are modelled only with an explicit `inv`
+   invariant (Rust binary).
 3. `@derive(...)` supports `Eq`, `Hash`, `Json`, `Cli` on struct
-   types and `Eq`, `Hash`, `Json` on enums (see §3). `Sql` and
-   other traits, `Cli` on enums, and `@derive` on aliases are
+   types and `Eq`, `Hash`, `Json` on enums (see §3); `Sql` (Rust
+   binary) is supported on flat scalar structs only. Other
+   traits, `Cli`/`Sql` on enums, and `@derive` on aliases are
    rejected with `E180`.
 4. `par`/`Mutex` and stackless `async`/`await` are lowered (see §3);
    native execution is sequential-branch-order and tasks are driven
@@ -573,10 +596,17 @@ emitter). Everything in §§1–10 applies unchanged except:
   `with DB.mock({ sql: rows-or-count })...` keyed by SQL text.
   `rift build` auto-appends `-lsqlite3` when `db.*` is used
   (versioned-soname hosts retry `-l:libsqlite3.so.0`).
-- **Rename refactor**: `rift refactor rename <sym> <new-name>
-  [target] [--dry-run] [--no-verify]` and the dev-mcp tool
-  `rift_refactor {symbol, new_name, verify_mode, dry_run,
-  lock_spec, filter, target}` (the Rust binary's tenth tool; the
+- **Refactors**: `rift refactor rename <sym> <new-name> [target]`
+  plus `add-param <sym> '<name: Type>' <default-expr> [target]
+  [--position start|end]` (splices the new parameter into the
+  declaration and the default expression at every recognized call
+  site in one transaction) and `change-ret <sym> <new-ret-type>
+  [target]` (rewrites the declared return type only; body `ret`s
+  are the caller's to fix and verification reports mismatches),
+  all taking `[--dry-run] [--no-verify]`; and the dev-mcp tool
+  `rift_refactor {symbol, op=rename|add_param|change_ret,
+  new_name, param, default, position, new_ret, verify_mode,
+  dry_run, lock_spec, filter, target}` (the Rust binary's tenth tool; the
   Python dev-mcp keeps nine). Scope: the declaration, same-module
   bare references, qualified `mod::name` references anywhere, and
   bare references in modules that do not define their own

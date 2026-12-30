@@ -1,6 +1,6 @@
 [package]
 name = "rift-core"
-version = "0.5.0"
+version = "0.5.1"
 edition = "2021"
 license = "MIT"
 description = "RIFT hot path in Rust: lexer, parser, formatter, store, Tier-0 checker (RUST_PORT.md M0-M2)"

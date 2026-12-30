@@ -56,6 +56,16 @@ PATH (2 s timeout per obligation). Outcomes per obligation:
 - `unknown` (`E232`) — solver couldn't decide; **never a silent
   pass** — treat as "not proven" and fall back to fuzz evidence.
 
+`inv <expr>` as the first statement of a `while` body (Rust
+binary) makes the loop Hoare-provable: base/entry and step/
+preservation become `invariant` obligations, and `inv` +
+not-exit-condition facts join the continuation path (body index
+asserts over non-loop-assigned vars can then discharge;
+loop-assigned vars stay poisoned after the loop). A refuted
+`inv` is `E230` with a counterexample; constructs outside the
+modelled subset still downgrade to `unsupported`, never a
+silent pass.
+
 `@total` (direct recursion + `dec x` variant) adds termination
 obligations (`E221` when refuted; `E220` when the dec variant is
 missing). Lengths are modelled (`len__x` vars; push/pop/slice

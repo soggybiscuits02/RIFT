@@ -31,6 +31,7 @@ Treat unknown codes in a range by the range's family.
 | `E150` | lock-order inversion (`Mutex` levels) |
 | `E151` | `par` branch overlap / field-shape violation (e.g. no such field) |
 | `E152` | bad regex pattern (Rust binary; fallible trap) |
+| `E154` | mutex lock not held for `get`/`set`, or held at fn exit (Rust binary; use `lock()`/`with_lock`) |
 | `E160` | `json.decode` failure (fallible trap) |
 | `E162` | unresolvable call at run time (internal; surfaced for malformed bundles) |
 | `E166` | lock operation on a non-mutex value |

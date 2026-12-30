@@ -11,7 +11,7 @@ use crate::ast::*;
 use crate::span::Span;
 use std::collections::HashMap;
 
-pub const SUPPORTED_TRAITS: [&str; 4] = ["Eq", "Hash", "Json", "Cli"];
+pub const SUPPORTED_TRAITS: [&str; 5] = ["Eq", "Hash", "Json", "Cli", "Sql"];
 
 const INT_TYPES: [&str; 9] = ["u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64", "int"];
 const FLOAT_TYPES: [&str; 3] = ["f32", "f64", "float"];
@@ -743,12 +743,469 @@ fn gen_from_cli(reg: &Registry, td: &TypeDef) -> FnDef {
     )
 }
 
+// ------------------------------------------------------------------ Sql
+//
+// `@derive(Sql)` (v0.5.1, Rust binary only) over flat scalar
+// structs: generates the std/db CRUD surface —
+//   Type.create_sql()  -> str        (CREATE TABLE IF NOT EXISTS)
+//   Type.insert_sql()  -> str        (parameterized INSERT)
+//   a.to_sql_params()  -> [DbVal]    (row values in field order)
+//   Type.from_row(row) -> Type?      (row: [DbVal], None on shape mismatch)
+// Table name is the snake_cased type name; column names are the
+// field names. Field types map i*->INTEGER, f*->REAL, bool->
+// INTEGER (0/1), str->TEXT; `T?` maps to the same column type
+// (all columns nullable) and to Null params. Anything else is
+// E180 at expansion time.
+
+fn sql_supported(ty: &TyRef) -> bool {
+    sql_column_type(ty).is_some()
+}
+
+fn sql_column_type(ty: &TyRef) -> Option<&'static str> {
+    if !ty.args.is_empty() {
+        return None;
+    }
+    if INT_TYPES.contains(&ty.name.as_str()) {
+        Some("INTEGER")
+    } else if FLOAT_TYPES.contains(&ty.name.as_str()) {
+        Some("REAL")
+    } else if ty.name == "bool" {
+        Some("INTEGER")
+    } else if ty.name == "str" {
+        Some("TEXT")
+    } else {
+        None
+    }
+}
+
+fn snake_case(name: &str) -> String {
+    let mut out = String::new();
+    let chars: Vec<char> = name.chars().collect();
+    for (i, c) in chars.iter().enumerate() {
+        if c.is_uppercase() {
+            if i > 0 {
+                let prev = chars[i - 1];
+                let next = chars.get(i + 1);
+                if prev.is_lowercase()
+                    || prev.is_ascii_digit()
+                    || (prev.is_uppercase()
+                        && next.map(|n| n.is_lowercase()).unwrap_or(false))
+                {
+                    out.push('_');
+                }
+            }
+            out.push(c.to_ascii_lowercase());
+        } else {
+            out.push(*c);
+        }
+    }
+    out
+}
+
+fn sql_dbval_list_ty(span: Span) -> TyRef {
+    ty_e(
+        "list",
+        span,
+        vec![TyArg::Ref(Box::new(ty_e("DbVal", span, vec![], false)))],
+        false,
+    )
+}
+
+fn gen_create_sql(td: &TypeDef) -> FnDef {
+    let span = td.span;
+    let table = snake_case(&td.name);
+    let mut ddl = format!("CREATE TABLE IF NOT EXISTS \"{}\" (", table);
+    if td.fields.is_empty() {
+        ddl.push_str("\n  \"_empty\" INTEGER\n)");
+    } else {
+        let cols: Vec<String> = td
+            .fields
+            .iter()
+            .map(|(fname, ft)| {
+                format!(
+                    "\n  \"{}\" {}",
+                    fname,
+                    sql_column_type(ft).unwrap_or("TEXT")
+                )
+            })
+            .collect();
+        ddl.push_str(&cols.join(","));
+        ddl.push_str("\n)");
+    }
+    fndef_e(
+        &format!("{}__create_sql", td.name),
+        td.pub_,
+        vec![],
+        ty_e("str", span, vec![], false),
+        vec![ret_s(str_e(&ddl, span), span)],
+        span,
+    )
+}
+
+fn gen_insert_sql(td: &TypeDef) -> FnDef {
+    let span = td.span;
+    let table = snake_case(&td.name);
+    let sql = if td.fields.is_empty() {
+        format!("INSERT INTO \"{}\" DEFAULT VALUES", table)
+    } else {
+        let cols: Vec<String> = td
+            .fields
+            .iter()
+            .map(|(fname, _)| format!("\"{}\"", fname))
+            .collect();
+        let marks: Vec<&str> = td.fields.iter().map(|_| "?").collect();
+        format!(
+            "INSERT INTO \"{}\" ({}) VALUES ({})",
+            table,
+            cols.join(", "),
+            marks.join(", ")
+        )
+    };
+    fndef_e(
+        &format!("{}__insert_sql", td.name),
+        td.pub_,
+        vec![],
+        ty_e("str", span, vec![], false),
+        vec![ret_s(str_e(&sql, span), span)],
+        span,
+    )
+}
+
+fn sql_push_stmt(value: Expr, span: Span) -> Stmt {
+    expr_stmt(
+        call_e(
+            field_e(var_e("__ps", span), "push", span),
+            vec![value],
+            span,
+            vec![],
+        ),
+        span,
+    )
+}
+
+fn sql_payload_ctor(variant: &str, arg: Expr, span: Span) -> Expr {
+    call_e(var_e(variant, span), vec![arg], span, vec![])
+}
+
+fn sql_force(expr: Expr, span: Span) -> Expr {
+    Expr {
+        kind: "force".to_string(),
+        span,
+        value: ExprValue::Op("!".to_string()),
+        a: Some(Box::new(expr)),
+        ..Default::default()
+    }
+}
+
+/// Push statement(s) converting `a.<fname>` into a DbVal.
+fn sql_param_stmts(fname: &str, ty: &TyRef, span: Span) -> Vec<Stmt> {
+    let fexpr = || field_e(var_e("a", span), fname, span);
+    let is_int = INT_TYPES.contains(&ty.name.as_str());
+    let is_float = FLOAT_TYPES.contains(&ty.name.as_str());
+    let is_bool = ty.name == "bool";
+    let is_str = ty.name == "str";
+    if ty.opt {
+        let inner = if is_int {
+            sql_push_stmt(sql_payload_ctor("Int", sql_force(fexpr(), span), span), span)
+        } else if is_float {
+            sql_push_stmt(sql_payload_ctor("Float", sql_force(fexpr(), span), span), span)
+        } else if is_str {
+            sql_push_stmt(sql_payload_ctor("Text", sql_force(fexpr(), span), span), span)
+        } else {
+            // opt bool
+            return vec![if_s(
+                binop_e("==", fexpr(), none_e(span), span),
+                vec![sql_push_stmt(var_e("Null", span), span)],
+                vec![if_s(
+                    sql_force(fexpr(), span),
+                    vec![sql_push_stmt(sql_payload_ctor("Int", int_e(1, span), span), span)],
+                    vec![sql_push_stmt(sql_payload_ctor("Int", int_e(0, span), span), span)],
+                    span,
+                )],
+                span,
+            )];
+        };
+        return vec![if_s(
+            binop_e("==", fexpr(), none_e(span), span),
+            vec![sql_push_stmt(var_e("Null", span), span)],
+            vec![inner],
+            span,
+        )];
+    }
+    if is_int {
+        vec![sql_push_stmt(sql_payload_ctor("Int", fexpr(), span), span)]
+    } else if is_float {
+        vec![sql_push_stmt(sql_payload_ctor("Float", fexpr(), span), span)]
+    } else if is_str {
+        vec![sql_push_stmt(sql_payload_ctor("Text", fexpr(), span), span)]
+    } else {
+        // bool
+        vec![if_s(
+            fexpr(),
+            vec![sql_push_stmt(sql_payload_ctor("Int", int_e(1, span), span), span)],
+            vec![sql_push_stmt(sql_payload_ctor("Int", int_e(0, span), span), span)],
+            span,
+        )]
+    }
+}
+
+fn gen_to_sql_params(td: &TypeDef) -> FnDef {
+    let span = td.span;
+    let params = vec![param_e("a", ty_e(&td.name, span, vec![], false), span)];
+    let empty_list = Expr {
+        kind: "list".to_string(),
+        span,
+        value: ExprValue::None,
+        ..Default::default()
+    };
+    let mut body = vec![let_s(
+        "__ps",
+        Some(sql_dbval_list_ty(span)),
+        empty_list,
+        span,
+        true,
+    )];
+    for (fname, ft) in &td.fields {
+        body.extend(sql_param_stmts(fname, ft, span));
+    }
+    body.push(ret_s(var_e("__ps", span), span));
+    fndef_e(
+        &format!("{}__to_sql_params", td.name),
+        td.pub_,
+        params,
+        sql_dbval_list_ty(span),
+        body,
+        span,
+    )
+}
+
+/// Synthetic span for generated patterns: the checker/lowerer
+/// key pattern metadata (`pattern_kinds`) by span.start, so
+/// sharing the type span would let the last case overwrite the
+/// others. Offsets live far above any real file offset; line/col
+/// still point at the type declaration for diagnostics.
+fn sql_pat_span(base: Span, n: usize) -> Span {
+    Span {
+        start: 1_000_000_000u32.wrapping_add(n as u32),
+        ..base
+    }
+}
+
+fn sql_wild_pat(span: Span) -> Pattern {
+    Pattern {
+        kind: "wild".to_string(),
+        value: ExprValue::None,
+        span,
+        args: Vec::new(),
+    }
+}
+
+fn sql_payload_pat(variant: &str, bind: Option<&str>, span: Span) -> Pattern {
+    let args = match bind {
+        Some(b) => vec![Pattern {
+            kind: "bind".to_string(),
+            value: ExprValue::Name(b.to_string()),
+            span,
+            args: Vec::new(),
+        }],
+        None => Vec::new(),
+    };
+    Pattern {
+        kind: "variant".to_string(),
+        value: ExprValue::Name(variant.to_string()),
+        span,
+        args,
+    }
+}
+
+fn sql_match_s(subject: Expr, cases: Vec<MatchCase>, span: Span) -> Stmt {
+    Stmt {
+        kind: "match".to_string(),
+        span,
+        expr: Some(Box::new(subject)),
+        cases,
+        ..Default::default()
+    }
+}
+
+fn sql_case(pattern: Pattern, body: Vec<Stmt>) -> MatchCase {
+    MatchCase {
+        pattern,
+        payload: CasePayload::Block(body),
+        is_block: true,
+    }
+}
+
+/// Match statement decoding the loop value `__v` into local
+/// `__f_<fname>` (iteration, not indexing: literal `row[i]`
+/// would fail the Tier-0 E112 bounds lattice).
+fn sql_from_row_field(
+    fname: &str,
+    ty: &TyRef,
+    field_idx: usize,
+    span: Span,
+) -> Stmt {
+    let local = format!("__f_{}", fname);
+    let subject = var_e("__v", span);
+    let fail = || vec![ret_s(none_e(span), span)];
+    let is_bool = ty.name == "bool";
+    // Bind name must differ from the loop variable ("__v"):
+    // sharing it makes the lowerer reuse the loop slot.
+    let bound: Expr = if is_bool {
+        binop_e("!=", var_e("__x", span), int_e(0, span), span)
+    } else {
+        var_e("__x", span)
+    };
+    let variant = if INT_TYPES.contains(&ty.name.as_str()) || is_bool {
+        "Int"
+    } else if FLOAT_TYPES.contains(&ty.name.as_str()) {
+        "Float"
+    } else {
+        "Text"
+    };
+    let mut cases: Vec<MatchCase> = Vec::new();
+    if ty.opt {
+        // NOTE: explicit Some() ctor, not the "opt" wrap kind —
+        // the lowerer reads "opt" (`x?`) as propagate-None here.
+        let wrapped = call_e(var_e("Some", span), vec![bound], span, vec![]);
+        cases.push(sql_case(
+            sql_payload_pat(variant, Some("__x"), sql_pat_span(span, field_idx * 4)),
+            vec![assign_s(&local, wrapped, span)],
+        ));
+        cases.push(sql_case(
+            sql_payload_pat("Null", None, sql_pat_span(span, field_idx * 4 + 1)),
+            vec![assign_s(&local, none_e(span), span)],
+        ));
+    } else {
+        cases.push(sql_case(
+            sql_payload_pat(variant, Some("__x"), sql_pat_span(span, field_idx * 4)),
+            vec![assign_s(&local, bound, span)],
+        ));
+    }
+    cases.push(sql_case(
+        sql_wild_pat(sql_pat_span(span, field_idx * 4 + 2)),
+        fail(),
+    ));
+    sql_match_s(subject, cases, span)
+}
+
+fn gen_from_row(reg: &Registry, td: &TypeDef) -> FnDef {
+    let span = td.span;
+    let params = vec![param_e("row", sql_dbval_list_ty(span), span)];
+    let mut body: Vec<Stmt> = Vec::new();
+    let len_call = call_e(
+        field_e(var_e("row", span), "len", span),
+        vec![],
+        span,
+        vec![],
+    );
+    body.push(if_s(
+        binop_e("!=", len_call, int_e(td.fields.len() as i128, span), span),
+        vec![ret_s(none_e(span), span)],
+        vec![],
+        span,
+    ));
+    for (fname, ft) in &td.fields {
+        let local = format!("__f_{}", fname);
+        body.push(let_s(
+            &local,
+            Some(ft.clone()),
+            cli_default(reg, ft, span),
+            span,
+            true,
+        ));
+    }
+    if !td.fields.is_empty() {
+        // if-chain on the running counter (cli_assign pattern);
+        // the trailing increment lives in the loop body.
+        fn sql_decode_chain(
+            fields: &[(String, TyRef)],
+            idx: usize,
+            span: Span,
+        ) -> Stmt {
+            if idx >= fields.len() {
+                // unreachable placeholder replaced by caller
+                return sql_from_row_field(&fields[0].0, &fields[0].1, 0, span);
+            }
+            let (fname, ft) = &fields[idx];
+            let decode = sql_from_row_field(fname, ft, idx, span);
+            if idx + 1 >= fields.len() {
+                if_s(
+                    binop_e("==", var_e("__i", span), int_e(idx as i128, span), span),
+                    vec![decode],
+                    vec![],
+                    span,
+                )
+            } else {
+                if_s(
+                    binop_e("==", var_e("__i", span), int_e(idx as i128, span), span),
+                    vec![decode],
+                    vec![sql_decode_chain(fields, idx + 1, span)],
+                    span,
+                )
+            }
+        }
+        body.push(let_s(
+            "__i",
+            Some(ty_e("i64", span, vec![], false)),
+            int_e(0, span),
+            span,
+            true,
+        ));
+        let mut loop_body = vec![sql_decode_chain(&td.fields, 0, span)];
+        loop_body.push(assign_s(
+            "__i",
+            binop_e("+", var_e("__i", span), int_e(1, span), span),
+            span,
+        ));
+        body.push(Stmt {
+            kind: "for".to_string(),
+            span,
+            var: "__v".to_string(),
+            expr: Some(Box::new(var_e("row", span))),
+            then: loop_body,
+            ..Default::default()
+        });
+    }
+    let ctor = call_e(
+        var_e(&td.name, span),
+        td.fields
+            .iter()
+            .map(|(fname, _)| var_e(&format!("__f_{}", fname), span))
+            .collect(),
+        span,
+        vec![],
+    );
+    let opt_expr = Expr {
+        kind: "opt".to_string(),
+        span,
+        value: ExprValue::Op("?".to_string()),
+        a: Some(Box::new(ctor)),
+        ..Default::default()
+    };
+    body.push(ret_s(opt_expr, span));
+    fndef_e(
+        &format!("{}__from_row", td.name),
+        td.pub_,
+        params,
+        ty_e(&td.name, span, vec![], true),
+        body,
+        span,
+    )
+}
+
 fn generated_for(reg: &Registry, td: &TypeDef, trait_: &str) -> Vec<FnDef> {
     match trait_ {
         "Eq" => vec![gen_eq(td)],
         "Hash" => vec![gen_hash(td)],
         "Json" => vec![gen_to_json(td), gen_from_json(td)],
         "Cli" => vec![gen_to_cli(reg, td), gen_from_cli(reg, td)],
+        "Sql" => vec![
+            gen_create_sql(td),
+            gen_insert_sql(td),
+            gen_to_sql_params(td),
+            gen_from_row(reg, td),
+        ],
         _ => Vec::new(),
     }
 }
@@ -794,6 +1251,7 @@ pub fn expand_derives(files: &mut [(String, FileAst)]) -> Vec<DeriveError> {
                         "hash" => Some("Hash"),
                         "json" => Some("Json"),
                         "cli" => Some("Cli"),
+                        "sql" => Some("Sql"),
                         _ => None,
                     };
                     match canon {
@@ -813,7 +1271,7 @@ pub fn expand_derives(files: &mut [(String, FileAst)]) -> Vec<DeriveError> {
                     span: attr.span,
                     msg: format!("unsupported @derive({})", raw),
                     have: raw.clone(),
-                    need: "Eq, Hash, Json, Cli".to_string(),
+                    need: "Eq, Hash, Json, Cli, Sql".to_string(),
                 });
             }
             let td = match it {
@@ -892,6 +1350,40 @@ pub fn expand_derives(files: &mut [(String, FileAst)]) -> Vec<DeriveError> {
                             ),
                             have: bad_fields.join(", "),
                             need: "hashable fields".to_string(),
+                        });
+                        continue;
+                    }
+                }
+                if *trait_ == "Sql" {
+                    if td.kind == "enum" {
+                        errors.push(DeriveError {
+                            code: "E180".to_string(),
+                            sym: sym.clone(),
+                            span: attr.span,
+                            msg: "@derive(Sql) is not supported on enum types".to_string(),
+                            have: "Sql on enum".to_string(),
+                            need: "flat struct with scalar fields".to_string(),
+                        });
+                        continue;
+                    }
+                    let bad_fields: Vec<String> = td
+                        .fields
+                        .iter()
+                        .filter(|(_fn, ft)| !sql_supported(ft))
+                        .map(|(fn_, _)| fn_.clone())
+                        .collect();
+                    if !bad_fields.is_empty() {
+                        errors.push(DeriveError {
+                            code: "E180".to_string(),
+                            sym: sym.clone(),
+                            span: attr.span,
+                            msg: format!(
+                                "@derive(Sql) cannot map field(s): {}",
+                                bad_fields.join(", ")
+                            ),
+                            have: bad_fields.join(", "),
+                            need: "i8..i64/u8..u64/f32/f64/bool/str fields (each optionally ?)"
+                                .to_string(),
                         });
                         continue;
                     }

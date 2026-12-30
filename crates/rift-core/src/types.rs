@@ -302,7 +302,7 @@ fn clone_env(env: &Env) -> Env {
     env.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
 }
 
-const DERIVE_METHOD_SUFFIX: [(&str, &str); 7] = [
+const DERIVE_METHOD_SUFFIX: [(&str, &str); 11] = [
     ("eq", "eq"),
     ("equals", "eq"),
     ("hash", "hash"),
@@ -310,8 +310,12 @@ const DERIVE_METHOD_SUFFIX: [(&str, &str); 7] = [
     ("from_json", "from_json"),
     ("to_cli", "to_cli"),
     ("from_cli", "from_cli"),
+    ("create_sql", "create_sql"),
+    ("insert_sql", "insert_sql"),
+    ("to_sql_params", "to_sql_params"),
+    ("from_row", "from_row"),
 ];
-const DERIVE_TRAIT_FOR_METHOD: [(&str, &str); 7] = [
+const DERIVE_TRAIT_FOR_METHOD: [(&str, &str); 11] = [
     ("eq", "Eq"),
     ("equals", "Eq"),
     ("hash", "Hash"),
@@ -319,8 +323,12 @@ const DERIVE_TRAIT_FOR_METHOD: [(&str, &str); 7] = [
     ("from_json", "Json"),
     ("to_cli", "Cli"),
     ("from_cli", "Cli"),
+    ("create_sql", "Sql"),
+    ("insert_sql", "Sql"),
+    ("to_sql_params", "Sql"),
+    ("from_row", "Sql"),
 ];
-const DERIVE_STATIC_METHODS: [&str; 2] = ["from_json", "from_cli"];
+const DERIVE_STATIC_METHODS: [&str; 5] = ["from_json", "from_cli", "create_sql", "insert_sql", "from_row"];
 
 fn derive_suffix(method: &str) -> Option<&'static str> {
     DERIVE_METHOD_SUFFIX.iter().find(|(m, _)| *m == method).map(|(_, s)| *s)
@@ -365,6 +373,11 @@ pub struct Checker {
     cur_effect_end: i64,
     generic_map: HashMap<String, Ty>,
     held_locks: Vec<i128>,
+    /// Per-variable held counts, parallel to `held_locks`' level
+    /// stack, for the E154 get/set-on-unheld check. Both are
+    /// saved/restored together at branch/loop boundaries (the
+    /// snapshot sites name `held_locks` explicitly).
+    held_vars: HashMap<String, usize>,
     cur_is_async: bool,
     await_stmt_ok: bool,
     mutex_levels: HashMap<u32, i128>,
@@ -390,6 +403,7 @@ impl Checker {
             cur_effect_end: 0,
             generic_map: HashMap::new(),
             held_locks: Vec::new(),
+            held_vars: HashMap::new(),
             cur_is_async: false,
             await_stmt_ok: false,
             mutex_levels: HashMap::new(),
@@ -1566,6 +1580,7 @@ impl Checker {
             }
         }
         self.held_locks = Vec::new();
+        self.held_vars = HashMap::new();
         self.generic_map = decl
             .generics
             .iter()
@@ -1646,6 +1661,10 @@ impl Checker {
         } else {
             all_effects()
         };
+        // Lock state established by contract expressions never
+        // leaks into the body check (mirrors the branch saves).
+        let contract_locks = self.held_locks.clone();
+        let contract_vars = self.held_vars.clone();
         self.contract_ctx = Some("req");
         for r in &decl.reqs {
             self.check_expr(r, &mut env, &contract_allowed, true);
@@ -1667,6 +1686,8 @@ impl Checker {
             }
         }
         self.contract_ctx = None;
+        self.held_locks = contract_locks;
+        self.held_vars = contract_vars;
         if decl.is_extern {
             self.check_extern(decl, &sym, &ret_ty);
             self.slot_modes.insert(sym.clone(), modes);
@@ -2059,7 +2080,7 @@ impl Checker {
                         self.check_expr(e, env, allowed, true);
                     }
                 }
-                "assert" => {
+                "assert" | "inv" => {
                     if let Some(e) = &st.expr {
                         let v = self.check_expr(e, env, allowed, true);
                         self.unify(sym, v.ty.clone(), T_BOOL, st.span);
@@ -2090,16 +2111,21 @@ impl Checker {
                         let mut tenv = clone_env(env);
                         self.apply_predicate(cond, &mut tenv, true);
                         let save = self.held_locks.clone();
+                        let save_vars = self.held_vars.clone();
                         self.check_block(&st.then, &mut tenv, allowed, sym);
                         let then_locks = self.held_locks.clone();
+                        let then_vars = self.held_vars.clone();
                         self.held_locks = save.clone();
+                        self.held_vars = save_vars.clone();
                         let mut eenv = clone_env(env);
                         self.check_block(&st.els, &mut eenv, allowed, sym);
-                        self.held_locks = if then_locks == self.held_locks {
-                            then_locks
+                        if then_locks == self.held_locks {
+                            self.held_locks = then_locks;
+                            self.held_vars = then_vars;
                         } else {
-                            save
-                        };
+                            self.held_locks = save;
+                            self.held_vars = save_vars;
+                        }
                         self.merge_into(env, &tenv, &eenv);
                     }
                 }
@@ -2110,14 +2136,18 @@ impl Checker {
                         let mut wenv = clone_env(env);
                         self.apply_predicate(cond, &mut wenv, true);
                         let save = self.held_locks.clone();
+                        let save_vars = self.held_vars.clone();
                         self.check_block(&st.then, &mut wenv, allowed, sym);
                         self.held_locks = save;
+                        self.held_vars = save_vars;
                     }
                 }
                 "for" => {
                     let save = self.held_locks.clone();
+                    let save_vars = self.held_vars.clone();
                     self.check_for(st, env, allowed, sym);
                     self.held_locks = save;
+                    self.held_vars = save_vars;
                 }
                 "with" => {
                     let mut effs = allowed.clone();
@@ -2135,13 +2165,16 @@ impl Checker {
                     }
                     let mut wenv = clone_env(env);
                     let save = self.held_locks.clone();
+                    let save_vars = self.held_vars.clone();
                     self.check_block(&st.then, &mut wenv, &effs, sym);
                     self.held_locks = save;
+                    self.held_vars = save_vars;
                     let snap = env.clone();
                     self.merge_into(env, &wenv, &snap);
                 }
                 "match" => {
                     let save = self.held_locks.clone();
+                    let save_vars = self.held_vars.clone();
                     if bi + 1 == stmts.len() && self.cur_ret != T_VOID {
                         let mv = self.check_match(
                             st.expr.as_deref(),
@@ -2166,6 +2199,7 @@ impl Checker {
                         );
                     }
                     self.held_locks = save;
+                    self.held_vars = save_vars;
                 }
                 _ => {}
             }
@@ -3140,8 +3174,10 @@ impl Checker {
         let elem = self.fresh();
         for b in &branches {
             let save = self.held_locks.clone();
+            let save_vars = self.held_vars.clone();
             let bv = self.check_expr(b, env, allowed, true);
             self.held_locks = save;
+            self.held_vars = save_vars;
             self.unify(&cur, bv.ty.clone(), elem.clone(), b.span);
         }
         let n = infos.len();
@@ -4244,6 +4280,43 @@ impl Checker {
         out
     }
 
+    fn held_inc(&mut self, name: &Option<String>) {
+        if let Some(n) = name {
+            *self.held_vars.entry(n.clone()).or_insert(0) += 1;
+        }
+    }
+
+    fn held_dec(&mut self, name: &Option<String>) {
+        if let Some(n) = name {
+            if let Some(v) = self.held_vars.get_mut(n) {
+                *v = v.saturating_sub(1);
+            }
+        }
+    }
+
+    /// E154: `.get()`/`.set()` on a mutex variable whose lock is
+    /// not currently held. Only plain-variable receivers are
+    /// tracked (identity is unknowable for computed receivers).
+    fn check_held(&mut self, cur: &str, sp: Span, name: &Option<String>, op: &str) {
+        if let Some(n) = name {
+            if self.held_vars.get(n).copied().unwrap_or(0) == 0 {
+                self.diag(
+                    "E154",
+                    cur,
+                    sp,
+                    format!(
+                        "{}.{}() on unheld mutex `{}`: call {}.lock() first (or use {}.with_lock(...))",
+                        n, op, n, n, n
+                    ),
+                    "unheld",
+                    "held (lock()/with_lock)",
+                    None,
+                    None,
+                );
+            }
+        }
+    }
+
     fn check_method_call(
         &mut self,
         expr: &Expr,
@@ -4262,6 +4335,11 @@ impl Checker {
             None => return ValInfo::of(T_ANY),
         };
         let obj = self.check_expr(obj_expr, env, allowed, false);
+        let recv_name: Option<String> = if obj_expr.kind == "var" {
+            obj_expr.value.as_str().map(|s| s.to_string())
+        } else {
+            None
+        };
         let ot = self.resolve(&obj.ty);
         let taint = obj.taint.clone();
         if derive_suffix(&method).is_some() {
@@ -4455,6 +4533,7 @@ impl Checker {
                         );
                     } else {
                         self.held_locks.push(level);
+                        self.held_inc(&recv_name);
                     }
                     return ValInfo::of_taint(T_VOID, "arc", &taint);
                 }
@@ -4482,6 +4561,7 @@ impl Checker {
                         );
                     } else {
                         self.held_locks.pop();
+                        self.held_dec(&recv_name);
                     }
                     return ValInfo::of_taint(T_VOID, "arc", &taint);
                 }
@@ -4506,6 +4586,7 @@ impl Checker {
                         );
                     } else {
                         self.held_locks.push(level);
+                        self.held_inc(&recv_name);
                     }
                     for a in expr.expr_items() {
                         let av = self.check_expr(a, env, allowed, true);
@@ -4516,6 +4597,7 @@ impl Checker {
                     }
                     if !inverted && self.held_locks.last() == Some(&level) {
                         self.held_locks.pop();
+                        self.held_dec(&recv_name);
                     }
                     return ValInfo::of_taint(ret, "arc", &taint);
                 }
@@ -4523,6 +4605,7 @@ impl Checker {
                     for a in expr.expr_items() {
                         self.check_expr(a, env, allowed, true);
                     }
+                    self.check_held(&cur, sp, &recv_name, "get");
                     return ValInfo::of_taint(elem, "arc", &taint);
                 }
                 "set" => {
@@ -4530,6 +4613,7 @@ impl Checker {
                         let av = self.check_expr(a, env, allowed, true);
                         self.unify(&cur, av.ty.clone(), elem.clone(), a.span);
                     }
+                    self.check_held(&cur, sp, &recv_name, "set");
                     return ValInfo::of_taint(T_VOID, "arc", &taint);
                 }
                 _ => {}

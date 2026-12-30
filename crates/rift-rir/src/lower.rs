@@ -2145,7 +2145,7 @@ impl<'a> Lowerer<'a> {
                 && !env_has(env, &expr_name(base))
                 && (self.prog.struct_field_ty(&expr_name(base)).is_some()
                     || self.prog.enums.contains_key(&expr_name(base)))
-                && matches!(expr_name(callee).as_str(), "from_json" | "from_cli")
+                && matches!(expr_name(callee).as_str(), "from_json" | "from_cli" | "create_sql" | "insert_sql" | "from_row")
             {
                 let suffix = expr_name(callee);
                 if let Some(q) = self._generated_fn(&expr_name(base), &suffix) {
