@@ -278,6 +278,7 @@
          "cases": [
           [
            {
+            "args": [],
             "kind": "variant",
             "span": [
              229,
@@ -339,6 +340,7 @@
           ],
           [
            {
+            "args": [],
             "kind": "wild",
             "span": [
              250,
@@ -422,6 +424,7 @@
         "FS"
        ],
        "enss": [],
+       "err_ty": null,
        "generics": [],
        "is_async": false,
        "is_extern": false,
@@ -1181,6 +1184,7 @@
         "FS"
        ],
        "enss": [],
+       "err_ty": null,
        "generics": [],
        "is_async": false,
        "is_extern": false,
@@ -1669,6 +1673,7 @@
        "effect_span_end": 0,
        "effects": [],
        "enss": [],
+       "err_ty": null,
        "generics": [],
        "is_async": false,
        "is_extern": false,
@@ -3645,6 +3650,7 @@
        "effect_span_end": 28,
        "effects": [],
        "enss": [],
+       "err_ty": null,
        "generics": [],
        "is_async": true,
        "is_extern": false,
@@ -3824,6 +3830,7 @@
        "effect_span_end": 78,
        "effects": [],
        "enss": [],
+       "err_ty": null,
        "generics": [],
        "is_async": true,
        "is_extern": false,
@@ -4347,6 +4354,7 @@
         "IO"
        ],
        "enss": [],
+       "err_ty": null,
        "generics": [],
        "is_async": false,
        "is_extern": false,
@@ -4552,6 +4560,7 @@
        "effect_span_end": 0,
        "effects": [],
        "enss": [],
+       "err_ty": null,
        "generics": [],
        "is_async": false,
        "is_extern": false,
@@ -5789,6 +5798,7 @@
          "value": "=="
         }
        ],
+       "err_ty": null,
        "generics": [],
        "is_async": false,
        "is_extern": false,
@@ -6110,6 +6120,7 @@
          "value": "=="
         }
        ],
+       "err_ty": null,
        "generics": [],
        "is_async": false,
        "is_extern": false,
@@ -6338,6 +6349,7 @@
          "value": "<="
         }
        ],
+       "err_ty": null,
        "generics": [],
        "is_async": false,
        "is_extern": false,
@@ -6607,6 +6619,7 @@
        "effect_span_end": 0,
        "effects": [],
        "enss": [],
+       "err_ty": null,
        "generics": [],
        "is_async": false,
        "is_extern": false,
@@ -7014,6 +7027,7 @@
         "IO"
        ],
        "enss": [],
+       "err_ty": null,
        "generics": [],
        "is_async": false,
        "is_extern": false,
@@ -9830,6 +9844,7 @@
         "IO"
        ],
        "enss": [],
+       "err_ty": null,
        "generics": [],
        "is_async": false,
        "is_extern": false,
@@ -10460,6 +10475,7 @@
        "effect_span_end": 0,
        "effects": [],
        "enss": [],
+       "err_ty": null,
        "generics": [],
        "is_async": false,
        "is_extern": false,
@@ -10760,6 +10776,7 @@
        "effect_span_end": 0,
        "effects": [],
        "enss": [],
+       "err_ty": null,
        "generics": [],
        "is_async": false,
        "is_extern": false,
@@ -10915,6 +10932,7 @@
        "effect_span_end": 0,
        "effects": [],
        "enss": [],
+       "err_ty": null,
        "generics": [],
        "is_async": false,
        "is_extern": false,
@@ -11060,6 +11078,7 @@
        "effect_span_end": 0,
        "effects": [],
        "enss": [],
+       "err_ty": null,
        "generics": [],
        "is_async": false,
        "is_extern": false,
@@ -11222,6 +11241,7 @@
        "effect_span_end": 0,
        "effects": [],
        "enss": [],
+       "err_ty": null,
        "generics": [],
        "is_async": false,
        "is_extern": false,
@@ -12021,6 +12041,7 @@
        "effect_span_end": 0,
        "effects": [],
        "enss": [],
+       "err_ty": null,
        "generics": [],
        "is_async": false,
        "is_extern": false,
@@ -14467,6 +14488,7 @@
        "effect_span_end": 0,
        "effects": [],
        "enss": [],
+       "err_ty": null,
        "generics": [],
        "is_async": false,
        "is_extern": false,
@@ -16770,6 +16792,7 @@
        "effect_span_end": 21,
        "effects": [],
        "enss": [],
+       "err_ty": null,
        "generics": [],
        "is_async": false,
        "is_extern": false,
@@ -17002,6 +17025,7 @@
         "IO"
        ],
        "enss": [],
+       "err_ty": null,
        "generics": [],
        "is_async": false,
        "is_extern": false,
@@ -17124,6 +17148,7 @@
        "effect_span_end": 0,
        "effects": [],
        "enss": [],
+       "err_ty": null,
        "generics": [],
        "is_async": false,
        "is_extern": false,
@@ -18119,6 +18144,7 @@
        "effect_span_end": 37,
        "effects": [],
        "enss": [],
+       "err_ty": null,
        "generics": [],
        "is_async": false,
        "is_extern": false,
@@ -18600,6 +18626,7 @@
         "IO"
        ],
        "enss": [],
+       "err_ty": null,
        "generics": [],
        "is_async": false,
        "is_extern": false,
@@ -19096,6 +19123,7 @@
        "effect_span_end": 0,
        "effects": [],
        "enss": [],
+       "err_ty": null,
        "generics": [],
        "is_async": false,
        "is_extern": false,
@@ -21105,6 +21133,7 @@
         "FS"
        ],
        "enss": [],
+       "err_ty": null,
        "generics": [],
        "is_async": false,
        "is_extern": false,
@@ -21522,6 +21551,7 @@
         "FS"
        ],
        "enss": [],
+       "err_ty": null,
        "generics": [],
        "is_async": false,
        "is_extern": false,
@@ -21794,6 +21824,7 @@
        "effect_span_end": 0,
        "effects": [],
        "enss": [],
+       "err_ty": null,
        "generics": [],
        "is_async": false,
        "is_extern": false,
@@ -23424,6 +23455,7 @@
        "effect_span_end": 19,
        "effects": [],
        "enss": [],
+       "err_ty": null,
        "generics": [],
        "is_async": false,
        "is_extern": false,
@@ -23834,6 +23866,7 @@
          "value": "=="
         }
        ],
+       "err_ty": null,
        "generics": [],
        "is_async": false,
        "is_extern": false,
@@ -24220,6 +24253,7 @@
         "Unsafe"
        ],
        "enss": [],
+       "err_ty": null,
        "generics": [],
        "is_async": false,
        "is_extern": true,
@@ -24385,6 +24419,7 @@
         "Unsafe"
        ],
        "enss": [],
+       "err_ty": null,
        "generics": [],
        "is_async": false,
        "is_extern": false,
@@ -24959,6 +24994,7 @@
        "effect_span_end": 65,
        "effects": [],
        "enss": [],
+       "err_ty": null,
        "generics": [],
        "is_async": false,
        "is_extern": false,
@@ -25123,6 +25159,7 @@
         "IO"
        ],
        "enss": [],
+       "err_ty": null,
        "generics": [],
        "is_async": false,
        "is_extern": false,
@@ -25661,6 +25698,7 @@
        "effect_span_end": 40,
        "effects": [],
        "enss": [],
+       "err_ty": null,
        "generics": [],
        "is_async": false,
        "is_extern": false,

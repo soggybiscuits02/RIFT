@@ -25,6 +25,12 @@ class RiftTrap(Exception):
         self.fallible = fallible
         self.detail = detail or {}
 
+    def attach_blame(self, blame):
+        # Idempotent: first attachment wins, so the innermost failing
+        # frame's slice is the one that ships.
+        if "blame" not in self.detail:
+            self.detail["blame"] = blame
+
     def to_agent(self, file: str = "") -> str:
         d = {"id": self.code, "sym": self.sym, "msg": self.msg}
         if file:
@@ -50,6 +56,41 @@ class PtrVal:
 
     def __repr__(self):
         return f"ptr(0x{self.addr:x})"
+
+
+# --- hashable-key freezing (Map/Set keys; structs are dicts in the
+# interp and therefore unhashable natively, so keys are frozen to a
+# canonical tuple form and thawed at display/iteration boundaries).
+_FROZEN_DICT = "__frozen_dict__"
+_FROZEN_LIST = "__frozen_list__"
+
+
+def _freeze(v):
+    if isinstance(v, dict):
+        items = tuple(sorted(((_freeze(k), _freeze(x)) for k, x in v.items()),
+                             key=repr))
+        return (_FROZEN_DICT, items)
+    if isinstance(v, list):
+        return (_FROZEN_LIST, tuple(_freeze(x) for x in v))
+    if isinstance(v, (bytes, bytearray)):
+        return ("__frozen_bytes__", bytes(v))
+    return v
+
+
+def _thaw(v):
+    if isinstance(v, tuple) and len(v) == 2:
+        if v[0] == _FROZEN_DICT:
+            return {_thaw(k): _thaw(x) for k, x in v[1]}
+        if v[0] == _FROZEN_LIST:
+            return [_thaw(x) for x in v[1]]
+        if v[0] == "__frozen_bytes__":
+            return v[1]
+    return v
+
+
+def _is_frozen(v):
+    return isinstance(v, tuple) and len(v) == 2 and v[0] in (
+        _FROZEN_DICT, _FROZEN_LIST, "__frozen_bytes__")
 
 
 def fmt_value(v, _depth=0) -> str:
@@ -80,7 +121,9 @@ def fmt_value(v, _depth=0) -> str:
         return "[" + ", ".join(fmt_value(x, _depth + 1) for x in v) + "]"
     if isinstance(v, dict):
         items = [(k, x) for k, x in v.items() if k != "__type__"]
-        return "{" + ", ".join(f"{k}: {fmt_value(x, _depth + 1)}" for k, x in items) + "}"
+        def _kk(k):
+            return fmt_value(_thaw(k), _depth + 1) if _is_frozen(k) else f"{k}"
+        return "{" + ", ".join(f"{_kk(k)}: {fmt_value(x, _depth + 1)}" for k, x in items) + "}"
     return str(v)
 
 
@@ -104,6 +147,7 @@ class Ctx:
     _clock_tick: int = field(default=1_700_000_000, repr=False)
     mocks: list = field(default_factory=list)  # [(effect, handler)]
     caps: dict = field(default_factory=dict, repr=False)
+    blame: bool = False              # causal blame ring capture (machine.py parity)
 
     def __post_init__(self):
         if self._rng is None:
@@ -191,7 +235,7 @@ def jsonable(v):
     if isinstance(v, tuple) and len(v) == 2 and v[0] == "__enum__":
         return {"__enum__": v[1]}
     if isinstance(v, dict):
-        return {str(k): jsonable(x) for k, x in v.items()}
+        return {str(_thaw(k)): jsonable(x) for k, x in v.items()}
     if isinstance(v, (list, tuple)):
         return [jsonable(x) for x in v]
     if isinstance(v, (str, int, float, bool)) or v is None:

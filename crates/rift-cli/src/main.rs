@@ -49,7 +49,7 @@ mod mcp;
 mod migrate;
 mod zipapp;
 
-const VERSION: &str = "0.3.0";
+const VERSION: &str = "0.4.0";
 const SPEC_COMPACT: &str = include_str!("spec_compact.txt");
 
 // ------------------------------------------------------------------ small helpers
@@ -391,10 +391,27 @@ fn daemon_human_diag(d: &Json) -> String {
 
 /// Plain-`check` fast path over the auto-daemon. Returns Some(rc)
 /// when the daemon answered (successfully or not).
+fn abs_request_target(target: &str) -> String {
+    // The daemon request carries the target as given (a file target
+    // checks just that file, like the in-process Python path);
+    // only the socket/default binding is keyed by directory.
+    let p = std::path::Path::new(target);
+    let joined = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        std::path::Path::new(&cwd()).join(p)
+    };
+    match std::fs::canonicalize(&joined) {
+        Ok(c) => c.to_string_lossy().into_owned(),
+        Err(_) => norm_abs(&joined.to_string_lossy()),
+    }
+}
+
 fn daemon_check(target: &str, g: &G, t0: Instant) -> Option<i32> {
     let abs_tgt = abs_target(target);
     let sock = daemon_socket_path(&abs_tgt);
     let mut stream = ensure_daemon(&sock, &abs_tgt)?;
+    let req_target = abs_request_target(target);
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(60)));
     let req = obj(vec![
         ("id", Json::Int(1)),
@@ -402,7 +419,7 @@ fn daemon_check(target: &str, g: &G, t0: Instant) -> Option<i32> {
         (
             "arguments",
             obj(vec![
-                ("target", js(&abs_tgt)),
+                ("target", js(&req_target)),
                 ("lock_spec", Json::Bool(g.lock_spec)),
             ]),
         ),
@@ -1390,6 +1407,7 @@ fn cmd_build(rest: &[String], g: &G) -> i32 {
         // parse_run_opts doesn't know --wasm; re-scan bools cheaply
         rest.iter().any(|a| a == "--wasm")
     };
+    let emit_c = rest.iter().any(|a| a == "--emit-c");
     let release = rest.iter().any(|a| a == "--release");
     let zipapp = rest.iter().any(|a| a == "--zipapp" || a == "--lib");
     let target = o.target.clone().unwrap_or_else(|| ".".to_string());
@@ -1505,6 +1523,19 @@ fn cmd_build(rest: &[String], g: &G) -> i32 {
         Ok(s) => s,
         Err(e) => return e300(g.agent, &e.0),
     };
+    if emit_c {
+        let c_out = if out.ends_with(".c") {
+            out.clone()
+        } else {
+            format!("{}.c", out)
+        };
+        if let Err(e) = std::fs::write(&c_out, &csrc) {
+            eprintln!("error: {}", e);
+            return 1;
+        }
+        println!("built {} (C source via RIR -> C)", c_out);
+        return 0;
+    }
     if wasm {
         let wasm_out = if out.ends_with(".wasm") {
             out.clone()

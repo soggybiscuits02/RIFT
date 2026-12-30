@@ -36,6 +36,9 @@ def format_type(ty) -> str:
         out = f"{prefix}enum[{', '.join(str(a) for a in ty.args)}]"
     elif ty.name == "vec" and len(ty.args) >= 2:
         out = f"{prefix}vec[{format_type(ty.args[0])}, {ty.args[1]}]"
+    elif ty.name == "fn" and ty.args:
+        params = ", ".join(format_type(a) for a in ty.args[:-1])
+        out = f"{prefix}fn({params}) -> {format_type(ty.args[-1])}"
     else:
         out = prefix + ty.name
         if ty.args:
@@ -159,7 +162,10 @@ def _pattern_text(pat: Pattern) -> str:
         return "None"
     if pat.kind == "float":
         return repr(float(pat.value))
-    return str(pat.value)
+    head = str(pat.value)
+    if pat.args:
+        return f"{head}({', '.join(_pattern_text(a) for a in pat.args)})"
+    return head
 
 
 def _match_text(subject, cases, ind: int) -> str:
@@ -264,7 +270,13 @@ def format_item(it) -> str:
         ret = f" -> {format_type(it.ret)}" if it.ret is not None else ""
         eff = ""
         if it.effects:
-            eff = " !" + ",".join(it.effects)
+            parts = []
+            for e in it.effects:
+                if e == "Err" and getattr(it, "err_ty", None) is not None:
+                    parts.append(f"Err({format_type(it.err_ty)})")
+                else:
+                    parts.append(e)
+            eff = " !" + ",".join(parts)
         _async = "async " if getattr(it, "is_async", False) else ""
         if getattr(it, "is_extern", False):
             lines.append(f"{pub}extern fn {it.name}{generics}{params}{ret}{eff}")

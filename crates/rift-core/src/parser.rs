@@ -365,16 +365,24 @@ impl Parser {
             None
         };
         let mut effects: Vec<String> = Vec::new();
+        let mut err_ty: Option<TyRef> = None;
         let mut eff_end: i64 = self.peek().span.start as i64;
         if self.at(TokKind::Bang) {
             self.next_tok();
-            let tok = self.expect(TokKind::Ident, "effect name")?;
-            effects.push(expect_str_value(&tok));
-            eff_end = tok.span.end as i64;
-            while self.eat(TokKind::Comma).is_some() {
+            loop {
                 let tok = self.expect(TokKind::Ident, "effect name")?;
-                effects.push(expect_str_value(&tok));
+                let ename = expect_str_value(&tok);
                 eff_end = tok.span.end as i64;
+                if ename == "Err" && self.at(TokKind::LParen) {
+                    self.next_tok();
+                    err_ty = Some(self.parse_type()?);
+                    let rt = self.expect(TokKind::RParen, "")?;
+                    eff_end = rt.span.end as i64;
+                }
+                effects.push(ename);
+                if !self.eat(TokKind::Comma).is_some() {
+                    break;
+                }
             }
         }
         if is_extern {
@@ -386,6 +394,7 @@ impl Parser {
                 generics,
                 ret,
                 effects,
+                err_ty,
                 effect_span_end: eff_end,
                 reqs: Vec::new(),
                 enss: Vec::new(),
@@ -407,6 +416,7 @@ impl Parser {
             generics,
             ret,
             effects,
+            err_ty,
             effect_span_end: eff_end,
             reqs,
             enss,
@@ -467,6 +477,7 @@ impl Parser {
             generics: Vec::new(),
             ret: None,
             effects: Vec::new(),
+            err_ty: None,
             effect_span_end: 0,
             reqs,
             enss,
@@ -691,6 +702,26 @@ impl Parser {
             ty = TyRef {
                 name: "enum".to_string(),
                 args: variants,
+                own,
+                opt: false,
+                span: sp,
+            };
+        } else if self.at(TokKind::KwFn) {
+            self.next_tok();
+            self.expect(TokKind::LParen, "")?;
+            let mut params: Vec<TyArg> = Vec::new();
+            while !self.at(TokKind::RParen) {
+                params.push(TyArg::Ref(Box::new(self.parse_type()?)));
+                if !self.eat(TokKind::Comma).is_some() {
+                    break;
+                }
+            }
+            self.expect(TokKind::RParen, "")?;
+            self.expect(TokKind::Arrow, "'->' in fn type")?;
+            params.push(TyArg::Ref(Box::new(self.parse_type()?)));
+            ty = TyRef {
+                name: "fn".to_string(),
+                args: params,
                 own,
                 opt: false,
                 span: sp,
@@ -1005,6 +1036,7 @@ impl Parser {
                 kind: "wild".to_string(),
                 value: ExprValue::None,
                 span: t.span,
+                args: Vec::new(),
             });
         }
         if t.kind == TokKind::Int {
@@ -1013,6 +1045,7 @@ impl Parser {
                 kind: "int".to_string(),
                 value: ExprValue::Int(t.int_value().unwrap_or(0)),
                 span: t.span,
+                args: Vec::new(),
             });
         }
         if t.kind == TokKind::Float {
@@ -1021,6 +1054,7 @@ impl Parser {
                 kind: "float".to_string(),
                 value: ExprValue::Str(expect_str_value(&t)),
                 span: t.span,
+                args: Vec::new(),
             });
         }
         if t.kind == TokKind::Str {
@@ -1029,6 +1063,7 @@ impl Parser {
                 kind: "str".to_string(),
                 value: ExprValue::Str(expect_str_value(&t)),
                 span: t.span,
+                args: Vec::new(),
             });
         }
         if t.kind == TokKind::Minus && self.peek_k(1).kind == TokKind::Int {
@@ -1038,6 +1073,7 @@ impl Parser {
                 kind: "int".to_string(),
                 value: ExprValue::Int(-v.int_value().unwrap_or(0)),
                 span: t.span,
+                args: Vec::new(),
             });
         }
         if t.kind == TokKind::Ident {
@@ -1055,10 +1091,26 @@ impl Parser {
                     }
                 }
             };
+            let mut args: Vec<Pattern> = Vec::new();
+            if kind == "variant" && self.peek().kind == TokKind::LParen {
+                self.next_tok();
+                if self.peek().kind != TokKind::RParen {
+                    loop {
+                        args.push(self.parse_pattern()?);
+                        if self.peek().kind == TokKind::Comma {
+                            self.next_tok();
+                            continue;
+                        }
+                        break;
+                    }
+                }
+                self.expect(TokKind::RParen, "')' after pattern payload")?;
+            }
             return Ok(Pattern {
                 kind: kind.to_string(),
                 value,
                 span: t.span,
+                args,
             });
         }
         Err(ParseError::new(

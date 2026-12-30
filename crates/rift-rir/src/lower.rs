@@ -1524,17 +1524,55 @@ impl<'a> Lowerer<'a> {
             // case body
             let mut cenv = env.clone();
             if pat.kind == "bind" || pat.kind == "variant" {
-                let base = if pat.kind == "bind" {
-                    pat_name(pat)
+                let pkind = if pat.kind == "variant" {
+                    self.checker.pattern_kinds.get(&pat.span.start).cloned()
                 } else {
-                    "__pat".to_string()
+                    None
                 };
-                let bslot = self.fresh_slot(fn_, &base, "arc");
-                self.store_slot(fn_, case_bb, &bslot, discr, Some(&pat.span));
-                if pat.kind == "bind" {
-                    env_set(&mut cenv, &pat_name(pat), &bslot);
+                let is_payload_bind = pat.kind == "variant"
+                    && !pat.args.is_empty()
+                    && pat.args[0].kind == "bind"
+                    && matches!(
+                        pkind.as_deref(),
+                        Some("result_ok") | Some("result_err") | Some("opt_some")
+                    );
+                if is_payload_bind {
+                    let subname = pat_name(&pat.args[0]);
+                    let bslot = self.fresh_slot(fn_, &subname, "arc");
+                    let pval = if pkind.as_deref() == Some("opt_some") {
+                        discr
+                    } else {
+                        let pv = self.fresh_val(fn_);
+                        self.emit(
+                            fn_,
+                            case_bb,
+                            inst(vec![
+                                ("op", jstr("fieldget")),
+                                ("dst", jint(pv)),
+                                ("obj", jint(discr)),
+                                ("field", jstr("value")),
+                                ("span", span_json(&pat.span)),
+                            ]),
+                        );
+                        pv
+                    };
+                    self.store_slot(fn_, case_bb, &bslot, pval, Some(&pat.span));
+                    env_set(&mut cenv, &subname, &bslot);
+                } else {
+                    let base = if pat.kind == "bind" {
+                        pat_name(pat)
+                    } else {
+                        "__pat".to_string()
+                    };
+                    let bslot = self.fresh_slot(fn_, &base, "arc");
+                    self.store_slot(fn_, case_bb, &bslot, discr, Some(&pat.span));
+                    if pat.kind == "bind" {
+                        env_set(&mut cenv, &pat_name(pat), &bslot);
+                    }
                 }
             }
+            // pin the cursor to the case block (mirrors rir.py)
+            self.cur = Some(case_bb);
             let end: i64;
             match &case.payload {
                 CasePayload::Block(stmts) => {
@@ -1550,10 +1588,10 @@ impl<'a> Lowerer<'a> {
                 CasePayload::Expr(payload) => {
                     let mut cenv2 = cenv.clone();
                     let cval = self.lower_expr(fn_, case_bb, payload, &mut cenv2, sym, false);
+                    end = self.cur.unwrap_or(case_bb);
                     if want_value {
-                        self.store_slot(fn_, case_bb, res_slot.as_ref().unwrap(), cval, None);
+                        self.store_slot(fn_, end, res_slot.as_ref().unwrap(), cval, None);
                     }
-                    end = case_bb;
                 }
             }
             if fn_.block(end).map(|b| &b.term) == Some(&Json::Null) {
@@ -1581,6 +1619,62 @@ impl<'a> Lowerer<'a> {
     fn pattern_test(&self, fn_: &mut RirFn, cur: i64, discr: i64, pat: &Pattern) -> Option<i64> {
         if pat.kind == "wild" || pat.kind == "bind" {
             return None;
+        }
+        let pkind = self.checker.pattern_kinds.get(&pat.span.start).cloned();
+        if matches!(pkind.as_deref(), Some("result_ok") | Some("result_err")) {
+            let tagv = self.fresh_val(fn_);
+            self.emit(
+                fn_,
+                cur,
+                inst(vec![
+                    ("op", jstr("fieldget")),
+                    ("dst", jint(tagv)),
+                    ("obj", jint(discr)),
+                    ("field", jstr("tag")),
+                    ("span", span_json(&pat.span)),
+                ]),
+            );
+            let cv = self.const_(
+                fn_,
+                cur,
+                jstr(if pkind.as_deref() == Some("result_ok") {
+                    "Ok"
+                } else {
+                    "Err"
+                }),
+                Some(&pat.span),
+            );
+            let dst = self.fresh_val(fn_);
+            self.emit(
+                fn_,
+                cur,
+                inst(vec![
+                    ("op", jstr("binop")),
+                    ("dst", jint(dst)),
+                    ("bin", jstr("==")),
+                    ("a", jint(tagv)),
+                    ("b", jint(cv)),
+                    ("span", span_json(&pat.span)),
+                ]),
+            );
+            return Some(dst);
+        }
+        if pkind.as_deref() == Some("opt_some") {
+            let cv = self.const_(fn_, cur, Json::Null, Some(&pat.span));
+            let dst = self.fresh_val(fn_);
+            self.emit(
+                fn_,
+                cur,
+                inst(vec![
+                    ("op", jstr("binop")),
+                    ("dst", jint(dst)),
+                    ("bin", jstr("!=")),
+                    ("a", jint(discr)),
+                    ("b", jint(cv)),
+                    ("span", span_json(&pat.span)),
+                ]),
+            );
+            return Some(dst);
         }
         let cv = if pat.kind == "variant" {
             self.const_(
@@ -1651,6 +1745,21 @@ impl<'a> Lowerer<'a> {
                     return self.load_slot(fn_, cur, &slot, Some(sp));
                 }
                 return self.const_(fn_, cur, Json::Null, Some(sp));
+            }
+            if let Some(fq) = self.prog.fn_by_short.get(&name).cloned() {
+                let dst = self.fresh_val(fn_);
+                self.emit(
+                    fn_,
+                    cur,
+                    inst(vec![
+                        ("op", jstr("closure")),
+                        ("dst", jint(dst)),
+                        ("fn", jstr(&fq)),
+                        ("captures", Json::Object(Vec::new())),
+                        ("span", span_json(&sp)),
+                    ]),
+                );
+                return dst;
             }
             let slot = self.fresh_slot(fn_, &name, "arc");
             env_set(env, &name, &slot);
@@ -1736,6 +1845,29 @@ impl<'a> Lowerer<'a> {
             return dst;
         }
         if k == "field" {
+            let is_qual_variant = match expr.a.as_ref() {
+                Some(base) if base.kind == "var" => {
+                    let bname = expr_name(base);
+                    let fname = expr_name(expr);
+                    !env_has(env, &bname)
+                        && self
+                            .prog
+                            .enums
+                            .get(&bname)
+                            .map(|vs| vs.iter().any(|v| v == &fname))
+                            .unwrap_or(false)
+                }
+                _ => false,
+            };
+            if is_qual_variant {
+                // qualified variant access: Color.Red == Red
+                return self.const_(
+                    fn_,
+                    cur,
+                    Json::Array(vec![jstr("__enum__"), jstr(&expr_name(expr))]),
+                    Some(sp),
+                );
+            }
             let obj = self.lower_expr(fn_, cur, expr.a.as_ref().expect("field base"), env, sym, false);
             let dst = self.fresh_val(fn_);
             self.emit(
@@ -2334,6 +2466,37 @@ impl<'a> Lowerer<'a> {
                 ]),
             );
             return res;
+        }
+        if kind == "method" && self.checker.fn_field_calls.contains(&sp.start) {
+            let fv = self.lower_expr(fn_, cur, callee, env, sym, false);
+            let mut cur2 = cur;
+            if let Some(c) = self.cur {
+                cur2 = c;
+            }
+            let mut args: Vec<Json> = Vec::new();
+            for a in &expr.items {
+                if let ExprItem::Expr(x) = a {
+                    args.push(jint(self.lower_expr(fn_, cur2, x, env, sym, false)));
+                }
+            }
+            if let Some(c) = self.cur {
+                cur2 = c;
+            }
+            let dst = self.fresh_val(fn_);
+            self.emit(
+                fn_,
+                cur2,
+                inst(vec![
+                    ("op", jstr("callval")),
+                    ("dst", jint(dst)),
+                    ("fn", jint(fv)),
+                    ("args", Json::Array(args)),
+                    ("propagate", Json::Bool(propagate)),
+                    ("presult", Json::Bool(self.presult)),
+                    ("span", span_json(sp)),
+                ]),
+            );
+            return dst;
         }
         if kind == "method" {
             let obj = self.lower_expr(fn_, cur, callee.a.as_ref().expect("method obj"), env, sym, false);

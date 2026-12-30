@@ -468,6 +468,118 @@ enum Role:
 ''')
         self.assertEqual([d.id for d in diags], ["E180"])
 
+    def test_map_key_requires_derive_e188(self):
+        _p, _c, diags = compile_src('''
+type Point:
+  x: i64
+  y: i64
+
+fn main() !IO:
+  mut m: Map[Point, i64] = {}
+  print(1)
+''')
+        self.assertTrue(diags)
+        self.assertEqual({d.id for d in diags}, {"E188"})
+
+    def test_map_key_list_field_struct_e188(self):
+        _p, _c, diags = compile_src('''
+@derive(Eq, Hash)
+type Bag:
+  ys: [i64]
+
+fn main() !IO:
+  mut m: Map[Bag, i64] = {}
+  print(1)
+''')
+        self.assertTrue(diags)
+        self.assertEqual({d.id for d in diags}, {"E188"})
+
+    def test_set_key_list_type_e188(self):
+        _p, _c, diags = compile_src('''
+fn main() !IO:
+  let s: Set[[i64]] = {[1, 2]}
+  print(1)
+''')
+        self.assertTrue(diags)
+        self.assertEqual({d.id for d in diags}, {"E188"})
+
+    def test_match_result_nonexhaustive_e110(self):
+        _p, _c, diags = compile_src('''
+fn f(x: i64) -> Result[i64, str]:
+  ret Ok(x)
+
+fn main() !IO:
+  match f(1):
+    Ok(v) -> print(v)
+''')
+        self.assertEqual({d.id for d in diags}, {"E110"})
+
+    def test_match_payloadless_variant_e111(self):
+        _p, _c, diags = compile_src('''
+enum Color:
+  Red
+  Green
+
+fn main() !IO:
+  match Green:
+    Red(v) -> print(v)
+    Green -> print("g")
+''')
+        self.assertIn("E111", {d.id for d in diags})
+
+    def test_err_payload_constraint_e202(self):
+        _p, _c, diags = compile_src('''
+fn g(x: i64) -> Result[i64, str] !Err(i64):
+  ret Err("e")
+
+fn f(x: i64) -> i64 !Err(i64):
+  ret x
+
+fn main() !IO:
+  print(1)
+''')
+        self.assertEqual({d.id for d in diags if d.id == "E202"},
+                         {"E202"})
+        self.assertEqual(sum(1 for d in diags if d.id == "E202"), 2)
+
+    def test_fn_type_mismatch_e101(self):
+        _p, _c, diags = compile_src('''
+fn apply(f: fn(i64) -> i64, x: i64) -> i64:
+  ret f(x)
+
+fn bad(v: str) -> i64:
+  ret 1
+
+fn main() !IO:
+  print(apply(bad, 41))
+''')
+        self.assertIn("E101", {d.id for d in diags})
+
+    def test_fn_type_annotation_parses_and_checks(self):
+        _m, _p, _f = machine_for('''
+fn inc(v: i64) -> i64:
+  ret v + 1
+
+fn apply(f: fn(i64) -> i64, x: i64) -> i64:
+  ret f(x)
+
+fn main() !IO:
+  print(apply(inc, 41))
+''')
+
+    def test_match_unknown_variant_e111(self):
+        _p, _c, diags = compile_src('''
+enum Color:
+  Red
+  Green
+
+fn main() !IO:
+  match Green:
+    Purple -> print("p")
+    _ -> print("x")
+''')
+        self.assertIn("E111", {d.id for d in diags})
+
     def test_derive_on_alias_rejected_e180(self):
         _p, _c, diags = compile_src('''
 @derive(Eq)
@@ -1858,6 +1970,36 @@ test "fib(10) == 55":
         self.assertEqual(a.returncode, 1)
         self.assertEqual(a.stdout, b.stdout)
 
+    def test_blame_parity(self):
+        d = self._proj("""\
+fn helper(x: i64) -> i64:
+  if x > 10:
+    ret x * 2
+  ret x + 1
+
+fn calc(x: i64) -> i64:
+  let y = helper(x)
+  let z = y + 5
+  if z > 20:
+    ret z / 0
+  ret z
+
+test "calc fails":
+  let r = calc(3)
+  assert r == 999
+""")
+        a = self._rift(["test", "--agent", "--blame", d], cwd="/",
+                       env={"RIFT_NO_DAEMON": "1"})
+        b = cli(["test", "--agent", "--blame", d], cwd="/")
+        self.assertEqual(a.returncode, 1)
+        self.assertEqual(b.returncode, 1)
+        ja = [json.loads(x) for x in a.stdout.splitlines() if x.strip()]
+        jb = [json.loads(x) for x in b.stdout.splitlines() if x.strip()]
+        ja[-1].pop("ms"); jb[-1].pop("ms")
+        self.assertEqual(ja, jb)
+        self.assertEqual(ja[0]["blame"][0]["ev"], "call")
+        self.assertEqual(ja[0]["blame"][0]["callee"], "main::calc")
+
     def test_check_auto_daemon_warm(self):
         d = self._proj()
         sock = os.path.join(d, "auto.sock")
@@ -2004,6 +2146,23 @@ test "fib(10) == 55":
                              timeout=60)
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertEqual(run.stdout, "zip-ok\n")
+
+    def test_check_daemon_file_target_and_parse_rows(self):
+        # The check auto-daemon must (a) render load-failure rows as
+        # diagnostics (not an E000 repr blob) and (b) honor a file
+        # target as just that file, like the in-process Python path.
+        d = self._proj('fn main() !IO:\n  print(1)\n')
+        with open(os.path.join(d, "broken.rf"), "w") as fh:
+            fh.write('fn broken(:\n')
+        r = self._rift(["check", os.path.join(d, "main.rf")], cwd="/")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        r = self._rift(["check", d], cwd="/")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("E010", r.stderr)
+        self.assertNotIn("E000 ([", r.stderr)
+        b = cli(["check", d], cwd="/")
+        self.assertEqual(b.returncode, 1)
+        self.assertEqual(r.stderr, b.stderr)
 
 
 
@@ -3215,6 +3374,51 @@ fn bad_req(x: i64) -> i64:
         self.assertEqual(a.returncode, b.returncode, a.stderr)
         self.assertEqual(a.stdout, b.stdout)
         self.assertIn("main::bump: proved", a.stdout)
+
+    @unittest.skipUnless(os.path.exists(RIFT_BIN), "native rift binary required")
+    def test_emit_c_parity(self):
+        import shutil, tempfile
+        src = """
+fn inc(v: i64) -> i64:
+  ret v + 1
+
+fn main() !IO:
+  print(inc(41))
+"""
+        with tempfile.TemporaryDirectory() as d:
+            target = os.path.join(d, "app.rf")
+            with open(target, "w") as fh:
+                fh.write(src)
+            py_c = os.path.join(d, "py", "app.c")
+            rs_c = os.path.join(d, "rs", "app.c")
+            for sub in ("py", "rs"):
+                os.makedirs(os.path.join(d, sub))
+            env = dict(os.environ)
+            env["PYTHONPATH"] = os.path.join(ROOT, "src")
+            env["RIFT_NO_DAEMON"] = "1"
+            a = subprocess.run([sys.executable, "-m", "rift", "build", target,
+                                "--emit-c", "-o", py_c],
+                               cwd=d, capture_output=True, text=True,
+                               timeout=300, env=env)
+            self.assertEqual(a.returncode, 0, a.stderr)
+            self.assertIn("(C source via RIR -> C)", a.stdout)
+            b = subprocess.run([RIFT_BIN, "build", target,
+                                "--emit-c", "-o", rs_c],
+                               cwd=d, capture_output=True, text=True,
+                               timeout=300, env=env)
+            self.assertEqual(b.returncode, 0, b.stderr)
+            with open(py_c, "rb") as fh:
+                py_bytes = fh.read()
+            with open(rs_c, "rb") as fh:
+                rs_bytes = fh.read()
+            self.assertEqual(py_bytes, rs_bytes)
+            # the emitted C compiles and runs
+            exe = os.path.join(d, "appbin")
+            subprocess.run(["gcc", "-O1", "-o", exe, py_c, "-lm"],
+                           check=True, capture_output=True, timeout=300)
+            out = subprocess.run([exe], capture_output=True, text=True,
+                                 timeout=60)
+            self.assertEqual(out.stdout.strip(), "42")
 
 
 if __name__ == "__main__":

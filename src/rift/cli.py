@@ -23,7 +23,7 @@ from .parser import ParseError, parse_source
 from .runtime import Ctx, RiftTrap
 from .store import ItemStore, cache_get, cache_put, content_hash
 
-CACHE_VERSION = "rir-v11"  # bump whenever RIR lowering or runtime semantics change
+CACHE_VERSION = "rir-v12"  # bump whenever RIR lowering or runtime semantics change
 
 try:
     import _bundle as _bundled_module
@@ -365,7 +365,7 @@ def find_main(prog, prefer_module=None):
 
 
 def make_ctx(fuel=None, mem=None, sandbox=False, seed=0, fs_root=None,
-             allow_net=False, trace_mode=0, replay_log=None):
+             allow_net=False, trace_mode=0, replay_log=None, blame=False):
     if sandbox and fuel is None:
         fuel = 10_000_000
     if sandbox and mem is None:
@@ -374,7 +374,7 @@ def make_ctx(fuel=None, mem=None, sandbox=False, seed=0, fs_root=None,
                deterministic=sandbox, fs_root=fs_root,
                net_allowed=allow_net if sandbox else True,
                trace_mode=trace_mode,
-               replay_log=replay_log or [])
+               replay_log=replay_log or [], blame=blame)
 
 
 def run_main(prog, checker, files, target, args, ctx, agent):
@@ -725,7 +725,8 @@ def _run_args_ctx(args, sandbox):
         fs_root = fs_root or os.getcwd()
     seed = getattr(args, "seed", 0) or 0
     return make_ctx(fuel=fuel, mem=mem, sandbox=sandbox, seed=seed,
-                    fs_root=fs_root, allow_net=allow_net)
+                    fs_root=fs_root, allow_net=allow_net,
+                    blame=bool(getattr(args, "blame", False)))
 
 
 def _e095(agent, msg):
@@ -894,7 +895,8 @@ def cmd_test(args):
 
     def make_machine(seed):
         ctx = Ctx(fuel=fuel, seed=int(seed), deterministic=True,
-                  fs_root=os.getcwd(), net_allowed=False)
+                  fs_root=os.getcwd(), net_allowed=False,
+                  blame=bool(getattr(args, "blame", False)))
         return Machine(prog, fns, ctx, enforce_contracts=True)
 
     total = passed = 0
@@ -926,9 +928,12 @@ def cmd_test(args):
                         failure = res.get("error", "prop failed")
                         extra = ("counterexample: "
                                  +", ".join(res.get("counterexample", [])))
-                        failures.append({"test": qname, "kind": "prop",
-                                         "pass": False, "msg": failure,
-                                         "counterexample": res.get("counterexample", [])})
+                        _pf = {"test": qname, "kind": "prop",
+                               "pass": False, "msg": failure,
+                               "counterexample": res.get("counterexample", [])}
+                        if res.get("blame") is not None:
+                            _pf["blame"] = res["blame"]
+                        failures.append(_pf)
                 elif it.kind == "verify":
                     res = run_verify(make_machine, qname)
                     if not res["ok"]:
@@ -950,12 +955,17 @@ def cmd_test(args):
                                         {"eff": "@sched", "op": "switch",
                                          "task": _t, "result": _t}) + "\n")
                             extra += "; interleaving written to race.rlog (rift replay <prog> --trace race.rlog)"
+                        if res.get("blame") is not None:
+                            _entry["blame"] = res["blame"]
                         failures.append(_entry)
             except RiftTrap as t:
                 failure = f"{t.code}: {t.msg}"
-                failures.append({"test": qname, "kind": it.kind, "pass": False,
-                                 "id": t.code, "msg": t.msg,
-                                 "bindings": t.detail.get("bindings", {})})
+                _tf = {"test": qname, "kind": it.kind, "pass": False,
+                       "id": t.code, "msg": t.msg,
+                       "bindings": t.detail.get("bindings", {})}
+                if t.detail.get("blame") is not None:
+                    _tf["blame"] = t.detail["blame"]
+                failures.append(_tf)
             ms = (time.perf_counter() - ts) * 1000
             if failure is None:
                 passed += 1
@@ -1310,6 +1320,12 @@ def cmd_build(args):
         else:
             eprint(f"error: {e}")
         return 1
+    if getattr(args, "emit_c", False):
+        c_out = out if out.endswith(".c") else out + ".c"
+        with open(c_out, "w", encoding="utf-8") as fh:
+            fh.write(csrc)
+        print(f"built {c_out} (C source via RIR -> C)")
+        return 0
     try:
         if getattr(args, "wasm", False):
             wasm_out = out if out.endswith(".wasm") else out + ".wasm"
@@ -1542,6 +1558,8 @@ def build_parser():
         sp.add_argument("--fuel"); sp.add_argument("--mem")
         sp.add_argument("--allow", action="append", default=[])
         sp.add_argument("--seed", type=int, default=0)
+        sp.add_argument("--blame", action="store_true",
+                        help="attach the causal blame slice (last 16 branch/store/call events) to failure reports")
         sp.set_defaults(fn=fn)
     sp = sub.add_parser("record", parents=[common])
     sp.add_argument("target", nargs="?"); sp.add_argument("--out", default="trace.rlog")
@@ -1558,11 +1576,15 @@ def build_parser():
     sp = sub.add_parser("test", parents=[common])
     sp.add_argument("target", nargs="?"); sp.add_argument("filter", nargs="?")
     sp.add_argument("--fuel"); sp.add_argument("--iterations", type=int, default=200)
+    sp.add_argument("--blame", action="store_true",
+                    help="attach the causal blame slice to failure records")
     sp.set_defaults(fn=cmd_test)
     sp = sub.add_parser("equiv", parents=[common]); sp.add_argument("target", nargs="?"); sp.add_argument("old", nargs="?"); sp.add_argument("new", nargs="?"); sp.add_argument("--all", action="store_true", help="verify every @equiv pair in the program"); sp.add_argument("--prove", action="store_true", help="Tier-2 Z3 proof first (fuzz fallback)"); sp.add_argument("--fuel"); sp.add_argument("--iterations", type=int, default=200); sp.add_argument("--seed", type=int, default=0); sp.set_defaults(fn=cmd_equiv)
     sp = sub.add_parser("build", parents=[common])
     sp.add_argument("target", nargs="?"); sp.add_argument("-o", "--out")
     sp.add_argument("--release", action="store_true", help="release profile: -O3, no fuel/depth metering; Tier-2-proved fns also skip overflow/div checks"); sp.add_argument("--wasm", action="store_true")
+    sp.add_argument("--emit-c", action="store_true",
+                    help="write the generated C source (out.c) instead of compiling")
     sp.add_argument("--zipapp", action="store_true")
     sp.add_argument("--lib", action="store_true")
     sp.add_argument("--threaded", action="store_true",

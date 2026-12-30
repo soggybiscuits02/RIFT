@@ -96,7 +96,7 @@ impl<'a> CGen<'a> {
         for qname in &sorted_names {
             let fn_ = self.fn_get(qname).unwrap();
             let mut plist: Vec<String> = Vec::new();
-            if self.lambda_caps.contains_key(qname) {
+            if self.lambda_caps.contains_key(qname) && !self.prog.fns.contains_key(qname) {
                 plist.push("Val *__cl".to_string());
             }
             plist.extend((0..fn_.params.len()).map(|i| format!("Val *a{}", i)));
@@ -252,7 +252,10 @@ impl<'a> CGen<'a> {
         entries.sort_by_key(|(_, id)| **id);
         for (qname, lid) in entries {
             let fn_ = self.fn_get(qname).unwrap();
-            let mut cargs: Vec<String> = vec!["__cl".to_string()];
+            let mut cargs: Vec<String> = Vec::new();
+            if !self.prog.fns.contains_key(qname) {
+                cargs.push("__cl".to_string());
+            }
             cargs.extend((0..fn_.params.len()).map(|i| format!("__args[{}]", i)));
             lines.push(format!(
                 "        case {}: return {}({});",
@@ -269,7 +272,8 @@ impl<'a> CGen<'a> {
     }
 
     fn wrapper(&self, qname: &str, fn_: &RirFn) -> String {
-        let is_lambda = self.lambda_caps.contains_key(qname);
+        let is_lambda =
+            self.lambda_caps.contains_key(qname) && !self.prog.fns.contains_key(qname);
         let mut params: Vec<String> = Vec::new();
         if is_lambda {
             params.push("Val *__cl".to_string());
@@ -379,7 +383,7 @@ impl<'a> CGen<'a> {
         }
         let mut lines: Vec<String> = Vec::new();
         let mut params: Vec<String> = Vec::new();
-        if self.lambda_caps.contains_key(qname) {
+        if self.lambda_caps.contains_key(qname) && !self.prog.fns.contains_key(qname) {
             params.push("Val *__cl".to_string());
         }
         params.extend((0..fn_.params.len()).map(|i| format!("Val *a{}", i)));

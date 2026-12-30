@@ -59,6 +59,17 @@ pub fn format_type(ty: Option<&TyRef>) -> String {
     } else if ty.name == "enum" {
         let parts: Vec<String> = ty.args.iter().map(tyarg_text).collect();
         out = format!("{}enum[{}]", prefix, parts.join(", "));
+    } else if ty.name == "fn" && !ty.args.is_empty() {
+        let params: Vec<String> = ty.args[..ty.args.len() - 1]
+            .iter()
+            .map(tyarg_text)
+            .collect();
+        out = format!(
+            "{}fn({}) -> {}",
+            prefix,
+            params.join(", "),
+            tyarg_text(&ty.args[ty.args.len() - 1])
+        );
     } else if ty.name == "vec" && ty.args.len() >= 2 {
         out = format!(
             "{}vec[{}, {}]",
@@ -292,7 +303,7 @@ fn param_text(p: &Param) -> String {
 }
 
 fn pattern_text(pat: &Pattern) -> String {
-    match pat.kind.as_str() {
+    let head = match pat.kind.as_str() {
         "wild" => "_".to_string(),
         "str" => match &pat.value {
             ExprValue::Str(s) => str_lit(s),
@@ -315,6 +326,12 @@ fn pattern_text(pat: &Pattern) -> String {
             ExprValue::Float(f) => py_float_repr(*f),
             ExprValue::None => "None".to_string(),
         },
+    };
+    if pat.args.is_empty() {
+        head
+    } else {
+        let parts: Vec<String> = pat.args.iter().map(pattern_text).collect();
+        format!("{}({})", head, parts.join(", "))
     }
 }
 
@@ -520,7 +537,19 @@ pub fn format_item(it: &Item) -> String {
             let eff = if f.effects.is_empty() {
                 String::new()
             } else {
-                format!(" !{}", f.effects.join(","))
+                let parts: Vec<String> = f
+                    .effects
+                    .iter()
+                    .map(|e| {
+                        if e == "Err" {
+                            if let Some(et) = &f.err_ty {
+                                return format!("Err({})", format_type(Some(et)));
+                            }
+                        }
+                        e.clone()
+                    })
+                    .collect();
+                format!(" !{}", parts.join(","))
             };
             if f.is_extern {
                 lines.push(format!(

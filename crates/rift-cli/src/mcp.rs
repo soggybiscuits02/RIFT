@@ -352,7 +352,7 @@ pub fn serve_stdio(
                                 "serverInfo",
                                 obj(vec![
                                     ("name", s(server_name)),
-                                    ("version", s("0.3.0")),
+                                    ("version", s("0.4.0")),
                                 ]),
                             ),
                         ]),

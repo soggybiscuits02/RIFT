@@ -169,6 +169,113 @@ pub fn is_hashable(v: &Value) -> bool {
     }
 }
 
+/// Freeze a Map/Set key to its canonical hashable form (mirrors
+/// `runtime.py:_freeze`): dicts/lists become tagged tuples
+/// ("__frozen_dict__", sorted-pairs) / ("__frozen_list__", elems)
+/// encoded as Enum-tagged… actually as List pairs — see below: the
+/// frozen forms use `Value::Enum(tag)` is NOT usable, so freezing
+/// produces a 2-elem List [Str(tag), List(payload)] for list forms
+/// and [Str(tag), List of [k, v] pairs-as-List] for dict forms.
+pub fn freeze_key(v: &Value) -> Value {
+    match v {
+        Value::Dict(rc) => {
+            let pairs = rc.borrow();
+            let mut items: Vec<Value> = pairs
+                .iter()
+                .map(|(k, x)| {
+                    let kk = freeze_key(k);
+                    let xv = freeze_key(x);
+                    Value::List(Rc::new(RefCell::new(vec![kk, xv])))
+                })
+                .collect();
+            items.sort_by(|a, b| fmt_value(a).cmp(&fmt_value(b)));
+            Value::List(Rc::new(RefCell::new(vec![
+                Value::Str("__frozen_dict__".to_string()),
+                Value::list_new(items),
+            ])))
+        }
+        Value::List(rc) => {
+            let elems = rc.borrow().iter().map(freeze_key).collect();
+            Value::List(Rc::new(RefCell::new(vec![
+                Value::Str("__frozen_list__".to_string()),
+                Value::list_new(elems),
+            ])))
+        }
+        Value::Bytes(b) => Value::List(Rc::new(RefCell::new(vec![
+            Value::Str("__frozen_bytes__".to_string()),
+            Value::Bytes(b.clone()),
+        ]))),
+        _ => v.clone(),
+    }
+}
+
+fn frozen_tag(v: &Value) -> Option<&'static str> {
+    if let Value::List(rc) = v {
+        let b = rc.borrow();
+        if b.len() == 2 {
+            if let Value::Str(t) = &b[0] {
+                return match t.as_str() {
+                    "__frozen_dict__" => Some("__frozen_dict__"),
+                    "__frozen_list__" => Some("__frozen_list__"),
+                    "__frozen_bytes__" => Some("__frozen_bytes__"),
+                    _ => None,
+                };
+            }
+        }
+    }
+    None
+}
+
+pub fn is_frozen_key(v: &Value) -> bool {
+    frozen_tag(v).is_some()
+}
+
+pub fn thaw_key(v: &Value) -> Value {
+    match frozen_tag(v) {
+        Some("__frozen_dict__") => {
+            if let Value::List(rc) = v {
+                let b = rc.borrow();
+                if let Value::List(pc) = &b[1] {
+                    let pairs: Vec<(Value, Value)> = pc
+                        .borrow()
+                        .iter()
+                        .filter_map(|pair| {
+                            if let Value::List(pr) = pair {
+                                let pb = pr.borrow();
+                                if pb.len() == 2 {
+                                    return Some((thaw_key(&pb[0]), thaw_key(&pb[1])));
+                                }
+                            }
+                            None
+                        })
+                        .collect();
+                    return Value::dict_from_pairs(pairs);
+                }
+            }
+            v.clone()
+        }
+        Some("__frozen_list__") => {
+            if let Value::List(rc) = v {
+                let b = rc.borrow();
+                if let Value::List(ec) = &b[1] {
+                    return Value::list_new(ec.borrow().iter().map(thaw_key).collect());
+                }
+            }
+            v.clone()
+        }
+        Some("__frozen_bytes__") => {
+            if let Value::List(rc) = v {
+                let b = rc.borrow();
+                if let Value::Bytes(bb) = &b[1] {
+                    return Value::Bytes(bb.clone());
+                }
+            }
+            v.clone()
+        }
+        _ => v.clone(),
+    }
+}
+
 pub fn decode_replace(b: &[u8]) -> String {
     String::from_utf8_lossy(b).into_owned()
 }
@@ -215,7 +322,14 @@ fn fmt_at(v: &Value, depth: usize) -> String {
             let parts: Vec<String> = pairs
                 .iter()
                 .filter(|(k, _)| !matches!(k, Value::Str(s) if s == "__type__"))
-                .map(|(k, x)| format!("{}: {}", py_str(k), fmt_at(x, depth + 1)))
+                .map(|(k, x)| {
+                    let ks = if is_frozen_key(k) {
+                        fmt_at(&thaw_key(k), depth + 1)
+                    } else {
+                        py_str(k)
+                    };
+                    format!("{}: {}", ks, fmt_at(x, depth + 1))
+                })
                 .collect();
             format!("{{{}}}", parts.join(", "))
         }
@@ -256,7 +370,10 @@ fn repr_at(v: &Value, depth: usize) -> String {
             let pairs = rc.borrow();
             let parts: Vec<String> = pairs
                 .iter()
-                .map(|(k, x)| format!("{}: {}", repr_at(k, depth + 1), repr_at(x, depth + 1)))
+                .map(|(k, x)| {
+                    let tk = if is_frozen_key(k) { thaw_key(k) } else { k.clone() };
+                    format!("{}: {}", repr_at(&tk, depth + 1), repr_at(x, depth + 1))
+                })
                 .collect();
             format!("{{{}}}", parts.join(", "))
         }
@@ -518,7 +635,11 @@ pub fn py_iter(v: &Value) -> Result<Vec<Value>, String> {
         Value::List(rc) => Ok(rc.borrow().clone()),
         Value::Str(s) => Ok(s.chars().map(|c| Value::Str(c.to_string())).collect()),
         Value::Bytes(b) => Ok(b.iter().map(|x| Value::Int(*x as i128)).collect()),
-        Value::Dict(rc) => Ok(rc.borrow().iter().map(|(k, _)| k.clone()).collect()),
+        Value::Dict(rc) => Ok(rc
+            .borrow()
+            .iter()
+            .map(|(k, _)| if is_frozen_key(k) { thaw_key(k) } else { k.clone() })
+            .collect()),
         Value::Range(lo, hi) => Ok((*lo..*hi).map(Value::Int).collect()),
         Value::Enum(name) => Ok(vec![Value::Str("__enum__".to_string()), Value::Str(name.clone())]),
         Value::Closure { func, captures } => Ok(vec![
@@ -1634,7 +1755,19 @@ pub fn jsonable(v: &Value) -> Json {
         Value::Enum(name) => Json::Object(vec![("__enum__".to_string(), Json::Str(name.clone()))]),
         Value::Dict(rc) => {
             let pairs = rc.borrow();
-            Json::Object(pairs.iter().map(|(k, x)| (py_str(k), jsonable(x))).collect())
+            Json::Object(
+                pairs
+                    .iter()
+                    .map(|(k, x)| {
+                        let ks = if is_frozen_key(k) {
+                            py_str(&thaw_key(k))
+                        } else {
+                            py_str(k)
+                        };
+                        (ks, jsonable(x))
+                    })
+                    .collect(),
+            )
         }
         Value::List(_) | Value::Closure { .. } => {
             Json::Array(py_iter(v).unwrap().iter().map(jsonable).collect())

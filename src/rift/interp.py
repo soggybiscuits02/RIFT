@@ -11,7 +11,7 @@ import struct as _struct
 import sys
 
 from .contracts import _shallow, eval_contract
-from .runtime import Ctx, MockHandler, RiftTrap, fmt_value
+from .runtime import Ctx, MockHandler, RiftTrap, _freeze, _is_frozen, _thaw, fmt_value
 
 sys.setrecursionlimit(100_000)
 
@@ -58,6 +58,50 @@ def _as_result(v):
     return None
 
 
+def _span_line(inst):
+    """Line of an inst span (list [start,end,line,col] or Span), else None."""
+    sp = inst.get("span")
+    if isinstance(sp, (list, tuple)):
+        return sp[2] if len(sp) > 2 else None
+    return getattr(sp, "line", None)
+
+
+def _blame_repr(v, _d=0):
+    """Python repr() mirror for blame `val` fields (Rust val::repr_at):
+    depth-capped, frozen dict keys thawed, __type__ markers kept."""
+    if _d > 200:
+        return "..."
+    if v is None:
+        return "None"
+    if v is True:
+        return "True"
+    if v is False:
+        return "False"
+    if isinstance(v, float):
+        return repr(v)
+    if isinstance(v, str):
+        return repr(v)
+    if isinstance(v, (bytes, bytearray)):
+        return repr(bytes(v))
+    if isinstance(v, list):
+        return "[" + ", ".join(_blame_repr(x, _d + 1) for x in v) + "]"
+    if isinstance(v, dict):
+        parts = []
+        for k, x in v.items():
+            tk = _thaw(k) if _is_frozen(k) else k
+            parts.append(f"{_blame_repr(tk, _d + 1)}: {_blame_repr(x, _d + 1)}")
+        return "{" + ", ".join(parts) + "}"
+    if isinstance(v, int):
+        return str(v)
+    if isinstance(v, tuple) and len(v) == 2 and v[0] == "__enum__":
+        return f"('__enum__', {v[1]!r})"
+    if isinstance(v, tuple) and len(v) == 3 and v[0] == "__closure__":
+        return f"('__closure__', {v[1]!r}, {_blame_repr(v[2], _d + 1)})"
+    if isinstance(v, range):
+        return f"range({v.start}, {v.stop})"
+    return repr(v)
+
+
 class Machine:
     def __init__(self, prog, fns: dict, ctx: Ctx = None, enforce_contracts: bool = False):
         self.prog = prog
@@ -68,6 +112,18 @@ class Machine:
         self.sched_choices = None   # scripted task choices (verify exploration)
         self.sched_record = []      # [{task, runnable, event}] decisions of last run
         self._cur_task = None       # task id currently being stepped by _sched_par
+        self._blame_ring = []       # causal blame slice (last 16 events)
+
+    # ------------------------------------------------------------ blame
+    def _blame_rec(self, entry):
+        if self.ctx.blame:
+            self._blame_ring.append(entry)
+            while len(self._blame_ring) > 16:
+                self._blame_ring.pop(0)
+
+    def _blame_attach(self, t):
+        if self.ctx.blame and self._blame_ring:
+            t.attach_blame(list(self._blame_ring))
 
     # ------------------------------------------------------------ entry
     def call(self, symbol: str, args: list):
@@ -77,9 +133,13 @@ class Machine:
             q = self.prog.fn_by_short.get(symbol) if self.prog else None
             fn = self.fns.get(q) if q else None
             symbol = q or symbol
-        if fn is None:
-            return self.call_builtin(symbol, args, [], symbol, None, propagate=False)
-        return self.execute(fn, args)
+        try:
+            if fn is None:
+                return self.call_builtin(symbol, args, [], symbol, None, propagate=False)
+            return self.execute(fn, args)
+        except RiftTrap as t:
+            self._blame_attach(t)
+            raise
 
     def call_checked(self, symbol: str, args: list):
         q = symbol if symbol in self.fns else \
@@ -90,7 +150,11 @@ class Machine:
             return self.call(q, args)
         env = {p.name: v for p, v in zip(decl.params, args)}
         for r in decl.reqs:
-            eval_contract(r, env, q, "req")
+            try:
+                eval_contract(r, env, q, "req")
+            except RiftTrap as t:
+                self._blame_attach(t)
+                raise
         from .contracts import make_old_env
         old = make_old_env(decl.enss, env, q)
         result = self.call(q, args)
@@ -98,7 +162,11 @@ class Machine:
         env2["res"] = result
         env2["__old__"] = old
         for e in decl.enss:
-            eval_contract(e, env2, q, "ens")
+            try:
+                eval_contract(e, env2, q, "ens")
+            except RiftTrap as t:
+                self._blame_attach(t)
+                raise
         return result
 
     def execute(self, fn, args, captures=None):
@@ -319,6 +387,11 @@ class Machine:
                     elif op == "load":
                         regs[inst["dst"]] = slots.get(inst["slot"])
                     elif op == "store":
+                        if ctx.blame:
+                            self._blame_rec({
+                                "ev": "store", "sym": sym, "slot": inst["slot"],
+                                "val": _blame_repr(regs.get(inst["src"]))[:80],
+                                "line": _span_line(inst)})
                         slots[inst["slot"]] = regs.get(inst["src"])
                     elif op == "alloc":
                         ctx.charge_mem(inst.get("size", 32), sym)
@@ -344,11 +417,7 @@ class Machine:
                     elif op == "dictlit":
                         d = {}
                         for kk, vv in inst.get("pairs", []):
-                            key = regs.get(kk)
-                            try:
-                                d[key] = regs.get(vv)
-                            except TypeError:
-                                d[fmt_value(key)] = regs.get(vv)
+                            d[_freeze(regs.get(kk))] = regs.get(vv)
                         regs[inst["dst"]] = d
                     elif op == "structlit":
                         d = {"__type__": inst.get("type")}
@@ -362,10 +431,13 @@ class Machine:
                     elif op == "indexset":
                         arr = regs.get(inst["arr"])
                         idx = regs.get(inst["idx"])
-                        try:
-                            arr[idx] = regs.get(inst["val"])
-                        except Exception as e:
-                            raise RiftTrap("E150", f"index set failed: {e}", sym)
+                        if isinstance(arr, dict):
+                            arr[_freeze(idx)] = regs.get(inst["val"])
+                        else:
+                            try:
+                                arr[idx] = regs.get(inst["val"])
+                            except Exception as e:
+                                raise RiftTrap("E150", f"index set failed: {e}", sym)
                     elif op == "fieldget":
                         obj = regs.get(inst["obj"])
                         f = inst.get("field")
@@ -434,6 +506,11 @@ class Machine:
                         caps = {slot: regs.get(v) for slot, v in inst.get("captures", {}).items()}
                         regs[inst["dst"]] = ("__closure__", inst.get("fn"), caps)
                     elif op == "call":
+                        if ctx.blame:
+                            self._blame_rec({
+                                "ev": "call", "sym": sym,
+                                "callee": inst.get("callee") or "",
+                                "line": _span_line(inst)})
                         args_v = [regs.get(a) for a in inst.get("args", [])]
                         regs[inst["dst"]] = yield from self._call_gen(
                             inst.get("callee"), args_v,
@@ -545,7 +622,11 @@ class Machine:
                 elif term.get("kind") == "jump":
                     bid = term["to"]
                 elif term.get("kind") == "branch":
-                    bid = term["then"] if regs.get(term["cond"]) else term["else"]
+                    _then = bool(regs.get(term["cond"]))
+                    if ctx.blame:
+                        self._blame_rec({"ev": "branch", "sym": sym,
+                                         "val": "then" if _then else "else"})
+                    bid = term["then"] if _then else term["else"]
                 else:
                     raise RiftTrap("E199", f"bad terminator {term}", sym)
         except _ReturnValue as rv:
@@ -569,12 +650,13 @@ class Machine:
 
     def _index_get(self, arr, idx, inst, sym):
         if isinstance(arr, dict):
+            fidx = _freeze(idx)
             try:
-                found = idx in arr
+                found = fidx in arr
             except TypeError:
                 found = False
             if found:
-                return arr[idx]
+                return arr[fidx]
             if inst.get("elided"):
                 return None
             raise RiftTrap("E150", f"key not found: {idx!r}", sym)
@@ -819,6 +901,8 @@ class Machine:
                 total = self._binop("+", total, x, sym)
             return total
         if method == "iter":
+            if isinstance(obj, dict):
+                return [_thaw(k) for k in obj]
             return list(obj)
         if method in ("is_ok", "is_err", "unwrap_or"):
             rv = _as_result(obj)
@@ -831,40 +915,41 @@ class Machine:
             return rv[1] if rv[0] else (args[0] if args else None)
         if method == "insert":
             if isinstance(obj, dict):
-                key = args[0] if args else None
+                key = _freeze(args[0]) if args else None
                 val = args[1] if len(args) > 1 else True
-                try:
-                    existed = key in obj
-                except TypeError:
-                    existed = False
-                try:
-                    obj[key] = val
-                except TypeError:
-                    raise RiftTrap("E153", "unhashable key in insert", sym)
+                existed = key in obj
+                obj[key] = val
                 return not existed
             raise RiftTrap("E153", "insert on non-dict", sym)
+        if method == "add":
+            if isinstance(obj, dict):
+                if args:
+                    obj[_freeze(args[0])] = True
+                return None
+            raise RiftTrap("E153", "add on non-dict", sym)
         if method == "remove":
             if isinstance(obj, dict):
-                key = args[0] if args else None
-                try:
-                    existed = key in obj
-                except TypeError:
-                    existed = False
+                key = _freeze(args[0]) if args else None
+                existed = key in obj
                 if existed:
                     del obj[key]
                 return existed
             raise RiftTrap("E153", "remove on non-dict", sym)
         if method == "contains":
+            if isinstance(obj, dict):
+                return (_freeze(args[0]) in obj) if args else False
             return (args[0] in obj) if args else False
         if method == "keys":
-            return list(obj.keys()) if isinstance(obj, dict) else []
+            return [_thaw(k) for k in obj.keys()] if isinstance(obj, dict) else []
         if method == "values":
             return list(obj.values()) if isinstance(obj, dict) else []
         if method == "get":
             if isinstance(obj, dict) and obj.get("__type__") == "Mutex" and not args:
                 return obj.get("value")
             if isinstance(obj, dict):
-                return obj.get(args[0]) if args else None
+                if not args:
+                    return None
+                return obj.get(_freeze(args[0]), args[1] if len(args) > 1 else None)
             return None
         if method == "set" and isinstance(obj, dict) and obj.get("__type__") == "Mutex":
             obj["value"] = args[0] if args else None

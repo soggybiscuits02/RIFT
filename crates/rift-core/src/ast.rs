@@ -183,6 +183,7 @@ pub struct Pattern {
     pub kind: String,
     pub value: ExprValue,
     pub span: Span,
+    pub args: Vec<Pattern>,
 }
 
 // ------------------------------------------------------------------ items
@@ -209,6 +210,7 @@ pub struct FnDef {
     pub generics: Vec<(String, String)>,
     pub ret: Option<TyRef>,
     pub effects: Vec<String>,
+    pub err_ty: Option<TyRef>, // !Err(T) payload constraint
     pub effect_span_end: i64, // byte offset for agent fix insertion
     pub reqs: Vec<Expr>,
     pub enss: Vec<Expr>,

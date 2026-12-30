@@ -550,7 +550,7 @@ impl DevMcp {
         let mut loaded = match load_program(&target) {
             Ok(l) => l,
             Err(LoadError::Failure(f)) => {
-                let diags_arr: Vec<Json> = if f.rows.len() >= 5 {
+                let diags_arr: Vec<Json> = if !f.rows.is_empty() {
                     f.rows
                         .iter()
                         .map(|(file, code, line, col, msg)| {

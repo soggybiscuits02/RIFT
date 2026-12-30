@@ -753,7 +753,8 @@ class DevMcp:
         ns = _types.SimpleNamespace(
             target=self._target(args), filter=args.get("filter"),
             fuel=None, iterations=200, agent=True, trace=None, mem=None,
-            seed=0, prog=None, allow=None, sandbox=False)
+            seed=0, prog=None, allow=None, sandbox=False,
+            blame=bool(args.get("blame")))
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
             rc = cmd_test(ns)

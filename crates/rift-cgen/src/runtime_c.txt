@@ -451,11 +451,6 @@ static int val_in(Val *cont, Val *item, const char *sym) {
         return item->len == 0 || strstr(cont->s, item->s) != NULL;
     }
     if (cont && cont->tag == T_DICT) {
-        if (item && (item->tag == T_DICT || item->tag == T_LIST || item->tag == T_STRUCT || item->tag == T_CLOSURE)) {
-            char m[128];
-            snprintf(m, sizeof(m), "unhashable type: '%s'", py_type_name_c(item));
-            trap_now("E153", m, sym);
-        }
         return dict_get(cont, item) != NULL;
     }
     if (cont && cont->tag == T_ENUM) {

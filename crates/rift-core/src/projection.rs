@@ -100,6 +100,10 @@ pub fn pattern_json(p: &Pattern) -> Json {
         ("kind".into(), jstr(&p.kind)),
         ("value".into(), value_json(&p.value)),
         ("span".into(), span_json(p.span)),
+        (
+            "args".into(),
+            Json::Array(p.args.iter().map(pattern_json).collect()),
+        ),
     ])
 }
 
@@ -206,6 +210,10 @@ pub fn item_json(it: &Item) -> Json {
             (
                 "effects".into(),
                 Json::Array(f.effects.iter().map(|x| Json::Str(x.clone())).collect()),
+            ),
+            (
+                "err_ty".into(),
+                f.err_ty.as_ref().map(tyref_json).unwrap_or(Json::Null),
             ),
             ("effect_span_end".into(), Json::Int(f.effect_span_end as i128)),
             (

@@ -773,10 +773,29 @@ class Lowerer:
             # case body
             cenv = dict(env)
             if pat.kind in ("bind", "variant"):
-                bslot = self.fresh_slot(fn, pat.value if pat.kind == "bind" else "__pat", "arc")
-                self.store_slot(fn, case_bb, bslot, discr, pat.span)
-                if pat.kind == "bind":
-                    cenv[pat.value] = bslot
+                pkind = (getattr(self.checker, "pattern_kinds", {}).get(pat.span.start)
+                         if pat.kind == "variant" else None)
+                if (pat.kind == "variant" and pat.args and pat.args[0].kind == "bind"
+                        and pkind in ("result_ok", "result_err", "opt_some")):
+                    sub = pat.args[0]
+                    bslot = self.fresh_slot(fn, sub.value, "arc")
+                    if pkind == "opt_some":
+                        pval = discr
+                    else:
+                        pval = self.fresh_val(fn)
+                        self.emit(fn, case_bb, {"op": "fieldget", "dst": pval, "obj": discr,
+                                                "field": "value", "span": pat.span})
+                    self.store_slot(fn, case_bb, bslot, pval, pat.span)
+                    cenv[sub.value] = bslot
+                else:
+                    bslot = self.fresh_slot(fn, pat.value if pat.kind == "bind" else "__pat", "arc")
+                    self.store_slot(fn, case_bb, bslot, discr, pat.span)
+                    if pat.kind == "bind":
+                        cenv[pat.value] = bslot
+            # pin the cursor to the case block: lower_expr/lower_stmt
+            # emit into self._cur when set, which still points at the
+            # pre-match block here (used to inline case bodies there).
+            self._cur = case_bb
             if is_block:
                 if want_value:
                     bend, cval = self.lower_block_value(fn, case_bb, payload, cenv, sym)
@@ -788,9 +807,9 @@ class Lowerer:
                     end = self.lower_stmts(fn, case_bb, payload, cenv, sym)
             else:
                 cval = self.lower_expr(fn, case_bb, payload, dict(cenv), sym)
+                end = self._cur if self._cur is not None else case_bb
                 if want_value:
-                    self.store_slot(fn, case_bb, res_slot, cval)
-                end = case_bb
+                    self.store_slot(fn, end, res_slot, cval)
             if fn["blocks"][str(end)]["term"] is None:
                 self.set_term(fn, end, {"kind": "jump", "to": merge_bb})
             test_cur = next_bb
@@ -802,6 +821,22 @@ class Lowerer:
     def pattern_test(self, fn, cur, discr, pat):
         if pat.kind in ("wild", "bind"):
             return None
+        pkind = getattr(self.checker, "pattern_kinds", {}).get(pat.span.start)
+        if pkind in ("result_ok", "result_err"):
+            tagv = self.fresh_val(fn)
+            self.emit(fn, cur, {"op": "fieldget", "dst": tagv, "obj": discr,
+                                "field": "tag", "span": pat.span})
+            cv = self.const(fn, cur, "Ok" if pkind == "result_ok" else "Err", pat.span)
+            dst = self.fresh_val(fn)
+            self.emit(fn, cur, {"op": "binop", "dst": dst, "bin": "==", "a": tagv, "b": cv,
+                                "span": pat.span})
+            return dst
+        if pkind == "opt_some":
+            cv = self.const(fn, cur, None, pat.span)
+            dst = self.fresh_val(fn)
+            self.emit(fn, cur, {"op": "binop", "dst": dst, "bin": "!=", "a": discr, "b": cv,
+                                "span": pat.span})
+            return dst
         if pat.kind == "variant":
             cv = self.const(fn, cur, ["__enum__", pat.value], pat.span)
         elif pat.kind == "none":
@@ -831,6 +866,12 @@ class Lowerer:
                 return self.load_slot(fn, cur, slot, sp)
             if expr.value[:1].isupper():
                 return self.const(fn, cur, ["__enum__", expr.value], sp)
+            fq = self.prog.fn_by_short.get(expr.value)
+            if fq:
+                dst = self.fresh_val(fn)
+                self.emit(fn, cur, {"op": "closure", "dst": dst, "fn": fq,
+                                    "captures": {}, "span": sp})
+                return dst
             if expr.value == "res":
                 return self.load_slot(fn, cur, env.get("res", "__res#0"), sp) \
                     if "res" in env else self.const(fn, cur, None, sp)
@@ -869,6 +910,12 @@ class Lowerer:
             self.emit(fn, cur, {"op": "dictlit", "dst": dst, "pairs": pairs, "span": sp})
             return dst
         if k == "field":
+            base = expr.a
+            if (base is not None and base.kind == "var" and base.value not in env
+                    and base.value in self.prog.enums
+                    and expr.value in self.prog.enums[base.value]):
+                # qualified variant access: Color.Red == Red
+                return self.const(fn, cur, ["__enum__", expr.value], sp)
             obj = self.lower_expr(fn, cur, expr.a, env, sym)
             dst = self.fresh_val(fn)
             self.emit(fn, cur, {"op": "fieldget", "dst": dst, "obj": obj,
@@ -1118,6 +1165,18 @@ class Lowerer:
             unlockdst = self.fresh_val(fn)
             self.emit(fn, cur, {"op": "unlock", "dst": unlockdst, "obj": obj, "span": sp})
             return res
+        if kind == "method" and self.checker is not None and \
+                sp.start in getattr(self.checker, "fn_field_calls", ()):
+            fv = self.lower_expr(fn, cur, callee, env, sym)
+            if self._cur is not None:
+                cur = self._cur
+            args = [self.lower_expr(fn, cur, a, env, sym) for a in expr.items]
+            if self._cur is not None:
+                cur = self._cur
+            dst = self.fresh_val(fn)
+            self.emit(fn, cur, {"op": "callval", "dst": dst, "fn": fv, "args": args,
+                                "propagate": propagate, "presult": self._presult, "span": sp})
+            return dst
         if kind == "method":
             obj = self.lower_expr(fn, cur, callee.a, env, sym)
             args = [self.lower_expr(fn, cur, a, env, sym) for a in expr.items]
