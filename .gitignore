@@ -10,3 +10,7 @@ dist/
 helloapp
 app
 /target/
+
+# Blood bench (bench/blood) installs its JS toolchain locally
+bench/blood/node_modules/
+bench/blood/package-lock.json
