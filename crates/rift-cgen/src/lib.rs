@@ -322,10 +322,10 @@ pub fn find_zig() -> Option<Vec<String>> {
 
 /// Content-addressed native object cache (v0.4 #1): native builds
 /// compile the generated C to `~/.rift/cache/native/<key>.o`
-/// (key = blake2b of opt level | threaded | link args | C source),
-/// so repeat builds — across projects and across the Python/Rust
-/// engines, which share the key format — run cc only on a cache
-/// miss and link the cached object thereafter. The `.c` sidecar
+/// (key = blake2b of CGEN_EPOCH | opt level | threaded | link args
+/// | C source), so repeat builds across projects run cc only on a
+/// cache miss and link the cached object thereafter. (The Python
+/// engine's key has no epoch — see `CGEN_EPOCH`.) The `.c` sidecar
 /// sits next to the object for debugging. `$RIFT_CACHE_DIR`
 /// overrides the base; `RIFT_NO_NATIVE_CACHE=1` disables.
 pub fn native_cache_dir() -> Option<std::path::PathBuf> {
@@ -338,6 +338,15 @@ pub fn native_cache_dir() -> Option<std::path::PathBuf> {
         .map(|h| std::path::PathBuf::from(h).join(".rift").join("cache").join("native"))
 }
 
+/// Codegen epoch for the native object cache. Bump whenever
+/// compile/link assumptions change (cc flags, runtime-helper ABI,
+/// driver behavior) — even if the generated C happens to be
+/// unchanged — so an upgraded binary can never reuse a stale `.o`.
+/// The frozen Python engine keeps the pre-epoch key format, so
+/// after an epoch bump the engines no longer share `.o` filenames
+/// (one recompile per C body per engine; results identical).
+pub const CGEN_EPOCH: &str = "cg1";
+
 fn native_cache_key(
     csrc: &str,
     target: &str,
@@ -345,9 +354,10 @@ fn native_cache_key(
     threaded: bool,
     release: bool,
 ) -> String {
-    let _ = target; // native-only cache; key format shared with Python
+    let _ = target; // native-only cache
     rift_core::hash::content_hash(&format!(
-        "native-v1|{}|{}|{}|{}",
+        "native-v1|{}|{}|{}|{}|{}",
+        CGEN_EPOCH,
         if release { "-O3" } else { "-O2" },
         if threaded { "1" } else { "0" },
         link_args.join(","),

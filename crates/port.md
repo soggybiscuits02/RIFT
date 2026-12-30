@@ -107,7 +107,11 @@ cargo test -p rift-core                       # one crate
    for underdetermined models (statuses agree); Rust-only v0.5
    surfaces (battery names appear in Rust did-you-mean candidates,
    `rift --version`/`spec`/dev-mcp tool list differ — 26
-   subcommands / 10 tools in Rust vs 25 / 9 in Python).
+   subcommands / 10 tools in Rust vs 25 / 9 in Python); native
+   object-cache keys (Rust mixes `CGEN_EPOCH` into `compile_c`'s
+   `.o` key and the `run --native` binary tag — the frozen Python
+   key has no epoch, so crossing engines recompiles once per C
+   body; results identical).
 
 ## Version bumps (checklist)
 

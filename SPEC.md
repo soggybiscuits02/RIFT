@@ -375,11 +375,14 @@ the threaded/wasm/trace mode conflicts).
   unproved release code keeps every arithmetic trap. `--link-obj`/
   `--link` wire native objects/libraries into `extern fn` calls
   (native only). Native compilation goes through the
-  content-addressed object cache shared by both engines: the
-  generated C compiles once per unique body to
-  `~/.rift/cache/native/<blake2b>.o` (`RIFT_CACHE_DIR` overrides the
-  base; `RIFT_NO_NATIVE_CACHE=1` disables) and later builds — across
-  projects and engines — only link.
+  content-addressed object cache: the generated C compiles once
+  per unique body to `~/.rift/cache/native/<blake2b>.o`
+  (`RIFT_CACHE_DIR` overrides the base; `RIFT_NO_NATIVE_CACHE=1`
+  disables) and later builds across projects only link. The Rust
+  key additionally mixes a codegen epoch (`CGEN_EPOCH`, bumped when
+  compile/link assumptions change), so an upgraded binary can
+  never reuse a stale object; the frozen Python key has no epoch
+  (one recompile per body when crossing engines).
 - `tools [--format=mcp|openai|anthropic|jsonschema]` — export `@tool`
   fns as MCP tools or OpenAI/Anthropic tool schemas.
 - `mutate [symbol] [target] [--max-mutants=N]` — AST mutation testing:

@@ -1038,6 +1038,10 @@ fn run_native(loaded: &LoadedProgram, o: &RunOpts, g: &G) -> i32 {
     let mut link_args = link_args_of(o);
     let proc_grant = proc_grant_of(&o.allow);
     let mut cache_tag = bundle_key.clone();
+    // Codegen epoch: the bundle key covers sources only, so a
+    // binary upgrade whose generated C changed (runtime helpers,
+    // flags) must not reuse the previously linked binary.
+    cache_tag.push_str(&format!("_{}", rift_cgen::CGEN_EPOCH));
     if threaded {
         cache_tag.push_str("_thr");
     }

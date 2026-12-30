@@ -86,9 +86,11 @@ warm daemon per target (AF_UNIX socket under `$TMPDIR`, idle-exit
 - RIR bundles: `<project>/.rift/cache/` (per-project).
 - Native objects: `~/.rift/cache/native/<hash>.o`
   (`RIFT_CACHE_DIR` overrides; `RIFT_NO_NATIVE_CACHE=1` disables).
-- **Trap:** the `run --native` binary cache is keyed by *source*
-  content, not by emitted C. After changing cgen/lowering (or to
-  debug a stale native binary), clear both:
+- **Trap (mostly disarmed):** the `run --native` binary cache is
+  keyed by *source* content plus a codegen epoch (`CGEN_EPOCH`),
+  so upgrading the `rift` binary after a cgen change recompiles
+  instead of reusing a stale binary. When debugging hand-compiled
+  C or bisecting a codegen bug, clear both anyway:
   `rm -rf ~/.rift/cache ./.rift`.
 
 ## Where to go next
