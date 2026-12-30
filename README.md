@@ -41,7 +41,7 @@ RIFT is designed around the agent loop instead:
                                 rift run / sandbox     rift build        rift build --wasm
 ```
 
-Full language definition: [SPEC.md](SPEC.md). Compiler design: [ARCHITECTURE.md](ARCHITECTURE.md). Runnable examples: [`examples/`](examples/).
+Full language definition: [SPEC.md](SPEC.md). Compiler design: [ARCHITECTURE.md](ARCHITECTURE.md). Runnable examples: [`examples/`](examples/). Agent-oriented docs (guide + reference + cheatsheet): [`docs/`](docs/README.md).
 
 ## Features
 
