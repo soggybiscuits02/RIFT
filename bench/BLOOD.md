@@ -125,6 +125,30 @@ Reading it honestly:
   RIFT's unboxed `~[T]` path (4.4 ms) is the thing Blood's LLVM
   backend would need to match.
 
+### Same-session re-run (2026-12-30, both sides back-to-back)
+
+`bench.py` (full) and `bench/blood/blood_vs_rift.mjs` run within
+minutes of each other on this machine; outputs verified identical.
+
+| workload | Blood interp (wasm) | RIFT interp (Python) | ratio |
+|---|---:|---:|---:|
+| fib 30×fib(22) | **1,815.9 ms** | 11,610.8 ms | Blood 6.4× faster |
+| vec_sum 1M | **1,699.0 ms** | 14,122.9 ms | Blood 8.3× faster |
+
+Blood load: 1,189 ms / 344 MiB (both runs ±5% stable).
+Check latency, same session: Blood wasm `check()` warm median
+**410.7 ms** (in-process) vs RIFT Python `rift check` **3.0 ms**
+internal (80.1 ms subprocess wall incl. interpreter startup) —
+~137× internal, ~5× wall-to-wall.
+
+Compiled-tier perspective (tier mismatch flagged — Blood native
+still unmeasurable here): RIFT fib release 1.2 ms is ~1,500× the
+Blood *interpreted* time; RIFT unboxed vec native 4.4 ms (committed
+RESULTS.md) vs Blood interpreted 1,699 ms ≈ 386×. The honest
+same-tier statements are the interpreter rows above and the
+check-latency rows; the compiled Blood cell awaits a machine
+where both release artifacts are reachable.
+
 ## Check latency
 
 | path | fib.blood / fib.rf class workload | notes |
