@@ -15,7 +15,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 pub const ANY_I: (i128, i128) = (-1_000_000_000_000_000_000_000_000_000_000, 1_000_000_000_000_000_000_000_000_000_000);
 
 pub fn all_effects() -> BTreeSet<String> {
-    ["FS", "Net", "IO", "Log", "Clock", "Rand", "Unsafe", "Err", "Crypto", "Env"]
+    ["FS", "Net", "IO", "Log", "Clock", "Rand", "Unsafe", "Err", "Crypto", "Env", "Proc"]
         .iter()
         .map(|s| s.to_string())
         .collect()
@@ -265,6 +265,15 @@ impl FnSig {
 pub struct Prog {
     pub structs: HashMap<String, HashMap<String, Ty>>,
     pub struct_fields: Vec<(String, Vec<(String, Ty)>)>, // insertion-ordered
+    /// v0.5 builtin battery structs (ProcOut/Match), kept out of
+    /// `struct_fields` so cgen descriptor tables (and thus emitted
+    /// C for v0.4 programs) stay unchanged. `struct_field_ty`
+    /// consults this after user structs.
+    pub builtin_structs: Vec<(String, Vec<(String, Ty)>)>,
+    /// Enums whose variants may carry one payload (construction
+    /// `Int(5)` + payload patterns). v0.5: only builtin `DbVal`;
+    /// user enums keep v0.4 payload-less semantics (E104/E111).
+    pub payload_enums: HashSet<String>,
     pub enums: HashMap<String, Vec<String>>,
     pub refined: HashMap<String, Ty>,
     pub fns: HashMap<String, FnSig>,
@@ -278,6 +287,12 @@ impl Prog {
             .iter()
             .find(|(n, _)| n == name)
             .map(|(_, f)| f)
+            .or_else(|| {
+                self.builtin_structs
+                    .iter()
+                    .find(|(n, _)| n == name)
+                    .map(|(_, f)| f)
+            })
     }
 }
 
@@ -287,7 +302,7 @@ fn clone_env(env: &Env) -> Env {
     env.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
 }
 
-const DERIVE_METHOD_SUFFIX: [(&str, &str); 7] = [
+const DERIVE_METHOD_SUFFIX: [(&str, &str); 11] = [
     ("eq", "eq"),
     ("equals", "eq"),
     ("hash", "hash"),
@@ -295,8 +310,12 @@ const DERIVE_METHOD_SUFFIX: [(&str, &str); 7] = [
     ("from_json", "from_json"),
     ("to_cli", "to_cli"),
     ("from_cli", "from_cli"),
+    ("create_sql", "create_sql"),
+    ("insert_sql", "insert_sql"),
+    ("to_sql_params", "to_sql_params"),
+    ("from_row", "from_row"),
 ];
-const DERIVE_TRAIT_FOR_METHOD: [(&str, &str); 7] = [
+const DERIVE_TRAIT_FOR_METHOD: [(&str, &str); 11] = [
     ("eq", "Eq"),
     ("equals", "Eq"),
     ("hash", "Hash"),
@@ -304,8 +323,12 @@ const DERIVE_TRAIT_FOR_METHOD: [(&str, &str); 7] = [
     ("from_json", "Json"),
     ("to_cli", "Cli"),
     ("from_cli", "Cli"),
+    ("create_sql", "Sql"),
+    ("insert_sql", "Sql"),
+    ("to_sql_params", "Sql"),
+    ("from_row", "Sql"),
 ];
-const DERIVE_STATIC_METHODS: [&str; 2] = ["from_json", "from_cli"];
+const DERIVE_STATIC_METHODS: [&str; 5] = ["from_json", "from_cli", "create_sql", "insert_sql", "from_row"];
 
 fn derive_suffix(method: &str) -> Option<&'static str> {
     DERIVE_METHOD_SUFFIX.iter().find(|(m, _)| *m == method).map(|(_, s)| *s)
@@ -350,6 +373,11 @@ pub struct Checker {
     cur_effect_end: i64,
     generic_map: HashMap<String, Ty>,
     held_locks: Vec<i128>,
+    /// Per-variable held counts, parallel to `held_locks`' level
+    /// stack, for the E154 get/set-on-unheld check. Both are
+    /// saved/restored together at branch/loop boundaries (the
+    /// snapshot sites name `held_locks` explicitly).
+    held_vars: HashMap<String, usize>,
     cur_is_async: bool,
     await_stmt_ok: bool,
     mutex_levels: HashMap<u32, i128>,
@@ -375,6 +403,7 @@ impl Checker {
             cur_effect_end: 0,
             generic_map: HashMap::new(),
             held_locks: Vec::new(),
+            held_vars: HashMap::new(),
             cur_is_async: false,
             await_stmt_ok: false,
             mutex_levels: HashMap::new(),
@@ -424,9 +453,108 @@ impl Checker {
             ("str", sig(&[T_ANY], T_STR, &[])),
             ("abort", sig(&[T_STR], T_VOID, &["Unsafe"])),
         ];
-        for (name, s) in b {
+        // v0.5 std batteries (Rust-only — Python src/rift is frozen
+        // at v0.4.0). Failures are fallible traps (E152 bad regex,
+        // E904 spawn/db), the codebase idiom for builtins (cf.
+        // json.decode / fs.read): `!Err` presult converts them to
+        // Err values inside Result-returning !Err(T) fns, so the
+        // sigs carry no Err effect (which would force E201/E202 on
+        // every caller).
+        fn dbval_ty() -> Ty {
+            Ty::Enum(
+                "DbVal".to_string(),
+                ["Null", "Int", "Float", "Text"]
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect(),
+            )
+        }
+        let v05: Vec<(&str, FnSig)> = vec![
+            (
+                "proc.run",
+                sig(
+                    &[T_STR, Ty::List(Box::new(T_STR))],
+                    Ty::Struct("ProcOut".to_string()),
+                    &["Proc"],
+                ),
+            ),
+            ("regex.is_match", sig(&[T_STR, T_STR], T_BOOL, &[])),
+            (
+                "regex.find",
+                sig(
+                    &[T_STR, T_STR],
+                    Ty::Opt(Box::new(Ty::Struct("Match".to_string()))),
+                    &[],
+                ),
+            ),
+            (
+                "regex.find_all",
+                sig(
+                    &[T_STR, T_STR],
+                    Ty::List(Box::new(Ty::Struct("Match".to_string()))),
+                    &[],
+                ),
+            ),
+            ("regex.replace", sig(&[T_STR, T_STR, T_STR], T_STR, &[])),
+            ("db.open", sig(&[T_STR], T_I64, &["FS"])),
+            (
+                "db.exec",
+                sig(
+                    &[T_I64, T_STR, Ty::List(Box::new(dbval_ty()))],
+                    T_U64,
+                    &["FS"],
+                ),
+            ),
+            (
+                "db.query",
+                sig(
+                    &[T_I64, T_STR, Ty::List(Box::new(dbval_ty()))],
+                    Ty::List(Box::new(Ty::List(Box::new(dbval_ty())))),
+                    &["FS"],
+                ),
+            ),
+            ("db.close", sig(&[T_I64], T_VOID, &["FS"])),
+        ];
+        for (name, s) in b.into_iter().chain(v05) {
             self.prog.fns.insert(format!("std::{}", name), s);
         }
+        // Battery types, registered like user types but kept in
+        // `builtin_structs` so v0.4 programs' emitted C (struct
+        // descriptor tables) is unchanged.
+        let reg_battery = |prog: &mut Prog, name: &str, fields: Vec<(&str, Ty)>| {
+            if prog.struct_field_ty(name).is_none() {
+                let converted: Vec<(String, Ty)> =
+                    fields.into_iter().map(|(n, t)| (n.to_string(), t)).collect();
+                prog.structs
+                    .insert(name.to_string(), converted.iter().cloned().collect());
+                prog.builtin_structs.push((name.to_string(), converted));
+            }
+        };
+        reg_battery(
+            &mut self.prog,
+            "ProcOut",
+            vec![("code", T_I64), ("stdout", T_STR), ("stderr", T_STR)],
+        );
+        reg_battery(
+            &mut self.prog,
+            "Match",
+            vec![
+                ("text", T_STR),
+                ("start", T_U64),
+                ("end", T_U64),
+                ("groups", Ty::List(Box::new(T_STR))),
+            ],
+        );
+        self.prog
+            .enums
+            .entry("DbVal".to_string())
+            .or_insert_with(|| {
+                ["Null", "Int", "Float", "Text"]
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect()
+            });
+        self.prog.payload_enums.insert("DbVal".to_string());
     }
 
     pub fn fresh(&mut self) -> Ty {
@@ -1452,6 +1580,7 @@ impl Checker {
             }
         }
         self.held_locks = Vec::new();
+        self.held_vars = HashMap::new();
         self.generic_map = decl
             .generics
             .iter()
@@ -1532,6 +1661,10 @@ impl Checker {
         } else {
             all_effects()
         };
+        // Lock state established by contract expressions never
+        // leaks into the body check (mirrors the branch saves).
+        let contract_locks = self.held_locks.clone();
+        let contract_vars = self.held_vars.clone();
         self.contract_ctx = Some("req");
         for r in &decl.reqs {
             self.check_expr(r, &mut env, &contract_allowed, true);
@@ -1553,6 +1686,8 @@ impl Checker {
             }
         }
         self.contract_ctx = None;
+        self.held_locks = contract_locks;
+        self.held_vars = contract_vars;
         if decl.is_extern {
             self.check_extern(decl, &sym, &ret_ty);
             self.slot_modes.insert(sym.clone(), modes);
@@ -1945,7 +2080,7 @@ impl Checker {
                         self.check_expr(e, env, allowed, true);
                     }
                 }
-                "assert" => {
+                "assert" | "inv" => {
                     if let Some(e) = &st.expr {
                         let v = self.check_expr(e, env, allowed, true);
                         self.unify(sym, v.ty.clone(), T_BOOL, st.span);
@@ -1976,16 +2111,21 @@ impl Checker {
                         let mut tenv = clone_env(env);
                         self.apply_predicate(cond, &mut tenv, true);
                         let save = self.held_locks.clone();
+                        let save_vars = self.held_vars.clone();
                         self.check_block(&st.then, &mut tenv, allowed, sym);
                         let then_locks = self.held_locks.clone();
+                        let then_vars = self.held_vars.clone();
                         self.held_locks = save.clone();
+                        self.held_vars = save_vars.clone();
                         let mut eenv = clone_env(env);
                         self.check_block(&st.els, &mut eenv, allowed, sym);
-                        self.held_locks = if then_locks == self.held_locks {
-                            then_locks
+                        if then_locks == self.held_locks {
+                            self.held_locks = then_locks;
+                            self.held_vars = then_vars;
                         } else {
-                            save
-                        };
+                            self.held_locks = save;
+                            self.held_vars = save_vars;
+                        }
                         self.merge_into(env, &tenv, &eenv);
                     }
                 }
@@ -1996,14 +2136,18 @@ impl Checker {
                         let mut wenv = clone_env(env);
                         self.apply_predicate(cond, &mut wenv, true);
                         let save = self.held_locks.clone();
+                        let save_vars = self.held_vars.clone();
                         self.check_block(&st.then, &mut wenv, allowed, sym);
                         self.held_locks = save;
+                        self.held_vars = save_vars;
                     }
                 }
                 "for" => {
                     let save = self.held_locks.clone();
+                    let save_vars = self.held_vars.clone();
                     self.check_for(st, env, allowed, sym);
                     self.held_locks = save;
+                    self.held_vars = save_vars;
                 }
                 "with" => {
                     let mut effs = allowed.clone();
@@ -2021,13 +2165,16 @@ impl Checker {
                     }
                     let mut wenv = clone_env(env);
                     let save = self.held_locks.clone();
+                    let save_vars = self.held_vars.clone();
                     self.check_block(&st.then, &mut wenv, &effs, sym);
                     self.held_locks = save;
+                    self.held_vars = save_vars;
                     let snap = env.clone();
                     self.merge_into(env, &wenv, &snap);
                 }
                 "match" => {
                     let save = self.held_locks.clone();
+                    let save_vars = self.held_vars.clone();
                     if bi + 1 == stmts.len() && self.cur_ret != T_VOID {
                         let mv = self.check_match(
                             st.expr.as_deref(),
@@ -2052,6 +2199,7 @@ impl Checker {
                         );
                     }
                     self.held_locks = save;
+                    self.held_vars = save_vars;
                 }
                 _ => {}
             }
@@ -2327,11 +2475,24 @@ impl Checker {
                         self.pattern_resolution(&patval, pat.span, sym, &st_ty, is_opt);
                     match &resolution {
                         Some((pkind, pty)) => {
-                            self.pattern_kinds.insert(pat.span.start, pkind.clone());
+                            // v0.5: payload binds on payload-enum
+                            // variants (e.g. `Int(n)` on DbVal) record
+                            // the "enum_payload" kind; user-enum
+                            // patterns keep the v0.4 E111 behaviour.
+                            let pkind_eff = if pkind == "enum"
+                                && !pat.args.is_empty()
+                                && matches!(&inner, Ty::Enum(en, _) if self.prog.payload_enums.contains(en))
+                            {
+                                "enum_payload".to_string()
+                            } else {
+                                pkind.clone()
+                            };
+                            self.pattern_kinds
+                                .insert(pat.span.start, pkind_eff.clone());
                             if !pat.args.is_empty() {
                                 if matches!(
-                                    pkind.as_str(),
-                                    "result_ok" | "result_err" | "opt_some"
+                                    pkind_eff.as_str(),
+                                    "result_ok" | "result_err" | "opt_some" | "enum_payload"
                                 ) {
                                     if pat.args.len() != 1 {
                                         self.diag(
@@ -3013,8 +3174,10 @@ impl Checker {
         let elem = self.fresh();
         for b in &branches {
             let save = self.held_locks.clone();
+            let save_vars = self.held_vars.clone();
             let bv = self.check_expr(b, env, allowed, true);
             self.held_locks = save;
+            self.held_vars = save_vars;
             self.unify(&cur, bv.ty.clone(), elem.clone(), b.span);
         }
         let n = infos.len();
@@ -3840,6 +4003,33 @@ impl Checker {
                 };
                 return ValInfo::of_taint(ty, "arc", &av.taint);
             }
+            // v0.5: payload-variant construction for payload enums
+            // (today only builtin DbVal): `Int(5)` where `Int` is a
+            // variant of exactly one payload enum and no fn/env/src
+            // struct shadows it. User enums stay payload-less (E104).
+            if !self.prog.fn_by_short.contains_key(name.as_str())
+                && expr.expr_items().len() == 1
+            {
+                let mut cands: Vec<String> = Vec::new();
+                for en in &self.prog.payload_enums {
+                    if let Some(vs) = self.prog.enums.get(en) {
+                        if vs.iter().any(|v| v == &name) {
+                            cands.push(en.clone());
+                        }
+                    }
+                }
+                if cands.len() == 1 {
+                    let items = expr.expr_items();
+                    let av = self.check_expr(items[0], env, allowed, true);
+                    let en = cands.remove(0);
+                    let vs = self.prog.enums.get(&en).cloned().unwrap_or_default();
+                    return ValInfo::of_taint(
+                        Ty::Enum(en, vs),
+                        "arc",
+                        &av.taint.clone(),
+                    );
+                }
+            }
             if name == "Mutex" {
                 for a in expr.expr_items() {
                     self.check_expr(a, env, allowed, true);
@@ -4090,6 +4280,43 @@ impl Checker {
         out
     }
 
+    fn held_inc(&mut self, name: &Option<String>) {
+        if let Some(n) = name {
+            *self.held_vars.entry(n.clone()).or_insert(0) += 1;
+        }
+    }
+
+    fn held_dec(&mut self, name: &Option<String>) {
+        if let Some(n) = name {
+            if let Some(v) = self.held_vars.get_mut(n) {
+                *v = v.saturating_sub(1);
+            }
+        }
+    }
+
+    /// E154: `.get()`/`.set()` on a mutex variable whose lock is
+    /// not currently held. Only plain-variable receivers are
+    /// tracked (identity is unknowable for computed receivers).
+    fn check_held(&mut self, cur: &str, sp: Span, name: &Option<String>, op: &str) {
+        if let Some(n) = name {
+            if self.held_vars.get(n).copied().unwrap_or(0) == 0 {
+                self.diag(
+                    "E154",
+                    cur,
+                    sp,
+                    format!(
+                        "{}.{}() on unheld mutex `{}`: call {}.lock() first (or use {}.with_lock(...))",
+                        n, op, n, n, n
+                    ),
+                    "unheld",
+                    "held (lock()/with_lock)",
+                    None,
+                    None,
+                );
+            }
+        }
+    }
+
     fn check_method_call(
         &mut self,
         expr: &Expr,
@@ -4108,6 +4335,11 @@ impl Checker {
             None => return ValInfo::of(T_ANY),
         };
         let obj = self.check_expr(obj_expr, env, allowed, false);
+        let recv_name: Option<String> = if obj_expr.kind == "var" {
+            obj_expr.value.as_str().map(|s| s.to_string())
+        } else {
+            None
+        };
         let ot = self.resolve(&obj.ty);
         let taint = obj.taint.clone();
         if derive_suffix(&method).is_some() {
@@ -4301,6 +4533,7 @@ impl Checker {
                         );
                     } else {
                         self.held_locks.push(level);
+                        self.held_inc(&recv_name);
                     }
                     return ValInfo::of_taint(T_VOID, "arc", &taint);
                 }
@@ -4328,6 +4561,7 @@ impl Checker {
                         );
                     } else {
                         self.held_locks.pop();
+                        self.held_dec(&recv_name);
                     }
                     return ValInfo::of_taint(T_VOID, "arc", &taint);
                 }
@@ -4352,6 +4586,7 @@ impl Checker {
                         );
                     } else {
                         self.held_locks.push(level);
+                        self.held_inc(&recv_name);
                     }
                     for a in expr.expr_items() {
                         let av = self.check_expr(a, env, allowed, true);
@@ -4362,6 +4597,7 @@ impl Checker {
                     }
                     if !inverted && self.held_locks.last() == Some(&level) {
                         self.held_locks.pop();
+                        self.held_dec(&recv_name);
                     }
                     return ValInfo::of_taint(ret, "arc", &taint);
                 }
@@ -4369,6 +4605,7 @@ impl Checker {
                     for a in expr.expr_items() {
                         self.check_expr(a, env, allowed, true);
                     }
+                    self.check_held(&cur, sp, &recv_name, "get");
                     return ValInfo::of_taint(elem, "arc", &taint);
                 }
                 "set" => {
@@ -4376,6 +4613,7 @@ impl Checker {
                         let av = self.check_expr(a, env, allowed, true);
                         self.unify(&cur, av.ty.clone(), elem.clone(), a.span);
                     }
+                    self.check_held(&cur, sp, &recv_name, "set");
                     return ValInfo::of_taint(T_VOID, "arc", &taint);
                 }
                 _ => {}
@@ -4623,7 +4861,18 @@ pub fn prepare_program(files: &mut Vec<(String, FileAst)>) -> Checker {
             .prog
             .structs
             .insert(name.clone(), converted.iter().cloned().collect());
-        checker.prog.struct_fields.push((name, converted));
+        // Replace (not push) so a user type shadows a same-named
+        // builtin battery struct; for plain user types raw_fields
+        // already dedupes, so this is a no-op there.
+        match checker
+            .prog
+            .struct_fields
+            .iter_mut()
+            .find(|(n, _)| *n == name)
+        {
+            Some(slot) => slot.1 = converted,
+            None => checker.prog.struct_fields.push((name, converted)),
+        }
     }
     for (mod_name, f) in files.iter() {
         for it in &f.items {

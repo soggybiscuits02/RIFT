@@ -1534,7 +1534,10 @@ impl<'a> Lowerer<'a> {
                     && pat.args[0].kind == "bind"
                     && matches!(
                         pkind.as_deref(),
-                        Some("result_ok") | Some("result_err") | Some("opt_some")
+                        Some("result_ok")
+                            | Some("result_err")
+                            | Some("opt_some")
+                            | Some("enum_payload")
                     );
                 if is_payload_bind {
                     let subname = pat_name(&pat.args[0]);
@@ -1621,6 +1624,39 @@ impl<'a> Lowerer<'a> {
             return None;
         }
         let pkind = self.checker.pattern_kinds.get(&pat.span.start).cloned();
+        if pkind.as_deref() == Some("enum_payload") {
+            // Tag test via the __enum_tag builtin: payload variants
+            // are dicts {__type__, tag, value} but unit variants are
+            // bare Enum values, so fieldget would trap E151 on the
+            // latter. __enum_tag yields the tag string or None.
+            let tagv = self.fresh_val(fn_);
+            self.emit(
+                fn_,
+                cur,
+                inst(vec![
+                    ("op", jstr("call")),
+                    ("dst", jint(tagv)),
+                    ("callee", jstr("__enum_tag")),
+                    ("args", Json::Array(vec![jint(discr)])),
+                    ("span", span_json(&pat.span)),
+                ]),
+            );
+            let cv = self.const_(fn_, cur, jstr(&pat_name(pat)), Some(&pat.span));
+            let dst = self.fresh_val(fn_);
+            self.emit(
+                fn_,
+                cur,
+                inst(vec![
+                    ("op", jstr("binop")),
+                    ("dst", jint(dst)),
+                    ("bin", jstr("==")),
+                    ("a", jint(tagv)),
+                    ("b", jint(cv)),
+                    ("span", span_json(&pat.span)),
+                ]),
+            );
+            return Some(dst);
+        }
         if matches!(pkind.as_deref(), Some("result_ok") | Some("result_err")) {
             let tagv = self.fresh_val(fn_);
             self.emit(
@@ -2109,7 +2145,7 @@ impl<'a> Lowerer<'a> {
                 && !env_has(env, &expr_name(base))
                 && (self.prog.struct_field_ty(&expr_name(base)).is_some()
                     || self.prog.enums.contains_key(&expr_name(base)))
-                && matches!(expr_name(callee).as_str(), "from_json" | "from_cli")
+                && matches!(expr_name(callee).as_str(), "from_json" | "from_cli" | "create_sql" | "insert_sql" | "from_row")
             {
                 let suffix = expr_name(callee);
                 if let Some(q) = self._generated_fn(&expr_name(base), &suffix) {

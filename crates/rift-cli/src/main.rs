@@ -49,7 +49,7 @@ mod mcp;
 mod migrate;
 mod zipapp;
 
-const VERSION: &str = "0.4.0";
+const VERSION: &str = "0.5.1";
 const SPEC_COMPACT: &str = include_str!("spec_compact.txt");
 
 // ------------------------------------------------------------------ small helpers
@@ -855,6 +855,28 @@ fn link_args_of(o: &RunOpts) -> Vec<String> {
     out
 }
 
+/// v0.5 `!Proc` grant from `--allow` values: `--allow proc`
+/// allows any binary, `--allow proc:git,ls` (repeatable) allows
+/// those binaries (matched by name or basename at runtime).
+/// None = deny all real `proc.run` with E903.
+fn proc_grant_of(allow: &[String]) -> Option<Vec<String>> {
+    let mut grant: Option<Vec<String>> = None;
+    for a in allow {
+        if a == "proc" || a == "proc:" {
+            return Some(Vec::new());
+        }
+        if let Some(rest) = a.strip_prefix("proc:") {
+            let g = grant.get_or_insert_with(Vec::new);
+            for b in rest.split(',') {
+                if !b.is_empty() {
+                    g.push(b.to_string());
+                }
+            }
+        }
+    }
+    grant
+}
+
 fn run_args_ctx(o: &RunOpts, sandbox: bool) -> Ctx {
     let fuel = parse_int_reward(o.fuel.as_deref());
     let mem = parse_int_reward(o.mem.as_deref());
@@ -879,6 +901,7 @@ fn run_args_ctx(o: &RunOpts, sandbox: bool) -> Ctx {
     }
     let mut ctx = make_ctx(fuel, mem, sandbox, o.seed, fs_root, allow_net, 0, Vec::new());
     ctx.blame = o.blame;
+    ctx.proc_allow = proc_grant_of(&o.allow);
     ctx
 }
 
@@ -1012,21 +1035,51 @@ fn run_native(loaded: &LoadedProgram, o: &RunOpts, g: &G) -> i32 {
         .join("native");
     let _ = std::fs::create_dir_all(&bindir);
     let threaded = o.threaded;
-    let link_args = link_args_of(o);
+    let mut link_args = link_args_of(o);
+    let proc_grant = proc_grant_of(&o.allow);
     let mut cache_tag = bundle_key.clone();
+    // Codegen epoch: the bundle key covers sources only, so a
+    // binary upgrade whose generated C changed (runtime helpers,
+    // flags) must not reuse the previously linked binary.
+    cache_tag.push_str(&format!("_{}", rift_cgen::CGEN_EPOCH));
     if threaded {
         cache_tag.push_str("_thr");
     }
     if !link_args.is_empty() {
         cache_tag.push_str(&format!("_lnk{}", &content_hash(&link_args.join("|"))[..8]));
     }
+    // The !Proc grant is baked into the C, so it must key the
+    // cached binary (different grants -> different binaries).
+    if let Some(gr) = &proc_grant {
+        if gr.is_empty() {
+            cache_tag.push_str("_prcall");
+        } else {
+            cache_tag.push_str(&format!("_prc{}", &content_hash(&gr.join(","))[..8]));
+        }
+    }
     let binary = bindir.join(cache_tag);
     if !binary.exists() {
         let empty: HashSet<String> = HashSet::new();
-        let csrc = match rift_cgen::generate_c(prog, &fns, &entry, threaded, false, &empty, &empty) {
+        let csrc = match rift_cgen::generate_c_ex(
+            prog,
+            &fns,
+            &entry,
+            threaded,
+            false,
+            &empty,
+            &empty,
+            proc_grant.clone(),
+        ) {
             Ok(s) => s,
             Err(e) => return e300(g.agent, &e.0),
         };
+        // v0.5 std/db: auto-link system sqlite3 when the program
+        // uses db.* (compile_c retries the versioned soname).
+        if csrc.contains("sqlite3_open_v2")
+            && !link_args.iter().any(|a| a.contains("sqlite3"))
+        {
+            link_args.push("-lsqlite3".to_string());
+        }
         let binary_s = binary.to_string_lossy().into_owned();
         if let Err(e) =
             rift_cgen::compile_c(&csrc, &binary_s, "native", &link_args, threaded, false)
@@ -1519,10 +1572,20 @@ fn cmd_build(rest: &[String], g: &G) -> i32 {
             eprintln!("note: --release: no Tier-2 proofs available; metering elided, arithmetic checks kept");
         }
     }
-    let csrc = match rift_cgen::generate_c(prog, &fns, &entry, o.threaded, release, &proven, &total_fns) {
+    let csrc = match rift_cgen::generate_c_ex(
+        prog,
+        &fns,
+        &entry,
+        o.threaded,
+        release,
+        &proven,
+        &total_fns,
+        proc_grant_of(&o.allow),
+    ) {
         Ok(s) => s,
         Err(e) => return e300(g.agent, &e.0),
     };
+    let uses_db_c = csrc.contains("sqlite3_open_v2");
     if emit_c {
         let c_out = if out.ends_with(".c") {
             out.clone()
@@ -1537,6 +1600,12 @@ fn cmd_build(rest: &[String], g: &G) -> i32 {
         return 0;
     }
     if wasm {
+        if uses_db_c {
+            return e300(
+                g.agent,
+                "E300: std/db is not available on the wasi target (system sqlite3 is required)",
+            );
+        }
         let wasm_out = if out.ends_with(".wasm") {
             out.clone()
         } else {
@@ -1559,6 +1628,10 @@ fn cmd_build(rest: &[String], g: &G) -> i32 {
         let _ = std::fs::write(format!("{}.json", wasm_out), manifest.dumps(true));
         println!("built {} (WASI module, entry {})", wasm_out, entry);
         return 0;
+    }
+    let mut link_args = link_args;
+    if uses_db_c && !link_args.iter().any(|a| a.contains("sqlite3")) {
+        link_args.push("-lsqlite3".to_string());
     }
     if let Err(e) = rift_cgen::compile_c(&csrc, &out, "native", &link_args, o.threaded, release) {
         return e300(g.agent, &e.0);
@@ -2139,6 +2212,340 @@ fn cmd_patch(rest: &[String], g: &G) -> i32 {
     }
 }
 
+/// v0.5: `rift refactor rename <symbol> <new-name> [target]
+/// [--dry-run] [--no-verify]`. Mechanical whole-program rename
+/// (declaration + same-module bare refs + qualified refs + bare
+/// refs in modules without their own same-named symbol). Writes
+/// the touched files, then re-checks the whole program from disk
+/// and restores the originals on any diagnostic (or for
+/// --dry-run after a clean check). Mirrors the dev-mcp
+/// `rift_refactor` tool (which verifies in memory).
+fn cmd_refactor(rest: &[String], g: &G) -> i32 {
+    let p = P::parse(rest, &["position"]);
+    let usage = "usage: rift refactor rename <symbol> <new-name> [target] [--dry-run] [--no-verify] | add-param <symbol> '<name: Type>' <default-expr> [target] [--position start|end] [--dry-run] [--no-verify] | change-ret <symbol> <new-ret-type> [target] [--dry-run] [--no-verify]";
+    let op = match p.pos1(0).as_deref() {
+        Some(o @ ("rename" | "add-param" | "change-ret")) => o.to_string(),
+        _ => {
+            eprintln!("{}", usage);
+            return 2;
+        }
+    };
+    let symbol = match p.pos1(1) {
+        Some(s) => s,
+        None => {
+            eprintln!("{}", usage);
+            return 2;
+        }
+    };
+    // Op-specific positionals (target last in each form).
+    let (new_name, param_decl, default_expr, new_ret, target) = match op.as_str() {
+        "add-param" => {
+            let pd = match p.pos1(2) {
+                Some(s) => s,
+                None => {
+                    eprintln!("{}", usage);
+                    return 2;
+                }
+            };
+            let de = match p.pos1(3) {
+                Some(s) => s,
+                None => {
+                    eprintln!("{}", usage);
+                    return 2;
+                }
+            };
+            (
+                String::new(),
+                pd,
+                de,
+                String::new(),
+                p.pos1(4).unwrap_or_else(|| ".".to_string()),
+            )
+        }
+        "change-ret" => {
+            let nr = match p.pos1(2) {
+                Some(s) => s,
+                None => {
+                    eprintln!("{}", usage);
+                    return 2;
+                }
+            };
+            (
+                String::new(),
+                String::new(),
+                String::new(),
+                nr,
+                p.pos1(3).unwrap_or_else(|| ".".to_string()),
+            )
+        }
+        _ => {
+            let nn = match p.pos1(2) {
+                Some(s) => s,
+                None => {
+                    eprintln!("{}", usage);
+                    return 2;
+                }
+            };
+            (
+                nn,
+                String::new(),
+                String::new(),
+                String::new(),
+                p.pos1(3).unwrap_or_else(|| ".".to_string()),
+            )
+        }
+    };
+    let position = p.val("position").unwrap_or_else(|| "end".to_string());
+    let verb_key = match op.as_str() {
+        "add-param" => "param_added",
+        "change-ret" => "ret_changed",
+        _ => "renamed",
+    };
+    let dry_run = p.flag("dry-run");
+    let no_verify = p.flag("no-verify");
+    let fail090 = |msg: &str| -> i32 {
+        if g.agent {
+            println!(
+                "{}",
+                agent_line(vec![("id", js("E090")), ("msg", js(msg))])
+            );
+        } else {
+            eprintln!("error: {}", msg);
+        }
+        1
+    };
+    if op == "rename" && !rift_core::refactor::valid_new_name(&new_name) {
+        return fail090(&format!("'{}' is not a valid identifier", new_name));
+    }
+    let store = match store_for(&target) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("error: {}", e);
+            return 1;
+        }
+    };
+    let item = match store.resolve(&symbol) {
+        Some(it) => it.clone(),
+        None => {
+            let msg = format!("E091: symbol '{}' not found", symbol);
+            if g.agent {
+                println!(
+                    "{}",
+                    agent_line(vec![("id", js("E091")), ("msg", js(&msg))])
+                );
+                return 1;
+            }
+            eprintln!("error: {}", msg);
+            return 1;
+        }
+    };
+    if op != "rename" {
+        if item.kind != "fn" {
+            return fail090(&format!(
+                "rift_refactor {} applies to fn symbols, not '{}' ({})",
+                op, symbol, item.kind
+            ));
+        }
+    } else if !matches!(item.kind.as_str(), "fn" | "type" | "enum") {
+        return fail090(&format!(
+            "rift_refactor renames fn/type/enum symbols, not '{}' ({})",
+            symbol, item.kind
+        ));
+    }
+    let new_qname = if op == "rename" {
+        format!("{}::{}", item.module, new_name)
+    } else {
+        item.symbol.clone()
+    };
+    if op == "rename" && store.resolve(&new_qname).is_some() {
+        return fail090(&format!("symbol '{}' already exists", new_qname));
+    }
+    let mut meta: std::collections::HashMap<String, (String, String)> =
+        std::collections::HashMap::new();
+    let mut defining: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for it in &store.items {
+        meta.insert(
+            it.abspath.clone(),
+            (it.module.clone(), it.file.clone()),
+        );
+        if it.name == item.name && matches!(it.kind.as_str(), "fn" | "type" | "enum") {
+            defining.insert(it.module.clone());
+        }
+    }
+    let mut files: Vec<rift_core::refactor::RenameFile> = Vec::new();
+    for (ap, text) in &store.files {
+        if let Some((module, _)) = meta.get(ap) {
+            files.push(rift_core::refactor::RenameFile {
+                module: module.clone(),
+                abspath: ap.clone(),
+                src: text.clone(),
+            });
+        }
+    }
+    let plan = match op.as_str() {
+        "add-param" => rift_core::refactor::plan_add_param(
+            &files,
+            &item.module,
+            &item.name,
+            &param_decl,
+            &default_expr,
+            &position,
+            &defining,
+        ),
+        "change-ret" => rift_core::refactor::plan_change_ret(
+            &files,
+            &item.module,
+            &item.name,
+            &new_ret,
+        ),
+        _ => rift_core::refactor::plan_rename(
+            &files,
+            &item.module,
+            &item.name,
+            &new_name,
+            &defining,
+        ),
+    };
+    let plan = match plan {
+        Ok(pl) => pl,
+        Err(m) => return fail090(&m),
+    };
+    let backups: Vec<(String, String)> = plan
+        .new_srcs
+        .iter()
+        .map(|(ap, _)| {
+            (
+                ap.clone(),
+                store.files.get(ap).cloned().unwrap_or_default(),
+            )
+        })
+        .collect();
+    let restore = |backups: &[(String, String)]| {
+        for (ap, text) in backups {
+            let _ = std::fs::write(ap, text);
+        }
+    };
+    for (ap, text) in &plan.new_srcs {
+        if let Err(e) = std::fs::write(ap, text) {
+            restore(&backups);
+            eprintln!("error: {}", e);
+            return 1;
+        }
+    }
+    let mut verified = true;
+    if !no_verify {
+        match load_program(&target) {
+            Ok(loaded) => {
+                let filemap = loaded.filemap.clone();
+                let mut chk = loaded.checker;
+                let vdiags = chk.check_program();
+                if !vdiags.is_empty() {
+                    verified = false;
+                    for line in emit_diags(&vdiags, &filemap, g.agent) {
+                        if g.agent {
+                            println!("{}", line);
+                        } else {
+                            eprintln!("{}", line);
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                verified = false;
+                eprintln!("error: {}", e.py_str());
+            }
+        }
+    }
+    if dry_run || !verified {
+        restore(&backups);
+    }
+    if !verified {
+        if g.agent {
+            println!(
+                "{}",
+                agent_line(vec![
+                    ("ok", Json::Bool(false)),
+                    (verb_key, js(&item.symbol)),
+                    ("to", js(&new_qname)),
+                ])
+            );
+        }
+        return 1;
+    }
+    let touched_disp: Vec<Json> = plan
+        .new_srcs
+        .iter()
+        .map(|(ap, _)| {
+            js(meta
+                .get(ap)
+                .map(|(_, d)| d.as_str())
+                .unwrap_or(ap.as_str()))
+        })
+        .collect();
+    if g.agent {
+        let mut pairs: Vec<(&str, Json)> = vec![
+            ("ok", Json::Bool(true)),
+            (verb_key, js(&item.symbol)),
+            ("to", js(&new_qname)),
+            ("files", Json::Array(touched_disp)),
+            ("edits", Json::Int(plan.edit_count as i128)),
+        ];
+        if dry_run {
+            pairs.push(("dry_run", Json::Bool(true)));
+        }
+        println!("{}", agent_line(pairs));
+    } else if dry_run {
+        match op.as_str() {
+            "add-param" => println!(
+                "would add param '{}' to {} ({} edits in {} file(s), dry run)",
+                param_decl,
+                item.symbol,
+                plan.edit_count,
+                plan.new_srcs.len()
+            ),
+            "change-ret" => println!(
+                "would change return type of {} to {} ({} edits in {} file(s), dry run)",
+                item.symbol,
+                new_ret,
+                plan.edit_count,
+                plan.new_srcs.len()
+            ),
+            _ => println!(
+                "would rename {} -> {} ({} edits in {} file(s), dry run)",
+                item.symbol,
+                new_qname,
+                plan.edit_count,
+                plan.new_srcs.len()
+            ),
+        }
+    } else {
+        match op.as_str() {
+            "add-param" => println!(
+                "added param '{}' to {} ({} edits in {} file(s))",
+                param_decl,
+                item.symbol,
+                plan.edit_count,
+                plan.new_srcs.len()
+            ),
+            "change-ret" => println!(
+                "changed return type of {} to {} ({} edits in {} file(s))",
+                item.symbol,
+                new_ret,
+                plan.edit_count,
+                plan.new_srcs.len()
+            ),
+            _ => println!(
+                "renamed {} -> {} ({} edits in {} file(s))",
+                item.symbol,
+                new_qname,
+                plan.edit_count,
+                plan.new_srcs.len()
+            ),
+        }
+    }
+    0
+}
+
 // ------------------------------------------------------------------ mutate
 
 fn json_get_str(v: &Json, k: &str) -> String {
@@ -2405,6 +2812,7 @@ fn real_main() -> i32 {
         "impact" => cmd_impact(rest, &g),
         "slice" => cmd_slice(rest, &g),
         "patch" => cmd_patch(rest, &g),
+        "refactor" => cmd_refactor(rest, &g),
         "mutate" => cmd_mutate(rest, &g),
         "eval" => cmd_eval(rest, &g),
         "spec" => cmd_spec(),

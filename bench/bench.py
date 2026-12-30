@@ -25,6 +25,8 @@ import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FIB = os.path.join(ROOT, "bench", "fib.rf")
+VEC = os.path.join(ROOT, "bench", "vec_sum.rf")
+VEC_UL = os.path.join(ROOT, "bench", "vec_ul_sum.rf")
 OVERFLOW = os.path.join(ROOT, "bench", "overflow.rf")
 RUNNER = os.path.join(ROOT, "bench", "run_wasi.js")
 
@@ -78,6 +80,25 @@ def main():
         else:
             wasm_path = None
             print("zig not found — skipping WASI (pip install ziglang)", file=sys.stderr)
+
+        rust_bin = os.path.join(ROOT, "target", "release", "rift")
+        have_rust = os.path.exists(rust_bin)
+        vec_native = os.path.join(td, "vec_native")
+        vec_rel = os.path.join(td, "vec_rel")
+        vec_wasm = os.path.join(td, "vec_wasi")
+        vecul_native = os.path.join(td, "vecul_native")
+        vecul_rel = os.path.join(td, "vecul_rel")
+        vecul_wasm = os.path.join(td, "vecul_wasi")
+        if have_rust:
+            for srcf, nat, rel, wsm in ((VEC, vec_native, vec_rel, vec_wasm),
+                                        (VEC_UL, vecul_native, vecul_rel, vecul_wasm)):
+                subprocess.run([rust_bin, "build", srcf, "-o", nat],
+                               check=True, capture_output=True, cwd=ROOT)
+                subprocess.run([rust_bin, "build", "--release", srcf, "-o", rel],
+                               check=True, capture_output=True, cwd=ROOT)
+                if _has_zig():
+                    subprocess.run([rust_bin, "build", srcf, "--wasm", "-o", wsm],
+                                   check=True, capture_output=True, cwd=ROOT)
 
         interp_ms, out = time_runs([os.path.join(ROOT, "rift"), "run", FIB], reps)
         native_ms, out_n = time_runs([native], reps)
@@ -144,6 +165,44 @@ def main():
                f"| edit -> NDJSON diagnosis (`patch --verify --agent`, bad edit) | {patch_ms:.1f} |",
                f"| `rift run examples/hello.rf` (startup+run) | {run_ms:.1f} |",
                f"| `rift sandbox examples/hello.rf` (startup+run) | {sandbox_ms:.1f} |", ""]
+        def vec_section(title, workload, srcf, nat, rel, wsm):
+            md.append(title)
+            md.append("")
+            md.extend(workload)
+            rows = []
+            ims, o = time_runs([rust_bin, "run", srcf], 3)
+            rows.append(("interpreter (Rust `rift run`)", ims, o))
+            nms, o = time_runs([nat], 5)
+            rows.append(("native (RIR -> C -> gcc -O2)", nms, o))
+            rms, o = time_runs([rel], 5)
+            rows.append(("native release (`rift build --release`, -O3)", rms, o))
+            wp = wsm + ".wasm" if _has_zig() else None
+            if wp:
+                wms, o = time_runs(
+                    ["node", "--experimental-wasi-unstable-preview1", RUNNER, wp], 3)
+                rows.append(("WASI under Node (preview1)", wms, o))
+            md.append("| backend | time (ms) | output |")
+            md.append("|---|---:|---|")
+            for name, ms, o in rows:
+                md.append(f"| {name} | {ms:.1f} | `{o}` |")
+            md.append("")
+
+        if not quick and have_rust:
+            vec_section(
+                "## Data-loop benchmark (v0.5.1): `bench/vec_sum.rf`",
+                ["Workload: build a 1,000,000-element `[i64]` (`i % 1000`) in `main`,",
+                 "then sum it (print result). Best of 3-5 runs, wall-clock including",
+                 "process start (binaries prebuilt; compile time excluded).", ""],
+                VEC, vec_native, vec_rel, vec_wasm)
+            vec_section(
+                "## Unboxed data-loop benchmark (v0.5.1+): `bench/vec_ul_sum.rf`",
+                ["Workload: same 1M-element build+sum, but inside a scalar-path",
+                 "helper over `~[i64]` — the Rust cgen unboxed-list path lowers",
+                 "storage to a flat `(elems, len, cap)` array (no per-element",
+                 "boxing), so native code runs at hand-written-C speed. All",
+                 "backends agree byte-for-byte; the interpreter is unchanged.", ""],
+                VEC_UL, vecul_native, vecul_rel, vecul_wasm)
+
         text = "\n".join(md) + AGENT_EVAL_SECTION
         print(text)
         if not quick:

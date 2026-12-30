@@ -1,80 +1,75 @@
-RIFT v0.1 — compact spec for agents (full text: SPEC.md)
+RIFT v0.5.1 — compact spec for agents (full text: SPEC.md) [Rust bin; Python frozen v0.4]
 
 KEYWORDS (20 hard): fn let mut type enum if else for in match ret use pub test prop req ens with as await
-CONTEXTUAL: where own verify old extern async (while/assert are parser-contextual too)
-BLOCKS: indentation (2 spaces), `:` opens. No `;`, no braces for blocks.
-SIGILS: ? propagate, ! effect/force-unwrap, @attr/@secret/@tool/@verify/@total/@derive/@dep/@c_import, ~ borrow view, .. / ..= range.
-
-IMPORTS: use std/{fs, json}   use std/net/http   (tree groups, one line)
+CONTEXTUAL: where own verify old extern async while assert. Indentation blocks, `:` opens; no `;`/braces.
+SIGILS: ? propagate, ! effect/force, @secret/@tool/@verify/@total/@derive/@dep/@c_import, ~ borrow, .. range.
+IMPORTS: use std/{fs, json}  use std/net/http (tree groups, one line)
 TYPES:  u8 u16 u32 u64 i8 i16 i32 i64 f32 f64 bool str bytes void
-        [T] list   T? optional   ~[T] second-class view   own T linear
-        vec[f32, 8] SIMD   enum[Admin, Member] inline   Port refined (below)
-        Map[K,V]/Set[T] dict+set literals, Result[T,E] Ok/Err + try (E184/E185)
-STRUCT: type User: <newline indented fields `name: Type`>   (canonical block form)
-        or inline: type Item: { name: str, price: f64 }
+        [T] list   T? optional   ~[T] second-class view (native flat-unboxed in scalar fns)   own T linear   vec[f32, 8] SIMD
+        enum[Admin, Member] inline   Map[K,V]   Set[T]   Result[T,E]   fn(T, ...) -> R (named fn = closure)
+        Map: m.get(k)->V?  m.get(k,default)->V  m.keys()->[K]  m.values()->[V]  m.contains(k)/m.remove(k)->bool  m.insert(k,v)->bool
+        Set: s.insert(v)/s.contains(v)/s.remove(v)->bool  s.add(v) void alias of insert  s.keys()->[T]   (keys hashable else E188)
+        Result: Ok(v)/Err(e) payload ctors, match Ok(x)/Err(e); try propagates Err (E184/E185)
+STRUCT: type User: fields `name: Type` (indented block) | inline type Item: { name: str, price: f64 }
 REFINED: type Port: u16 where 1..=65535      type NonEmpty: str where _.len() > 0
 ENUM:   enum Role: <newline indented variants>
-FN:     [pub] fn name[T: Ord](params) -> Ret !Effects:
-          req <expr>        (optional precondition lines, first in body)
-          ens <expr>        (postcondition; `res` = result, `old(x)` = pre-call x)
-          body...
-PARAMS: [~|own] name: Type   @secret name: Type (taint: cannot reach !IO/!Net/!FS/!Log sink; use redact(x))
-        Missing type annotation = E120. Signatures explicit; bodies infer (HM-lite).
-EFFECTS: !FS !Net !IO !Log !Clock !Rand !Unsafe !Err — pure fn has no ! clause.
-FFI: extern fn name(params) -> Ret !Unsafe   (native import; !Unsafe mandatory -> E201+fix;
-        @sym("csym") renames; @secret blocked E210; build --link-obj foo.o --link lib;
-        interp traps E904 unless Unsafe.mock(...); types: i64/u64/i32/u32/f32/f64/bool/
-        str (NUL-checked), return-only str?, Ptr/Ptr? opaque void*, void)
-        Calling a fn whose effects are undeclared here = E201 (agent fix inserts ` !Eff`).
-        with FS.mock({"/path": "..."}):   swaps capability handler in O(1) (also Net.mock).
-VALUES: literals 1 1.5 "s" 'multi-line' true false None
-        lists [1, 2]  dicts {"k": v}  indexing xs[i] (bounds: E112 unless req i < xs.len())
-        struct literal positional: Item("a", 1.0)  fields via .name
-CONTROL: if/else, for x in xs:, for i in 0..n, while (contextual), match subject:
-           Variant -> expr      _ -> expr      Pattern: <block>
-         Patterns: literal, _ , lowercase bind, Uppercase variant, None, true/false.
-         Non-exhaustive enum match = E110.
-ERROR/OPT: T? optional=None; expr? propagates None (also fallible call failure under ? -> None);
-        expr! force-unwraps (trap E150 if None). Some(x) wraps.
-BUILTINS: print(x)!IO  fs.read/write/exists!FS  net.get/post!Net  http.get!Net
-        json.decode[T](s) pure  json.encode(x) pure  clock.now()!Clock  rand.int(lo,hi)!Rand
-        rand.float()!Rand  env("K")!IO (secret-tainted)  log.info(x)!Log  len(x)
-        redact(x) declassifies taint  str(x)  hash(x) (deterministic 63-bit FNV-1a)  abort!"E161"
-        methods: xs.len() xs.push(v) xs.filter(|v| ...) xs.map(|v| ...) xs.sum() xs.iter()
-        xs.contains(v) s.split(",") s.join? no: list.join(",") s.upper() s.lower() s.strip()
-LAMBDA: |a, b| expr   (captures by value at creation)
-TESTS:  test "name": body      prop "name"(x: u64): body (fuzz+shrink; req filters inputs)
-        verify "name": body   (bounded exploration over seeded rand/clock trajectories;
-                               par bodies also DFS-explore scheduler interleavings ->
-                               failure NDJSON carries shrunk "schedule" + "trace":"race.rlog")
-ATTRS:  @tool (pub fn -> MCP tool)  @verify (Tier-2 SMT)  @total(dec x) termination variant (Tier-2: self-calls + whiles must decrease dec x, or increase a counter to its bound; E221 counterexample; proved @total fns skip fuel/depth metering in native builds)  @equiv(ref) differential equivalence vs another fn (rift equiv / rift_equiv: Tier-1 differential fuzz with shrunk counterexample, --prove Tier-2 Z3; checker validates target + signature E186/E187; call arity mismatches are E128)
-        @derive(Eq, Hash, Json, Cli) on structs; Eq/Hash/Json on enums (Cli on enum = E180) -> Type__eq/hash/to_json/from_json/to_cli/from_cli
-        methods a.eq(b) a.hash() a.to_json() a.to_cli() + static Type.from_json(s) Type.from_cli(args); Cli tokens: --field value (None on bad input)
-        @dep("std/http@1") single-file scripting directive
-PRECEDENCE: or < and < range(..) < == != < < <= > >= < + - < * / % & ^ < unary < postfix (? ! call index field)
-ASYNC: async fn f(...) -> T call -> Task[T] (body not run); t.poll() -> T? (None while suspended);
-        await t (task var only, E167) drives t + dependency chain to T. In async fn, await must be a
-        whole statement. await/poll need the async fn's effects (E201); creation is effect-free.
-PAR: par [e0, e1, ...] -> [v0, v1, ...] sequential branch order by default (deterministic
-        replay); --threaded native builds only: real pthreads + pthread_mutex_t, per-thread
-        fuel/mem merged at join; --threaded+--wasm/--trace/record/replay -> E095.
-        Branches must be disjoint (E151:
-        no write races read/write, no shared mutating cap op). Mutex[T, @lvl(N)] via Mutex(v),
-        .lock()/.unlock()/.get()/.set(v); acquiring L while holding >=L is E150 lock_order_inversion.
-MEMORY: default T = Perceus ARC (no 'a lifetimes). own T linear zero-RC. ~T second-class:
-        cannot be returned (E140), stored in heap fields/lists (E140), or used after move chain.
-        Passing own to ~ param borrows (no move); other reads of own move it (E141).
-TIERS: 0 rift check (types+effects+interval lattice, <15ms target) | 1 rift test (prop fuzz/shrink, verify)
-       2 rift check --prove (@verify -> SMT-LIB2 z3/bitwuzla if installed; @total needs dec variant, E220)
-ERRORS: E001-E099 lex/parse/stale-hash (E090 patch) | E100-E199 type/refine/own (E112 bounds, E140 escape, E168 old() misuse,
-        E150 lock-order, E151 par-disjointness, E167 await-shape)
-        E200-E299 effect/taint/contract (E201 effect, E210 secret) | E900-E999 runtime (E901 fuel,
-        E902 mem, E903 cap-denied, E904 io-fail, E905 mock-miss)
-PROVE: @verify (QF_LIA) / @verify(bv) (QF_BV exact 64-bit) via `rift check --prove`: ens/assert/index/overflow/divzero obligations checked individually (2s timeout); sat -> E230 with counterexample model, unknown -> E232. Lengths modelled with len__x vars (push +1, pop -1 guarded, xs.slice(lo,hi) clamped). old(e) in ens = pre-call snapshot (shallow copy); E168 outside ens. @total adds termination obligations (kind=termination, E221) + panic-freedom on the modelled subset.
-BUILD: rift build --release = -O3 + no fuel/depth metering (production profile; traps E901/E163 do not fire); Tier-2-proved @verify/@total fns additionally skip overflow/div checks in native code. Tail-recursive scalar fns become loops under --release/@total (TCO).
-FIX/MUTATE/TOOLS: `rift check --fix [--dry-run]` applies safe E201 effect-tag insertions + fmt then re-checks; `rift mutate <symbol> [target]` reports only surviving mutants; `rift tools --format=mcp|openai|anthropic|jsonschema` exports @tool fns. Shebang scripts: first line `#!/usr/bin/env rift run` is preserved by fmt and ignored by the lexer.
-CLI: rift init|check|run|build|test|sandbox|fmt|map|slice|patch|equiv|record|replay|mcp|spec|eval|migrate|import-py|import-ts|bindgen|tools|mutate|dev-mcp|daemon
-DEV-MCP: rift dev-mcp [target] exposes tools rift_map, rift_slice, rift_patch (verify-first: Tier-0 checked in memory, written only when clean, auto_fix applies safe E201 fixes first; NDJSON diagnostics otherwise), rift_tx (atomic multi-symbol: whole-program verify in memory, write-all-or-rollback), rift_equiv (differential fuzz + optional Tier-2 prove), rift_check (auto_fix), rift_test, rift_mutate over MCP stdio; `rift daemon <socket> [target]` serves the same handlers warm (~1ms/call).
-        --agent (or RIFT_AGENT=1): single-line NDJSON diagnostics with loc/sym/have/need/fix.
-        --fuel=N --mem=BYTES --sandbox --allow=fs:PATH / --allow=net:HOST --seed=N
-ENTRY: fn main() !IO: ...   run via `rift run main.rf`. Manifest rift.rf is valid RIFT (app:/target:/caps: as let-less key lines are roadmap; v0.1 uses rift.rf as a normal .rf file that is checked).
+FN:     [pub] fn name[T: Ord](params) -> Ret !Effects:  (req first; ens, `res`, `old(x)`)
+PARAMS: [~|own] name: Type  @secret name: Type (taint: no IO/Net/FS/Log sinks; redact(x) ok). No annotation = E120.
+EFFECTS: !FS !Net !IO !Log !Clock !Rand !Unsafe !Err !Proc — pure fn has no ! clause.
+        !Err(T): return Result[_,T] (else E202). Undeclared effect = E201 (+fix).
+FFI:    extern fn name(params) -> Ret !Unsafe (E201+fix mandatory; @sym renames; @secret=E210; --link-obj/--link; interp E904 unless mocked)
+        FFI types: i64/u64/i32/u32/f32/f64/bool/str(NUL-chk), ret-only str?, Ptr/Ptr? void*, void. FS.mock({...}) swaps handler O(1).
+VALUES: 1 1.5 "s" 'multi' true false None; [1,2]; {"k":v}; xs[i] (E112 unless req i<xs.len()); Item(..) positional
+CONTROL: if/else, for x in xs:, for i in 0..n, while, match subject: Variant -> expr | _ -> expr | Pattern: <block>
+         Patterns: literal, _, bind, Uppercase variant, None, Ok(v)/Err(e)/Some(x). Non-exhaustive E110; mismatch E111.
+ERROR/OPT: T?=None; expr? propagates None (fallible fail -> None); expr! unwraps (trap E150); Some(x).
+BUILTINS: print(x)!IO  fs.read/write/exists!FS  net.get/post!Net  http.get!Net  json.decode[T](s)/encode(x) pure
+        clock.now()!Clock  rand.int(lo,hi)/float()!Rand  env("K")!IO secret-tainted  log.info(x)!Log  len(x) redact(x) hash(x) FNV-1a
+        methods: xs.len()/push/filter(|v| ..)/map(|v| ..)/sum/iter/contains  s.split/join/upper/lower/strip
+        lambda |a| expr (by-value). test/prop "n": fuzz/shrink, req filters
+        verify "n": seeded exploration; par DFS interleavings -> shrunk schedule/trace:race.rlog
+ATTRS:  @tool (pub fn->MCP)  @verify Tier-2  @total(dec x): self-calls/whiles decrease x (counter->bound ok); E221
+        @equiv(ref): differential eq (Tier-1 fuzz shrunk cx; --prove Tier-2 Z3; E186/E187/E128)
+        @derive(Eq, Hash, Json, Cli) structs; Eq/Hash/Json enums (Cli on enum = E180) -> Type__eq/hash/to_json/from_json/to_cli/from_cli
+        inst eq/hash/to_json/to_cli; static from_json/from_cli; Cli `--field v`, None on bad
+        @derive(Sql) flat structs -> Type.create_sql() Type.insert_sql() row.to_sql_params()->[DbVal] Type.from_row(row)->Type? (std/db, §STD BATTERY)
+        @dep("std/http@1") single-file
+PRECEDENCE: or < and < range < ==/!= < cmp < + - < * / % & ^ < unary < postfix (? ! call index field)
+ASYNC:  async fn f(...) -> T: call -> Task[T] (not run); t.poll() -> T?; await t (var only, E167) drives t+deps to T.
+        await whole-stmt in async fn; needs effects (E201).
+PAR:    par [e0, ...] -> [v0, ...] sequential branch order (deterministic); --threaded native-only: pthreads+pthread_mutex_t,
+        fuel/mem merged at join; +--wasm/--trace/record/replay = E095. Branches disjoint (E151).
+        Mutex[T, @lvl(N)] via Mutex(v): .lock() .unlock() .get() .set(v); m.with_lock(|v| expr) -> R scoped lock+closure.
+        get/set WITHOUT lock held = E154 (Tier-0); lock held at fn exit = E154; acquiring L while holding >=L = E150 lock_order_inversion.
+MEMORY: default=Perceus ARC. own T linear zero-RC. ~T: not returnable/storable (E140), no use after move. own->~ param borrows; other reads move (E141).
+TIERS:  0 rift check (types+effects+intervals, <15ms) | 1 rift test (prop fuzz/shrink, verify)
+       2 rift check --prove (SMT z3/bitwuzla; @total dec E220)
+ERRORS: E001-E099 lex/parse/stale (E090 patch) | E100-E199 type/own (E112 bounds, E140 escape, E150 lock-order, E151 par, E154 held,
+        E167 await, E168 old(), E183 hole ???) | E200s effect/taint (E201, E202 !Err(T), E210 secret) | E900s runtime (E901 fuel,
+        E902 mem, E903 cap, E904 io, E905 mock)
+PROVE:  @verify (QF_LIA) / @verify(bv) (QF_BV) via `rift check --prove`: ens/assert/index/overflow/divzero obligations (2s each);
+        sat -> E230 + model, unknown -> E232. old(e) pre-call snapshot (ens only, E168). `inv <expr>` 1st in while body: inductive inv (base/step/exit) unlocking loop proofs. @total: termination E221.
+BUILD:  --release = -O3, no fuel/depth metering; proved @verify/@total skip overflow/div checks. tail-rec -> loops (TCO). --emit-c; --zipapp/--lib.
+FIX/MUTATE/TOOLS: `rift check --fix [--dry-run]` safe E201 inserts + fmt, re-checks. `rift mutate <symbol> [target]` surviving mutants
+        only. `rift tools --format=mcp|openai|anthropic|jsonschema`.
+CLI:    rift init|check|run|build|test|sandbox|fmt|map|slice|patch|refactor|equiv|record|replay|mcp|spec|eval|migrate|import-py|import-ts|bindgen|tools|mutate|dev-mcp|daemon
+        check auto-daemonizes (RIFT_NO_DAEMON=1 off). run/test --blame: causal slice (16 evts);
+        --lock-spec (RIFT_LOCK_SPEC=1) blocks contract-weakening edits (E092). ENTRY: fn main() !IO: ...
+DEV-MCP: rift dev-mcp [target]: rift_map rift_slice rift_patch (verify-first; auto_fix=safe E201) rift_tx (atomic multi-symbol:
+        verify-in-memory, write-all-or-rollback) rift_equiv rift_check (auto_fix) rift_test rift_mutate rift_refactor (§REFACTOR).
+        `rift daemon <sock> [target]` warm (~1ms). --agent: NDJSON loc/sym/have/need/fix. --fuel=N --mem=B --sandbox --allow=fs:P|net:H|proc[:bin,...] --seed=N
+
+STD BATTERY (v0.5+, Rust only; failures = fallible traps -> !Err(T)):
+  regex.is_match(pat, subj) -> bool; regex.find(pat, subj) -> Match?; regex.find_all(pat, subj) -> [Match];
+  regex.replace(pat, subj, repl) -> str (pattern-first; $0-$9=groups, $$=lit; PikeVM ReDoS-safe; bad pattern E152)
+  Match { text: str, start: u64, end: u64, groups: [str] } (byte offsets; groups[0]=whole)
+  proc.run(cmd, args) !Proc -> ProcOut{code:i64,stdout:str,stderr:str} (execvp, no shell; --allow proc[:bin,...] else E903; spawn fail E904; nonzero exit=value)
+  db.open(path) !FS -> i64; db.exec(h, sql, params) !FS -> u64 (rows changed); db.query(h, sql, params) !FS -> [[DbVal]]; db.close(h) !FS
+  enum DbVal: Null | Int(i64) | Float(f64) | Text(str) (payload enum; sqlite3 at build, no wasi/db)
+  Mocks: with Proc.mock({ "git status": ProcOut(...) })... / DB.mock({ "SELECT ...": [[Int(1)]], "INSERT ...": 1 })... (key = cmdline/SQL text; miss E905)
+  !Proc new (E201 undeclared). @secret into db params = E210 (redact first).
+REFACTOR (v0.5+, Rust only): `rift refactor rename|add-param|change-ret <sym> <args> [target] [--dry-run] [--no-verify] [--position start|end]` (rename:name; add-param:'name: Type'+default; change-ret:new-type).
+  dev-mcp rift_refactor {symbol, op=rename|add_param|change_ret, new_name, param, default, position, new_ret, verify_mode, dry_run, ...}.
+  rename: decl+same-module+qualified mod::name+bare refs (3rd-module only if uniquely defined).
+  add_param: decl + default spliced at EVERY call site. change_ret: decl return type only (body rets yours; verify flags mismatches).
+  Whole program verified pre-write; failure rolls back byte-exact. Returns {ok, renamed|param_added|ret_changed, to, op}.

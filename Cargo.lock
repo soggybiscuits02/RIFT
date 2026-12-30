@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "rift-cgen"
-version = "0.4.0"
+version = "0.5.1"
 dependencies = [
  "rift-core",
  "rift-interp",
@@ -13,7 +13,7 @@ dependencies = [
 
 [[package]]
 name = "rift-cli"
-version = "0.4.0"
+version = "0.5.1"
 dependencies = [
  "rift-cgen",
  "rift-core",
@@ -24,11 +24,11 @@ dependencies = [
 
 [[package]]
 name = "rift-core"
-version = "0.4.0"
+version = "0.5.1"
 
 [[package]]
 name = "rift-interp"
-version = "0.4.0"
+version = "0.5.1"
 dependencies = [
  "rift-core",
  "rift-rir",
@@ -36,14 +36,14 @@ dependencies = [
 
 [[package]]
 name = "rift-rir"
-version = "0.4.0"
+version = "0.5.1"
 dependencies = [
  "rift-core",
 ]
 
 [[package]]
 name = "riftd"
-version = "0.4.0"
+version = "0.5.1"
 dependencies = [
  "rift-core",
  "rift-interp",

@@ -6,9 +6,13 @@ tiered verification, and a single-binary toolchain (`rift`).
 
 This document is the normative v0.4 spec for the implementations in
 `src/rift/` (Python reference) and `crates/` (Rust port) — both
-byte-identical on every surface (see RUST_PORT.md). Where the
+byte-identical on every shared surface (see RUST_PORT.md). Where the
 implementation is a deliberate subset, it says so under
-*limitations* (§10).
+*limitations* (§10). **v0.5** (Rust binary `0.5.0`; the Python engine
+stays frozen at v0.4) adds Rust-only surfaces — the
+`std/{proc,regex,db}` battery, the `!Proc` effect, whole-program
+rename refactor, and a tenth dev-mcp tool — specified in §11.
+Byte-identity continues to hold everywhere both engines exist.
 
 ## 1. Lexical structure
 
@@ -111,11 +115,12 @@ aliases, and function types `fn(T1, T2) -> R` (empty params `fn() -> R`).
   matching `E`) unwraps an `Ok` payload, returns an `Err` unchanged,
   and converts a fallible trap raised inside `e` into a synthetic
   `Err({code, msg})` value; `?` on a `Result` is `E185` (use `try`).
-- **Derives**: `@derive(Eq, Hash, Json, Cli)` on a struct type
+- **Derives**: `@derive(Eq, Hash, Json, Cli[, Sql])` on a struct type
   (and `Eq`, `Hash`, `Json` on a payload-less enum) lowers
   (AST-to-AST, in `prepare_program`) to generated functions
   `Type__eq` / `Type__hash` / `Type__to_json` / `Type__from_json` /
-  `Type__to_cli` / `Type__from_cli`, callable directly or via methods
+  `Type__to_cli` / `Type__from_cli` / `Type__create_sql` /
+  `Type__insert_sql` / `Type__to_sql_params` / `Type__from_row`, callable directly or via methods
   (`a.eq(b)`, `a.hash()`, `a.to_json()`, `a.to_cli()`) and static
   constructors (`Type.from_json(s)`, `Type.from_cli(args)`).
   `Eq` is fieldwise structural equality (name equality on enums);
@@ -127,8 +132,15 @@ aliases, and function types `fn(T1, T2) -> R` (empty params `fn() -> R`).
   pairs in declaration order and parses them back in any order
   (each field required exactly once; `None` on unknown/missing
   flags or bad values; scalar fields are raw tokens, list/struct/
-  opt fields are JSON tokens, `None` shows as `null`). Unknown
-  traits (e.g. `Sql`), non-struct/enum targets, `Cli` on an enum,
+  opt fields are JSON tokens, `None` shows as `null`). `Sql`
+  (Rust binary only) on flat scalar structs (int/float/bool/str
+  fields, each optionally `?`) generates `Type.create_sql()` /
+  `Type.insert_sql()` (parameterized) / `a.to_sql_params() ->
+  [DbVal]` / `Type.from_row(row) -> Type?` over `std/db` (table =
+  snake_cased type name; columns = fields, all nullable; `u64`
+  values above `i64::MAX` wrap at the db boundary). Unknown
+  traits, non-struct/enum targets, `Cli`/`Sql` on an enum, `Sql`
+  on non-scalar fields,
   hand-written collisions
   with generated names, and calling a derive that was not declared
   are `E180`/`E103` diagnostics, never silent no-ops.
@@ -141,8 +153,13 @@ aliases, and function types `fn(T1, T2) -> R` (empty params `fn() -> R`).
   branches may not both perform the same mutating capability.
   Read-only sharing and independent `own` moves are allowed.
   `Mutex[T, @lvl(N)]` (constructed `Mutex(v)`, methods `lock()` /
-  `unlock()` / `get()` / `set(v)`) makes shared mutation legal when
-  access is lock-guarded. Locks form a static acquisition stack:
+  `unlock()` / `get()` / `set(v)`, plus the scoped
+  `m.with_lock(|v| expr) -> R`) makes shared mutation legal when
+  access is lock-guarded. Calling `get`/`set` on a mutex variable
+  whose lock is not held (plain-variable receivers; field/computed
+  receivers are untracked), and leaving a lock held at fn exit,
+  are Tier-0 `E154` diagnostics in the Rust binary (the frozen
+  Python checker accepts unheld access). Locks form a static acquisition stack:
   acquiring level `L` while holding max `M >= L` is
   `E150 lock_order_inversion` (fix: acquire in ascending `@lvl`
   order), as is an unlock that does not match the stack top.
@@ -189,7 +206,8 @@ Reading an `own` binding moves it; a second read is `E141`. Passing an
 ## 5. Effects, capabilities, taint
 
 Every side effect is a declared capability on the signature:
-`!FS !Net !IO !Log !Clock !Rand !Unsafe !Err`. Pure functions have no
+`!FS !Net !IO !Log !Clock !Rand !Unsafe !Err !Proc` (`!Proc` is
+v0.5, Rust binary only — it gates `proc.run`, §11). Pure functions have no
 `!` clause. Calling a function whose effects are not declared (and not
 currently satisfied by a `with …mock` scope) is `E201`, with an agent
 fix that inserts the missing effect. `!Err` may pin the error
@@ -274,8 +292,15 @@ division-by-zero becomes an individual obligation under a 2s solver
 timeout: `unsat` proves it, `sat` yields `E230` with the filtered
 counterexample model (params and `<param>_len`), `unknown` yields
 `E232` — never a silent pass. Constructs outside the modelled subset
-(loop bodies, struct fields) count as `unsupported` and downgrade
-the fn status instead of being dropped. User calls are handled by
+(loop bodies without an `inv`, struct fields) count as `unsupported`
+and downgrade the fn status instead of being dropped. A `while`
+whose first body statement is `inv <expr>` (Rust binary only)
+is modelled Hoare-style: base (entry) and step (preservation)
+by one iteration become `invariant` obligations, and
+`inv and not-cond` over final-state terms joins the continuation
+path — body asserts (e.g. index bounds) and post-loop obligations
+over non-loop-assigned vars can then use it, while loop-assigned
+vars are poisoned after the loop as usual. User calls are handled by
 compositional opaque summaries: the callee's `req` clauses become
 caller obligations (proved before its `ens` is assumed), the result
 is a fresh variable constrained by the return-type invariants
@@ -322,7 +347,8 @@ bindings; prop failures carry the shrunk minimal counterexample.
 
 One binary: `rift init|check|run|sandbox|record|replay|test|equiv|
 build|fmt|map|impact|slice|patch|tools|mutate|bindgen|mcp|dev-mcp|
-daemon|spec|eval|migrate|import-py|import-ts` (25 subcommands).
+daemon|spec|eval|migrate|import-py|import-ts` (25 subcommands; the
+v0.5 Rust binary adds `refactor` — 26).
 
 Two entry points ship with identical agent/human rendering:
 `python3 -m rift` (the full surface) and the single static native
@@ -369,11 +395,14 @@ the threaded/wasm/trace mode conflicts).
   unproved release code keeps every arithmetic trap. `--link-obj`/
   `--link` wire native objects/libraries into `extern fn` calls
   (native only). Native compilation goes through the
-  content-addressed object cache shared by both engines: the
-  generated C compiles once per unique body to
-  `~/.rift/cache/native/<blake2b>.o` (`RIFT_CACHE_DIR` overrides the
-  base; `RIFT_NO_NATIVE_CACHE=1` disables) and later builds — across
-  projects and engines — only link.
+  content-addressed object cache: the generated C compiles once
+  per unique body to `~/.rift/cache/native/<blake2b>.o`
+  (`RIFT_CACHE_DIR` overrides the base; `RIFT_NO_NATIVE_CACHE=1`
+  disables) and later builds across projects only link. The Rust
+  key additionally mixes a codegen epoch (`CGEN_EPOCH`, bumped when
+  compile/link assumptions change), so an upgraded binary can
+  never reuse a stale object; the frozen Python key has no epoch
+  (one recompile per body when crossing engines).
 - `tools [--format=mcp|openai|anthropic|jsonschema]` — export `@tool`
   fns as MCP tools or OpenAI/Anthropic tool schemas.
 - `mutate [symbol] [target] [--max-mutants=N]` — AST mutation testing:
@@ -386,6 +415,12 @@ the threaded/wasm/trace mode conflicts).
   [--expect-hash=H] [--from FILE|-] [--verify]` — symbol replacement,
   `E090` guard; `--verify` Tier-0-checks the patched program before
   writing (NDJSON diagnosis + exit 1, file untouched, on error).
+- `refactor rename <sym> <new-name> [target] [--dry-run]
+  [--no-verify]` — v0.5, Rust binary only: whole-program symbol
+  rename (decl + same-module refs + qualified refs + bare refs in
+  modules without their own same-named symbol), Tier-0 re-checked
+  from disk before keeping the rewrite; originals restored on any
+  diagnostic (§11).
 - `mcp [--schema]` — `@tool` pub functions as MCP tools over stdio.
 - `dev-mcp [target]` — MCP server exposing the coding loop itself:
   `rift_map` (scoped: `level="modules"` one count line per module,
@@ -395,7 +430,11 @@ the threaded/wasm/trace mode conflicts).
   `verify_mode="test"|"prove"` folds test/SMT verification into the
   patch call; `include_slice` attaches the symbol slice to failures),
   `rift_tx` (atomic multi-symbol transaction: every patch applied in memory, the WHOLE program Tier-0 checked together so signature changes + caller updates land or fail as one, files written only when verification passes — on any failure nothing is written and the store rolls back (`rolled_back:true`); `verify_mode="test"` runs the suites in memory before writing, `"prove"` Tier-2-checks patched symbols, `lock_spec` refuses locked-header changes with `E092`), `rift_equiv` (differential equivalence of two fns: Tier-1 fuzz plus optional Tier-2 `prove`; shrunk counterexamples with old/new outcomes), `rift_check`, `rift_test`, `rift_impact` (reverse call graph:
-  direct/transitive dependents + affected tests). Any MCP-capable
+  direct/transitive dependents + affected tests), and v0.5's
+  `rift_refactor` (Rust binary only: verified rename / add_param /
+  change_ret across the whole program with `rift_tx`-style
+  whole-program verification and rollback; `verify_mode`/`dry_run`
+  as in §11). Any MCP-capable
   agent harness gets map/slice context budgeting and verified edits
   without shelling out. `rift map`/`rift impact` CLI mirror the tools.
 - `daemon <socket> [target]` — the same handlers served by a
@@ -486,12 +525,14 @@ backend and asserts byte-identical stdout and trap lines.
    `map`/`filter` callbacks, and `Mutex.with_lock`).
    Cranelift/LLVM remain roadmap for the Rust port.
 2. **Tier-2 SMT** covers the modelled subset above plus opaque
-   callee summaries (§6); full functional translation (loops with
-   invariants, deeper interprocedural summaries, array contents
-   beyond lengths) is roadmap.
+   callee summaries (§6); full functional translation (deeper
+   interprocedural summaries, array contents beyond lengths) is
+   roadmap — loops are modelled only with an explicit `inv`
+   invariant (Rust binary).
 3. `@derive(...)` supports `Eq`, `Hash`, `Json`, `Cli` on struct
-   types and `Eq`, `Hash`, `Json` on enums (see §3). `Sql` and
-   other traits, `Cli` on enums, and `@derive` on aliases are
+   types and `Eq`, `Hash`, `Json` on enums (see §3); `Sql` (Rust
+   binary) is supported on flat scalar structs only. Other
+   traits, `Cli`/`Sql` on enums, and `@derive` on aliases are
    rejected with `E180`.
 4. `par`/`Mutex` and stackless `async`/`await` are lowered (see §3);
    native execution is sequential-branch-order and tasks are driven
@@ -507,7 +548,93 @@ backend and asserts byte-identical stdout and trap lines.
    produces a self-contained interpreter executable (Python runtime
    bundled by the zipapp format) for instant distribution.
 8. **Equivalence checking** (`@equiv`, `rift equiv`, `rift_equiv`): Tier-1 fuzz is bounded (`--iterations`, default 200), so `equivalent` is strong evidence, not a proof — only `tier2="proved"` is a proof. Tier-2 covers the same modelled symexec subset as `@verify`: calls between the two fns, division, and other unmodelled constructs yield `unsupported` (with `--prove`, the verdict then falls back to fuzz). A Tier-2 `refuted` counterexample is believed only after it reproduces under the interpreter with both fns' `req`s satisfied.
-9. **Capability stdlib batteries** (`regex`, `proc`, `db`) are
-   roadmap: today `env`/`fs`/`net`/`http`/`clock`/`rand` exist as
-   effect-tagged builtins, and native libraries are reached via
-   `extern fn` + `rift build --link` (e.g. sqlite3).
+9. **Capability stdlib batteries** (`regex`, `proc`, `db`): shipped
+   in the v0.5 Rust binary (§11). The Python reference stays at the
+   v0.4 subset — `env`/`fs`/`net`/`http`/`clock`/`rand` as
+   effect-tagged builtins — and calls the battery `E104` unknown;
+   native libraries remain reachable via `extern fn` +
+   `rift build --link`. `std/db` is native-only (no WASI module;
+   `--wasm` builds using it fail `E300`).
+
+## 11. v0.5 addendum (Rust binary only)
+
+The Rust binary is `0.5.1`; `src/rift/` (Python) is frozen at v0.4
+and `CACHE_VERSION` stays `rir-v12` on both engines (the v0.4 RIR
+is a strict subset; battery programs emit feature-gated C sections
+and battery-free programs' C stays byte-identical to the Python
+emitter — except programs engaging the unboxed-list scalar path
+below). Everything in §§1–10 applies unchanged except:
+
+- **`std/regex`** (pure; no effects): `is_match(pat, subj) -> bool`,
+  `find(pat, subj) -> Match?`, `find_all(pat, subj) -> [Match]`,
+  `replace(pat, subj, repl) -> str` — pattern-first argument order.
+  `Match { text: str, start: u64, end: u64, groups: [str] }` with
+  byte offsets and `groups[0]` = whole match (then captures;
+  non-participating = `""`). Replacement expands `$0`–`$9` and `$$`.
+  Engine is a PikeVM (leftmost-first, linear-time, ReDoS-safe);
+  `.` excludes `\n`. A bad pattern is a fallible `E152` trap
+  (convertible to a value inside `!Err(T)` functions).
+- **`std/proc`**: `run(cmd, args) !Proc -> ProcOut { code: i64,
+  stdout: str, stderr: str }`. Direct `execvp` — never a shell,
+  stdin is null. Real execution requires a grant:
+  `--allow proc` (any binary) or `--allow proc:git,ls` (allowlist
+  matched on the command as given or its basename); ungranted is a
+  fallible `E903`, spawn failure a fallible `E904`; a non-zero exit
+  code is data, not a trap. Native binaries bake the grant at
+  build time (`rift build --allow proc:...`); no grant = deny.
+  `with Proc.mock({ "<joined cmdline>": ProcOut(...) })...`
+  intercepts first (miss = `E905`).
+- **`std/db`** (system SQLite via build-time link probe; never
+  dlopen): `open(path) !FS -> i64`, `exec(h, sql, params) !FS ->
+  u64` (rows changed), `query(h, sql, params) !FS -> [[DbVal]]`,
+  `close(h) !FS -> ()`. `DbVal` is a payload enum — `Null |
+  Int(i64) | Float(f64) | Text(str)` — constructed `Int(5)` and
+  matched `Int(n)` (the first user-visible payload enum; user
+  enums remain payload-less, `E111`). Parameters bind by value
+  only (no SQL interpolation); `:memory:` paths bypass the fs
+  sandbox. DB failures are fallible `E904`; `@secret` params are
+  `E210` at `db.exec`/`db.query` unless `redact(...)`ed.
+  `with DB.mock({ sql: rows-or-count })...` keyed by SQL text.
+  `rift build` auto-appends `-lsqlite3` when `db.*` is used
+  (versioned-soname hosts retry `-l:libsqlite3.so.0`).
+- **Refactors**: `rift refactor rename <sym> <new-name> [target]`
+  plus `add-param <sym> '<name: Type>' <default-expr> [target]
+  [--position start|end]` (splices the new parameter into the
+  declaration and the default expression at every recognized call
+  site in one transaction) and `change-ret <sym> <new-ret-type>
+  [target]` (rewrites the declared return type only; body `ret`s
+  are the caller's to fix and verification reports mismatches),
+  all taking `[--dry-run] [--no-verify]`; and the dev-mcp tool
+  `rift_refactor {symbol, op=rename|add_param|change_ret,
+  new_name, param, default, position, new_ret, verify_mode,
+  dry_run, lock_spec, filter, target}` (the Rust binary's tenth tool; the
+  Python dev-mcp keeps nine). Scope: the declaration, same-module
+  bare references, qualified `mod::name` references anywhere, and
+  bare references in modules that do not define their own
+  same-named symbol — third-module bare refs only when the name is
+  defined in exactly one module (else short-name resolution is
+  ambiguous and they are left alone). Field accesses (`.name`)
+  are never rewritten. The dev-mcp tool verifies the whole program
+  in memory first (`check` default; `test`/`prove` like
+  `rift_tx`; `dry_run` plans + verifies without writing) and rolls
+  back writing nothing on failure; the CLI writes then re-checks
+  from disk and restores originals on any diagnostic.
+- **Unboxed `~[T]` native codegen** (Rust cgen only; behavior
+  identical on every backend): when a scalar-path function (the
+  scalar fast path: scalar params/return) takes `~[T]` params or
+  declares `[i64|u64|f64|u8]` / `~[i64|u64|f64|u8]` locals, native
+  code lowers the list to a flat `(elems, len, cap)` C array
+  instead of boxed `Val`s — `indexget`/`indexset`/`len`/`push`/
+  `slice`/`range`/for-iteration become raw pointer ops, so
+  1M-element loops run at hand-written-C speed (`bench/vec_ul_sum.rf`:
+  native 4.4 ms vs 531 ms boxed; `bench/RESULTS.md`). The `Val*`
+  adapter converts at the boundary and copies back mutations
+  (push/indexset) a callee makes to `~[T]` params, preserving
+  caller-visible mutation semantics (two aliased mutable params
+  to one call: last copy-back wins — pathological, documented).
+  Limits: heap `[T]` params stay boxed; list concatenation, `u8`
+  arithmetic, `len` returned as `u64`, closures/captures, and
+  non-scalar elements stay on the boxed path; `req`/`ens` fns
+  never take the scalar path (pre-existing). Feature-gated UL
+  runtime section; `CGEN_EPOCH` bumped `cg1` -> `cg2`.
+  Interpreter semantics unchanged.

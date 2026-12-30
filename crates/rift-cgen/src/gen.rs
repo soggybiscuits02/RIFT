@@ -16,15 +16,42 @@ impl<'a> CGen<'a> {
     pub fn struct_tables(&self) -> String {
         let mut lines: Vec<String> = Vec::new();
         let mut descs: Vec<(String, String, usize)> = Vec::new();
-        let mut names: Vec<&String> = self.prog.struct_fields.iter().map(|(n, _)| n).collect();
+        let mut names: Vec<String> =
+            self.prog.struct_fields.iter().map(|(n, _)| n.clone()).collect();
+        // v0.5: battery struct descriptors only when the battery
+        // is used, so battery-free programs emit identical C.
+        let want: &[&str] = match (self.uses_proc, self.uses_regex) {
+            (true, true) => &["ProcOut", "Match"],
+            (true, false) => &["ProcOut"],
+            (false, true) => &["Match"],
+            (false, false) => &[],
+        };
+        for w in want {
+            if !names.iter().any(|n| n == w)
+                && self
+                    .prog
+                    .builtin_structs
+                    .iter()
+                    .any(|(n, _)| n == w)
+            {
+                names.push(w.to_string());
+            }
+        }
         names.sort();
-        for name in names {
+        for name in &names {
             let fields = self
                 .prog
                 .struct_fields
                 .iter()
                 .find(|(n, _)| n == name)
                 .map(|(_, f)| f)
+                .or_else(|| {
+                    self.prog
+                        .builtin_structs
+                        .iter()
+                        .find(|(n, _)| n == name)
+                        .map(|(_, f)| f)
+                })
                 .unwrap();
             let fname = format!("desc_{}", sanitize(name));
             lines.push(format!("static const FieldDesc {}[] = {{", fname));
@@ -47,6 +74,23 @@ impl<'a> CGen<'a> {
         lines.join("\n")
     }
 
+    /// Baked `!Proc` grant emitted ahead of the proc C section:
+    /// mode 0 = deny (E903), 1 = allow any, 2 = allowlist.
+    fn proc_prelude(&self) -> String {
+        let (mode, list): (i32, Vec<String>) = match &self.proc_allow {
+            None => (0, Vec::new()),
+            Some(l) if l.is_empty() => (1, Vec::new()),
+            Some(l) => (2, l.clone()),
+        };
+        let items: Vec<String> = list.iter().map(|b| format!("{},", c_str(b))).collect();
+        format!(
+            "\nstatic const int rift_proc_mode = {};\nstatic const char *const rift_proc_allow[] = {{{}NULL}};\nstatic const char *const rift_proc_allow_str = {};\n",
+            mode,
+            items.concat(),
+            c_str(&list.join(","))
+        )
+    }
+
     pub fn generate(&mut self, entry_qname: &str) -> Result<String, CodegenError> {
         if self.fn_get(entry_qname).is_none() {
             return Err(CodegenError(format!(
@@ -59,8 +103,26 @@ impl<'a> CGen<'a> {
         } else {
             RUNTIME_C.replace(THREAD_GLOBALS, PLAIN_GLOBALS)
         };
-        let mut out: Vec<String> = vec![runtime, self.structs_c.clone()];
+        let mut out: Vec<String> = vec![runtime];
+        // Scalar analysis first: it also decides the unboxed-list
+        // runtime gate below.
         self.compute_scalar();
+        // v0.5 battery C sections (feature-gated; absent for
+        // battery-free programs, keeping v0.4 C byte-identical).
+        if self.uses_proc {
+            out.push(self.proc_prelude());
+            out.push(crate::runtime::RUNTIME_PROC_C.to_string());
+        }
+        if self.uses_regex {
+            out.push(crate::runtime::RUNTIME_REGEX_C.to_string());
+        }
+        if self.uses_db {
+            out.push(crate::runtime::RUNTIME_DB_C.to_string());
+        }
+        if self.uses_ul {
+            out.push(crate::runtime::RUNTIME_UL_C.to_string());
+        }
+        out.push(self.structs_c.clone());
         let caps_map: HashMap<String, Vec<String>> = {
             let mut caps: HashMap<String, Vec<String>> = HashMap::new();
             for (_q, fn_) in self.fns.iter() {

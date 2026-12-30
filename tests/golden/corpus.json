@@ -18023,10 +18023,10 @@
             "kind": "var",
             "params": [],
             "span": [
-             73,
-             74,
+             81,
+             82,
              4,
-             3
+             11
             ],
             "value": "m"
            },
@@ -18037,12 +18037,12 @@
            "kind": "field",
            "params": [],
            "span": [
-            73,
-            74,
+            81,
+            82,
             4,
-            3
+            11
            ],
-           "value": "unlock"
+           "value": "get"
           },
           "args": [],
           "b": null,
@@ -18051,21 +18051,21 @@
           "kind": "call",
           "params": [],
           "span": [
-           73,
-           74,
+           81,
+           82,
            4,
-           3
+           11
           ],
           "value": null
          },
-         "kind": "expr",
+         "kind": "let",
          "mock_eff": "",
          "mut": false,
-         "name": "",
+         "name": "v",
          "own": "",
          "span": [
           73,
-          74,
+          76,
           4,
           3
          ],
@@ -18089,10 +18089,10 @@
             "kind": "var",
             "params": [],
             "span": [
-             90,
              91,
+             92,
              5,
-             7
+             3
             ],
             "value": "m"
            },
@@ -18103,12 +18103,12 @@
            "kind": "field",
            "params": [],
            "span": [
-            90,
             91,
+            92,
             5,
-            7
+            3
            ],
-           "value": "get"
+           "value": "unlock"
           },
           "args": [],
           "b": null,
@@ -18117,12 +18117,48 @@
           "kind": "call",
           "params": [],
           "span": [
-           90,
            91,
+           92,
            5,
-           7
+           3
           ],
           "value": null
+         },
+         "kind": "expr",
+         "mock_eff": "",
+         "mut": false,
+         "name": "",
+         "own": "",
+         "span": [
+          91,
+          92,
+          5,
+          3
+         ],
+         "target": null,
+         "then": [],
+         "ty": null,
+         "var": ""
+        },
+        {
+         "cases": [],
+         "cond": null,
+         "els": [],
+         "expr": {
+          "a": null,
+          "args": [],
+          "b": null,
+          "body": null,
+          "items": [],
+          "kind": "var",
+          "params": [],
+          "span": [
+           108,
+           109,
+           6,
+           7
+          ],
+          "value": "v"
          },
          "kind": "ret",
          "mock_eff": "",
@@ -18130,9 +18166,9 @@
          "name": "",
          "own": "",
          "span": [
-          86,
-          89,
-          5,
+          104,
+          107,
+          6,
           3
          ],
          "target": null,
@@ -18236,9 +18272,9 @@
            "kind": "var",
            "params": [],
            "span": [
-            145,
-            150,
-            8,
+            157,
+            162,
+            9,
             32
            ],
            "value": "Mutex"
@@ -18256,9 +18292,9 @@
             "kind": "int",
             "params": [],
             "span": [
-             151,
-             152,
-             8,
+             163,
+             164,
+             9,
              38
             ],
             "value": 0
@@ -18267,9 +18303,9 @@
           "kind": "call",
           "params": [],
           "span": [
-           145,
-           150,
-           8,
+           157,
+           162,
+           9,
            32
           ],
           "value": null
@@ -18280,9 +18316,9 @@
          "name": "m",
          "own": "",
          "span": [
-          116,
-          119,
-          8,
+          128,
+          131,
+          9,
           3
          ],
          "target": null,
@@ -18296,9 +18332,9 @@
             "opt": false,
             "own": "",
             "span": [
-             129,
-             132,
-             8,
+             141,
+             144,
+             9,
              16
             ]
            },
@@ -18313,9 +18349,9 @@
           "opt": false,
           "own": "",
           "span": [
-           123,
-           128,
-           8,
+           135,
+           140,
+           9,
            10
           ]
          },
@@ -18341,9 +18377,9 @@
              "kind": "var",
              "params": [],
              "span": [
-              170,
-              173,
-              9,
+              182,
+              185,
+              10,
               17
              ],
              "value": "inc"
@@ -18361,9 +18397,9 @@
               "kind": "var",
               "params": [],
               "span": [
-               174,
-               175,
-               9,
+               186,
+               187,
+               10,
                21
               ],
               "value": "m"
@@ -18372,9 +18408,9 @@
             "kind": "call",
             "params": [],
             "span": [
-             170,
-             173,
-             9,
+             182,
+             185,
+             10,
              17
             ],
             "value": null
@@ -18389,9 +18425,9 @@
              "kind": "var",
              "params": [],
              "span": [
-              178,
-              181,
-              9,
+              190,
+              193,
+              10,
               25
              ],
              "value": "inc"
@@ -18409,9 +18445,9 @@
               "kind": "var",
               "params": [],
               "span": [
-               182,
-               183,
-               9,
+               194,
+               195,
+               10,
                29
               ],
               "value": "m"
@@ -18420,9 +18456,9 @@
             "kind": "call",
             "params": [],
             "span": [
-             178,
-             181,
-             9,
+             190,
+             193,
+             10,
              25
             ],
             "value": null
@@ -18431,9 +18467,9 @@
           "kind": "par",
           "params": [],
           "span": [
-           165,
-           168,
-           9,
+           177,
+           180,
+           10,
            12
           ],
           "value": null
@@ -18444,76 +18480,8 @@
          "name": "rs",
          "own": "",
          "span": [
-          156,
-          159,
-          9,
-          3
-         ],
-         "target": null,
-         "then": [],
-         "ty": null,
-         "var": ""
-        },
-        {
-         "cases": [],
-         "cond": null,
-         "els": [],
-         "expr": {
-          "a": {
-           "a": null,
-           "args": [],
-           "b": null,
-           "body": null,
-           "items": [],
-           "kind": "var",
-           "params": [],
-           "span": [
-            188,
-            193,
-            10,
-            3
-           ],
-           "value": "print"
-          },
-          "args": [],
-          "b": null,
-          "body": null,
-          "items": [
-           {
-            "a": null,
-            "args": [],
-            "b": null,
-            "body": null,
-            "items": [],
-            "kind": "var",
-            "params": [],
-            "span": [
-             194,
-             196,
-             10,
-             9
-            ],
-            "value": "rs"
-           }
-          ],
-          "kind": "call",
-          "params": [],
-          "span": [
-           188,
-           193,
-           10,
-           3
-          ],
-          "value": null
-         },
-         "kind": "expr",
-         "mock_eff": "",
-         "mut": false,
-         "name": "",
-         "own": "",
-         "span": [
-          188,
-          193,
+          168,
+          171,
           10,
           3
          ],
@@ -18548,50 +18516,20 @@
           "body": null,
           "items": [
            {
-            "a": {
-             "a": {
-              "a": null,
-              "args": [],
-              "b": null,
-              "body": null,
-              "items": [],
-              "kind": "var",
-              "params": [],
-              "span": [
-               206,
-               207,
-               11,
-               9
-              ],
-              "value": "m"
-             },
-             "args": [],
-             "b": null,
-             "body": null,
-             "items": [],
-             "kind": "field",
-             "params": [],
-             "span": [
-              206,
-              207,
-              11,
-              9
-             ],
-             "value": "get"
-            },
+            "a": null,
             "args": [],
             "b": null,
             "body": null,
             "items": [],
-            "kind": "call",
+            "kind": "var",
             "params": [],
             "span": [
              206,
-             207,
+             208,
              11,
              9
             ],
-            "value": null
+            "value": "rs"
            }
           ],
           "kind": "call",
@@ -18619,9 +18557,153 @@
          "then": [],
          "ty": null,
          "var": ""
+        },
+        {
+         "cases": [],
+         "cond": null,
+         "els": [],
+         "expr": {
+          "a": {
+           "a": null,
+           "args": [],
+           "b": null,
+           "body": null,
+           "items": [],
+           "kind": "var",
+           "params": [],
+           "span": [
+            212,
+            217,
+            12,
+            3
+           ],
+           "value": "print"
+          },
+          "args": [],
+          "b": null,
+          "body": null,
+          "items": [
+           {
+            "a": {
+             "a": {
+              "a": null,
+              "args": [],
+              "b": null,
+              "body": null,
+              "items": [],
+              "kind": "var",
+              "params": [],
+              "span": [
+               218,
+               219,
+               12,
+               9
+              ],
+              "value": "m"
+             },
+             "args": [],
+             "b": null,
+             "body": null,
+             "items": [],
+             "kind": "field",
+             "params": [],
+             "span": [
+              218,
+              219,
+              12,
+              9
+             ],
+             "value": "with_lock"
+            },
+            "args": [],
+            "b": null,
+            "body": null,
+            "items": [
+             {
+              "a": null,
+              "args": [],
+              "b": null,
+              "body": {
+               "a": null,
+               "args": [],
+               "b": null,
+               "body": null,
+               "items": [],
+               "kind": "var",
+               "params": [],
+               "span": [
+                234,
+                235,
+                12,
+                25
+               ],
+               "value": "v"
+              },
+              "items": [],
+              "kind": "lambda",
+              "params": [
+               {
+                "attrs": [],
+                "kind": "Param",
+                "name": "v",
+                "own": "",
+                "span": [
+                 231,
+                 232,
+                 12,
+                 22
+                ],
+                "ty": null
+               }
+              ],
+              "span": [
+               230,
+               231,
+               12,
+               21
+              ],
+              "value": null
+             }
+            ],
+            "kind": "call",
+            "params": [],
+            "span": [
+             218,
+             219,
+             12,
+             9
+            ],
+            "value": null
+           }
+          ],
+          "kind": "call",
+          "params": [],
+          "span": [
+           212,
+           217,
+           12,
+           3
+          ],
+          "value": null
+         },
+         "kind": "expr",
+         "mock_eff": "",
+         "mut": false,
+         "name": "",
+         "own": "",
+         "span": [
+          212,
+          217,
+          12,
+          3
+         ],
+         "target": null,
+         "then": [],
+         "ty": null,
+         "var": ""
         }
        ],
-       "effect_span_end": 112,
+       "effect_span_end": 124,
        "effects": [
         "IO"
        ],
@@ -18637,9 +18719,9 @@
        "reqs": [],
        "ret": null,
        "span": [
-        99,
-        101,
-        7,
+        111,
+        113,
+        8,
         1
        ],
        "title": ""
@@ -18661,9 +18743,9 @@
            "kind": "var",
            "params": [],
            "span": [
-            315,
-            320,
-            14,
+            338,
+            343,
+            15,
             32
            ],
            "value": "Mutex"
@@ -18681,9 +18763,9 @@
             "kind": "int",
             "params": [],
             "span": [
-             321,
-             322,
-             14,
+             344,
+             345,
+             15,
              38
             ],
             "value": 0
@@ -18692,9 +18774,9 @@
           "kind": "call",
           "params": [],
           "span": [
-           315,
-           320,
-           14,
+           338,
+           343,
+           15,
            32
           ],
           "value": null
@@ -18705,9 +18787,9 @@
          "name": "m",
          "own": "",
          "span": [
-          286,
-          289,
-          14,
+          309,
+          312,
+          15,
           3
          ],
          "target": null,
@@ -18721,9 +18803,9 @@
             "opt": false,
             "own": "",
             "span": [
-             299,
-             302,
-             14,
+             322,
+             325,
+             15,
              16
             ]
            },
@@ -18738,9 +18820,9 @@
           "opt": false,
           "own": "",
           "span": [
-           293,
-           298,
-           14,
+           316,
+           321,
+           15,
            10
           ]
          },
@@ -18766,9 +18848,9 @@
              "kind": "var",
              "params": [],
              "span": [
-              340,
-              343,
-              15,
+              363,
+              366,
+              16,
               17
              ],
              "value": "inc"
@@ -18786,9 +18868,9 @@
               "kind": "var",
               "params": [],
               "span": [
-               344,
-               345,
-               15,
+               367,
+               368,
+               16,
                21
               ],
               "value": "m"
@@ -18797,9 +18879,9 @@
             "kind": "call",
             "params": [],
             "span": [
-             340,
-             343,
-             15,
+             363,
+             366,
+             16,
              17
             ],
             "value": null
@@ -18814,9 +18896,9 @@
              "kind": "var",
              "params": [],
              "span": [
-              348,
-              351,
-              15,
+              371,
+              374,
+              16,
               25
              ],
              "value": "inc"
@@ -18834,9 +18916,9 @@
               "kind": "var",
               "params": [],
               "span": [
-               352,
-               353,
-               15,
+               375,
+               376,
+               16,
                29
               ],
               "value": "m"
@@ -18845,9 +18927,9 @@
             "kind": "call",
             "params": [],
             "span": [
-             348,
-             351,
-             15,
+             371,
+             374,
+             16,
              25
             ],
             "value": null
@@ -18862,9 +18944,9 @@
              "kind": "var",
              "params": [],
              "span": [
-              356,
-              359,
-              15,
+              379,
+              382,
+              16,
               33
              ],
              "value": "inc"
@@ -18882,9 +18964,9 @@
               "kind": "var",
               "params": [],
               "span": [
-               360,
-               361,
-               15,
+               383,
+               384,
+               16,
                37
               ],
               "value": "m"
@@ -18893,9 +18975,9 @@
             "kind": "call",
             "params": [],
             "span": [
-             356,
-             359,
-             15,
+             379,
+             382,
+             16,
              33
             ],
             "value": null
@@ -18904,9 +18986,9 @@
           "kind": "par",
           "params": [],
           "span": [
-           335,
-           338,
-           15,
+           358,
+           361,
+           16,
            12
           ],
           "value": null
@@ -18917,104 +18999,8 @@
          "name": "rs",
          "own": "",
          "span": [
-          326,
-          329,
-          15,
-          3
-         ],
-         "target": null,
-         "then": [],
-         "ty": null,
-         "var": ""
-        },
-        {
-         "cases": [],
-         "cond": null,
-         "els": [],
-         "expr": {
-          "a": {
-           "a": {
-            "a": {
-             "a": null,
-             "args": [],
-             "b": null,
-             "body": null,
-             "items": [],
-             "kind": "var",
-             "params": [],
-             "span": [
-              373,
-              375,
-              16,
-              10
-             ],
-             "value": "rs"
-            },
-            "args": [],
-            "b": null,
-            "body": null,
-            "items": [],
-            "kind": "field",
-            "params": [],
-            "span": [
-             373,
-             375,
-             16,
-             10
-            ],
-            "value": "len"
-           },
-           "args": [],
-           "b": null,
-           "body": null,
-           "items": [],
-           "kind": "call",
-           "params": [],
-           "span": [
-            373,
-            375,
-            16,
-            10
-           ],
-           "value": null
-          },
-          "args": [],
-          "b": {
-           "a": null,
-           "args": [],
-           "b": null,
-           "body": null,
-           "items": [],
-           "kind": "int",
-           "params": [],
-           "span": [
-            385,
-            386,
-            16,
-            22
-           ],
-           "value": 3
-          },
-          "body": null,
-          "items": [],
-          "kind": "binop",
-          "params": [],
-          "span": [
-           382,
-           384,
-           16,
-           19
-          ],
-          "value": "=="
-         },
-         "kind": "assert",
-         "mock_eff": "",
-         "mut": false,
-         "name": "",
-         "own": "",
-         "span": [
-          366,
-          372,
+          349,
+          352,
           16,
           3
          ],
@@ -19040,11 +19026,11 @@
              "params": [],
              "span": [
               396,
-              397,
+              398,
               17,
               10
              ],
-             "value": "m"
+             "value": "rs"
             },
             "args": [],
             "b": null,
@@ -19054,11 +19040,11 @@
             "params": [],
             "span": [
              396,
-             397,
+             398,
              17,
              10
             ],
-            "value": "get"
+            "value": "len"
            },
            "args": [],
            "b": null,
@@ -19068,7 +19054,7 @@
            "params": [],
            "span": [
             396,
-            397,
+            398,
             17,
             10
            ],
@@ -19084,10 +19070,10 @@
            "kind": "int",
            "params": [],
            "span": [
-            407,
             408,
+            409,
             17,
-            21
+            22
            ],
            "value": 3
           },
@@ -19096,10 +19082,10 @@
           "kind": "binop",
           "params": [],
           "span": [
-           404,
-           406,
+           405,
+           407,
            17,
-           18
+           19
           ],
           "value": "=="
          },
@@ -19112,6 +19098,148 @@
           389,
           395,
           17,
+          3
+         ],
+         "target": null,
+         "then": [],
+         "ty": null,
+         "var": ""
+        },
+        {
+         "cases": [],
+         "cond": null,
+         "els": [],
+         "expr": {
+          "a": {
+           "a": {
+            "a": {
+             "a": null,
+             "args": [],
+             "b": null,
+             "body": null,
+             "items": [],
+             "kind": "var",
+             "params": [],
+             "span": [
+              419,
+              420,
+              18,
+              10
+             ],
+             "value": "m"
+            },
+            "args": [],
+            "b": null,
+            "body": null,
+            "items": [],
+            "kind": "field",
+            "params": [],
+            "span": [
+             419,
+             420,
+             18,
+             10
+            ],
+            "value": "with_lock"
+           },
+           "args": [],
+           "b": null,
+           "body": null,
+           "items": [
+            {
+             "a": null,
+             "args": [],
+             "b": null,
+             "body": {
+              "a": null,
+              "args": [],
+              "b": null,
+              "body": null,
+              "items": [],
+              "kind": "var",
+              "params": [],
+              "span": [
+               435,
+               436,
+               18,
+               26
+              ],
+              "value": "v"
+             },
+             "items": [],
+             "kind": "lambda",
+             "params": [
+              {
+               "attrs": [],
+               "kind": "Param",
+               "name": "v",
+               "own": "",
+               "span": [
+                432,
+                433,
+                18,
+                23
+               ],
+               "ty": null
+              }
+             ],
+             "span": [
+              431,
+              432,
+              18,
+              22
+             ],
+             "value": null
+            }
+           ],
+           "kind": "call",
+           "params": [],
+           "span": [
+            419,
+            420,
+            18,
+            10
+           ],
+           "value": null
+          },
+          "args": [],
+          "b": {
+           "a": null,
+           "args": [],
+           "b": null,
+           "body": null,
+           "items": [],
+           "kind": "int",
+           "params": [],
+           "span": [
+            441,
+            442,
+            18,
+            32
+           ],
+           "value": 3
+          },
+          "body": null,
+          "items": [],
+          "kind": "binop",
+          "params": [],
+          "span": [
+           438,
+           440,
+           18,
+           29
+          ],
+          "value": "=="
+         },
+         "kind": "assert",
+         "mock_eff": "",
+         "mut": false,
+         "name": "",
+         "own": "",
+         "span": [
+          412,
+          418,
+          18,
           3
          ],
          "target": null,
@@ -19134,9 +19262,9 @@
        "reqs": [],
        "ret": null,
        "span": [
-        216,
-        222,
-        13,
+        239,
+        245,
+        14,
         1
        ],
        "title": "mutex-guarded increments compose under every interleaving"
@@ -19145,8 +19273,8 @@
     }
    },
    "diagnostics": [],
-   "fmt": "fn inc(m: Mutex[u64, @lvl(1)]) -> u64:\n  m.lock()\n  m.set(m.get() + 1)\n  m.unlock()\n  ret m.get()\n\nfn main() !IO:\n  mut m: Mutex[u64, @lvl(1)] = Mutex(0)\n  let rs = par [inc(m), inc(m)]\n  print(rs)\n  print(m.get())\n\nverify \"mutex-guarded increments compose under every interleaving\":\n  mut m: Mutex[u64, @lvl(1)] = Mutex(0)\n  let rs = par [inc(m), inc(m), inc(m)]\n  assert rs.len() == 3\n  assert m.get() == 3\n",
-   "source_hash": "5513962e63c384982a80e17dff3f44b1",
+   "fmt": "fn inc(m: Mutex[u64, @lvl(1)]) -> u64:\n  m.lock()\n  m.set(m.get() + 1)\n  let v = m.get()\n  m.unlock()\n  ret v\n\nfn main() !IO:\n  mut m: Mutex[u64, @lvl(1)] = Mutex(0)\n  let rs = par [inc(m), inc(m)]\n  print(rs)\n  print(m.with_lock(|v| v))\n\nverify \"mutex-guarded increments compose under every interleaving\":\n  mut m: Mutex[u64, @lvl(1)] = Mutex(0)\n  let rs = par [inc(m), inc(m), inc(m)]\n  assert rs.len() == 3\n  assert m.with_lock(|v| v) == 3\n",
+   "source_hash": "5e2dbe8bf3012b5778fc2e95f490e3d8",
    "tokens": [
     [
      "KwFn",
@@ -19469,500 +19597,500 @@
      21
     ],
     [
+     "KwLet",
+     "None",
+     73,
+     76,
+     4,
+     3
+    ],
+    [
+     "Ident",
+     "v",
+     77,
+     78,
+     4,
+     7
+    ],
+    [
+     "Eq",
+     "None",
+     79,
+     80,
+     4,
+     9
+    ],
+    [
      "Ident",
      "m",
-     73,
-     74,
+     81,
+     82,
      4,
+     11
+    ],
+    [
+     "Dot",
+     "None",
+     82,
+     83,
+     4,
+     12
+    ],
+    [
+     "Ident",
+     "get",
+     83,
+     86,
+     4,
+     13
+    ],
+    [
+     "LParen",
+     "None",
+     86,
+     87,
+     4,
+     16
+    ],
+    [
+     "RParen",
+     "None",
+     87,
+     88,
+     4,
+     17
+    ],
+    [
+     "Newline",
+     "None",
+     88,
+     89,
+     4,
+     18
+    ],
+    [
+     "Ident",
+     "m",
+     91,
+     92,
+     5,
      3
     ],
     [
      "Dot",
      "None",
-     74,
-     75,
-     4,
+     92,
+     93,
+     5,
      4
     ],
     [
      "Ident",
      "unlock",
-     75,
-     81,
-     4,
+     93,
+     99,
+     5,
      5
     ],
     [
      "LParen",
      "None",
-     81,
-     82,
-     4,
+     99,
+     100,
+     5,
      11
     ],
     [
      "RParen",
      "None",
-     82,
-     83,
-     4,
+     100,
+     101,
+     5,
      12
     ],
     [
      "Newline",
      "None",
-     83,
-     84,
-     4,
+     101,
+     102,
+     5,
      13
     ],
     [
      "KwRet",
      "None",
-     86,
-     89,
-     5,
+     104,
+     107,
+     6,
      3
     ],
     [
      "Ident",
-     "m",
-     90,
-     91,
-     5,
+     "v",
+     108,
+     109,
+     6,
      7
-    ],
-    [
-     "Dot",
-     "None",
-     91,
-     92,
-     5,
-     8
-    ],
-    [
-     "Ident",
-     "get",
-     92,
-     95,
-     5,
-     9
-    ],
-    [
-     "LParen",
-     "None",
-     95,
-     96,
-     5,
-     12
-    ],
-    [
-     "RParen",
-     "None",
-     96,
-     97,
-     5,
-     13
     ],
     [
      "Newline",
      "None",
-     97,
-     98,
-     5,
-     14
+     109,
+     110,
+     6,
+     8
     ],
     [
      "Dedent",
      "None",
-     99,
-     99,
-     7,
+     111,
+     111,
+     8,
      1
     ],
     [
      "KwFn",
      "None",
-     99,
-     101,
-     7,
+     111,
+     113,
+     8,
      1
     ],
     [
      "Ident",
      "main",
-     102,
-     106,
-     7,
+     114,
+     118,
+     8,
      4
     ],
     [
      "LParen",
      "None",
-     106,
-     107,
-     7,
+     118,
+     119,
+     8,
      8
     ],
     [
      "RParen",
      "None",
-     107,
-     108,
-     7,
+     119,
+     120,
+     8,
      9
     ],
     [
      "Bang",
      "None",
-     109,
-     110,
-     7,
+     121,
+     122,
+     8,
      11
     ],
     [
      "Ident",
      "IO",
-     110,
-     112,
-     7,
+     122,
+     124,
+     8,
      12
     ],
     [
      "Colon",
      "None",
-     112,
-     113,
-     7,
+     124,
+     125,
+     8,
      14
     ],
     [
      "Newline",
      "None",
-     113,
-     114,
-     7,
+     125,
+     126,
+     8,
      15
     ],
     [
      "Indent",
      "None",
-     114,
-     116,
-     8,
+     126,
+     128,
+     9,
      1
     ],
     [
      "KwMut",
      "None",
-     116,
-     119,
-     8,
+     128,
+     131,
+     9,
      3
     ],
     [
      "Ident",
      "m",
-     120,
-     121,
-     8,
+     132,
+     133,
+     9,
      7
     ],
     [
      "Colon",
      "None",
-     121,
-     122,
-     8,
+     133,
+     134,
+     9,
      8
     ],
     [
      "Ident",
      "Mutex",
-     123,
-     128,
-     8,
+     135,
+     140,
+     9,
      10
     ],
     [
      "LBracket",
      "None",
-     128,
-     129,
-     8,
+     140,
+     141,
+     9,
      15
     ],
     [
      "Ident",
      "u64",
-     129,
-     132,
-     8,
+     141,
+     144,
+     9,
      16
     ],
     [
      "Comma",
      "None",
-     132,
-     133,
-     8,
+     144,
+     145,
+     9,
      19
     ],
     [
      "At",
      "None",
-     134,
-     135,
-     8,
+     146,
+     147,
+     9,
      21
     ],
     [
      "Ident",
      "lvl",
-     135,
-     138,
-     8,
+     147,
+     150,
+     9,
      22
     ],
     [
      "LParen",
      "None",
-     138,
-     139,
-     8,
+     150,
+     151,
+     9,
      25
     ],
     [
      "Int",
      "1",
-     139,
-     140,
-     8,
+     151,
+     152,
+     9,
      26
     ],
     [
      "RParen",
      "None",
-     140,
-     141,
-     8,
+     152,
+     153,
+     9,
      27
     ],
     [
      "RBracket",
      "None",
-     141,
-     142,
-     8,
+     153,
+     154,
+     9,
      28
     ],
     [
      "Eq",
      "None",
-     143,
-     144,
-     8,
+     155,
+     156,
+     9,
      30
     ],
     [
      "Ident",
      "Mutex",
-     145,
-     150,
-     8,
+     157,
+     162,
+     9,
      32
     ],
     [
      "LParen",
      "None",
-     150,
-     151,
-     8,
+     162,
+     163,
+     9,
      37
     ],
     [
      "Int",
      "0",
-     151,
-     152,
-     8,
+     163,
+     164,
+     9,
      38
     ],
     [
      "RParen",
      "None",
-     152,
-     153,
-     8,
+     164,
+     165,
+     9,
      39
     ],
     [
      "Newline",
      "None",
-     153,
-     154,
-     8,
+     165,
+     166,
+     9,
      40
     ],
     [
      "KwLet",
      "None",
-     156,
-     159,
-     9,
+     168,
+     171,
+     10,
      3
     ],
     [
      "Ident",
      "rs",
-     160,
-     162,
-     9,
+     172,
+     174,
+     10,
      7
     ],
     [
      "Eq",
      "None",
-     163,
-     164,
-     9,
+     175,
+     176,
+     10,
      10
     ],
     [
      "Ident",
      "par",
-     165,
-     168,
-     9,
+     177,
+     180,
+     10,
      12
     ],
     [
      "LBracket",
      "None",
-     169,
-     170,
-     9,
+     181,
+     182,
+     10,
      16
     ],
     [
      "Ident",
      "inc",
-     170,
-     173,
-     9,
+     182,
+     185,
+     10,
      17
     ],
     [
      "LParen",
      "None",
-     173,
-     174,
-     9,
+     185,
+     186,
+     10,
      20
     ],
     [
      "Ident",
      "m",
-     174,
-     175,
-     9,
+     186,
+     187,
+     10,
      21
     ],
     [
      "RParen",
      "None",
-     175,
-     176,
-     9,
+     187,
+     188,
+     10,
      22
     ],
     [
      "Comma",
      "None",
-     176,
-     177,
-     9,
+     188,
+     189,
+     10,
      23
     ],
     [
      "Ident",
      "inc",
-     178,
-     181,
-     9,
+     190,
+     193,
+     10,
      25
     ],
     [
      "LParen",
      "None",
-     181,
-     182,
-     9,
+     193,
+     194,
+     10,
      28
     ],
     [
      "Ident",
      "m",
-     182,
-     183,
-     9,
+     194,
+     195,
+     10,
      29
     ],
     [
      "RParen",
      "None",
-     183,
-     184,
-     9,
+     195,
+     196,
+     10,
      30
     ],
     [
      "RBracket",
      "None",
-     184,
-     185,
-     9,
-     31
-    ],
-    [
-     "Newline",
-     "None",
-     185,
-     186,
-     9,
-     32
-    ],
-    [
-     "Ident",
-     "print",
-     188,
-     193,
-     10,
-     3
-    ],
-    [
-     "LParen",
-     "None",
-     193,
-     194,
-     10,
-     8
-    ],
-    [
-     "Ident",
-     "rs",
-     194,
-     196,
-     10,
-     9
-    ],
-    [
-     "RParen",
-     "None",
      196,
      197,
      10,
-     11
+     31
     ],
     [
      "Newline",
@@ -19970,7 +20098,7 @@
      197,
      198,
      10,
-     12
+     32
     ],
     [
      "Ident",
@@ -19990,491 +20118,491 @@
     ],
     [
      "Ident",
-     "m",
+     "rs",
      206,
-     207,
+     208,
      11,
+     9
+    ],
+    [
+     "RParen",
+     "None",
+     208,
+     209,
+     11,
+     11
+    ],
+    [
+     "Newline",
+     "None",
+     209,
+     210,
+     11,
+     12
+    ],
+    [
+     "Ident",
+     "print",
+     212,
+     217,
+     12,
+     3
+    ],
+    [
+     "LParen",
+     "None",
+     217,
+     218,
+     12,
+     8
+    ],
+    [
+     "Ident",
+     "m",
+     218,
+     219,
+     12,
      9
     ],
     [
      "Dot",
      "None",
-     207,
-     208,
-     11,
+     219,
+     220,
+     12,
      10
     ],
     [
      "Ident",
-     "get",
-     208,
-     211,
-     11,
+     "with_lock",
+     220,
+     229,
+     12,
      11
     ],
     [
      "LParen",
      "None",
-     211,
-     212,
-     11,
-     14
+     229,
+     230,
+     12,
+     20
     ],
     [
-     "RParen",
+     "Pipe",
      "None",
-     212,
-     213,
-     11,
-     15
-    ],
-    [
-     "RParen",
-     "None",
-     213,
-     214,
-     11,
-     16
-    ],
-    [
-     "Newline",
-     "None",
-     214,
-     215,
-     11,
-     17
-    ],
-    [
-     "Dedent",
-     "None",
-     216,
-     216,
-     13,
-     1
-    ],
-    [
-     "Ident",
-     "verify",
-     216,
-     222,
-     13,
-     1
-    ],
-    [
-     "Str",
-     "mutex-guarded increments compose under every interleaving",
-     223,
-     282,
-     13,
-     8
-    ],
-    [
-     "Colon",
-     "None",
-     282,
-     283,
-     13,
-     67
-    ],
-    [
-     "Newline",
-     "None",
-     283,
-     284,
-     13,
-     68
-    ],
-    [
-     "Indent",
-     "None",
-     284,
-     286,
-     14,
-     1
-    ],
-    [
-     "KwMut",
-     "None",
-     286,
-     289,
-     14,
-     3
-    ],
-    [
-     "Ident",
-     "m",
-     290,
-     291,
-     14,
-     7
-    ],
-    [
-     "Colon",
-     "None",
-     291,
-     292,
-     14,
-     8
-    ],
-    [
-     "Ident",
-     "Mutex",
-     293,
-     298,
-     14,
-     10
-    ],
-    [
-     "LBracket",
-     "None",
-     298,
-     299,
-     14,
-     15
-    ],
-    [
-     "Ident",
-     "u64",
-     299,
-     302,
-     14,
-     16
-    ],
-    [
-     "Comma",
-     "None",
-     302,
-     303,
-     14,
-     19
-    ],
-    [
-     "At",
-     "None",
-     304,
-     305,
-     14,
+     230,
+     231,
+     12,
      21
     ],
     [
      "Ident",
-     "lvl",
-     305,
-     308,
-     14,
+     "v",
+     231,
+     232,
+     12,
      22
     ],
     [
-     "LParen",
+     "Pipe",
      "None",
-     308,
-     309,
-     14,
+     232,
+     233,
+     12,
+     23
+    ],
+    [
+     "Ident",
+     "v",
+     234,
+     235,
+     12,
      25
     ],
     [
-     "Int",
-     "1",
-     309,
-     310,
-     14,
+     "RParen",
+     "None",
+     235,
+     236,
+     12,
      26
     ],
     [
      "RParen",
      "None",
-     310,
-     311,
+     236,
+     237,
+     12,
+     27
+    ],
+    [
+     "Newline",
+     "None",
+     237,
+     238,
+     12,
+     28
+    ],
+    [
+     "Dedent",
+     "None",
+     239,
+     239,
      14,
+     1
+    ],
+    [
+     "Ident",
+     "verify",
+     239,
+     245,
+     14,
+     1
+    ],
+    [
+     "Str",
+     "mutex-guarded increments compose under every interleaving",
+     246,
+     305,
+     14,
+     8
+    ],
+    [
+     "Colon",
+     "None",
+     305,
+     306,
+     14,
+     67
+    ],
+    [
+     "Newline",
+     "None",
+     306,
+     307,
+     14,
+     68
+    ],
+    [
+     "Indent",
+     "None",
+     307,
+     309,
+     15,
+     1
+    ],
+    [
+     "KwMut",
+     "None",
+     309,
+     312,
+     15,
+     3
+    ],
+    [
+     "Ident",
+     "m",
+     313,
+     314,
+     15,
+     7
+    ],
+    [
+     "Colon",
+     "None",
+     314,
+     315,
+     15,
+     8
+    ],
+    [
+     "Ident",
+     "Mutex",
+     316,
+     321,
+     15,
+     10
+    ],
+    [
+     "LBracket",
+     "None",
+     321,
+     322,
+     15,
+     15
+    ],
+    [
+     "Ident",
+     "u64",
+     322,
+     325,
+     15,
+     16
+    ],
+    [
+     "Comma",
+     "None",
+     325,
+     326,
+     15,
+     19
+    ],
+    [
+     "At",
+     "None",
+     327,
+     328,
+     15,
+     21
+    ],
+    [
+     "Ident",
+     "lvl",
+     328,
+     331,
+     15,
+     22
+    ],
+    [
+     "LParen",
+     "None",
+     331,
+     332,
+     15,
+     25
+    ],
+    [
+     "Int",
+     "1",
+     332,
+     333,
+     15,
+     26
+    ],
+    [
+     "RParen",
+     "None",
+     333,
+     334,
+     15,
      27
     ],
     [
      "RBracket",
      "None",
-     311,
-     312,
-     14,
+     334,
+     335,
+     15,
      28
     ],
     [
      "Eq",
      "None",
-     313,
-     314,
-     14,
+     336,
+     337,
+     15,
      30
     ],
     [
      "Ident",
      "Mutex",
-     315,
-     320,
-     14,
+     338,
+     343,
+     15,
      32
     ],
     [
      "LParen",
      "None",
-     320,
-     321,
-     14,
+     343,
+     344,
+     15,
      37
     ],
     [
      "Int",
      "0",
-     321,
-     322,
-     14,
+     344,
+     345,
+     15,
      38
     ],
     [
      "RParen",
      "None",
-     322,
-     323,
-     14,
+     345,
+     346,
+     15,
      39
     ],
     [
      "Newline",
      "None",
-     323,
-     324,
-     14,
+     346,
+     347,
+     15,
      40
     ],
     [
      "KwLet",
      "None",
-     326,
-     329,
-     15,
+     349,
+     352,
+     16,
      3
     ],
     [
      "Ident",
      "rs",
-     330,
-     332,
-     15,
+     353,
+     355,
+     16,
      7
     ],
     [
      "Eq",
      "None",
-     333,
-     334,
-     15,
+     356,
+     357,
+     16,
      10
     ],
     [
      "Ident",
      "par",
-     335,
-     338,
-     15,
+     358,
+     361,
+     16,
      12
     ],
     [
      "LBracket",
      "None",
-     339,
-     340,
-     15,
+     362,
+     363,
+     16,
      16
     ],
     [
      "Ident",
      "inc",
-     340,
-     343,
-     15,
+     363,
+     366,
+     16,
      17
     ],
     [
      "LParen",
      "None",
-     343,
-     344,
-     15,
+     366,
+     367,
+     16,
      20
     ],
     [
      "Ident",
      "m",
-     344,
-     345,
-     15,
+     367,
+     368,
+     16,
      21
     ],
     [
      "RParen",
      "None",
-     345,
-     346,
-     15,
+     368,
+     369,
+     16,
      22
     ],
     [
      "Comma",
      "None",
-     346,
-     347,
-     15,
+     369,
+     370,
+     16,
      23
     ],
     [
      "Ident",
      "inc",
-     348,
-     351,
-     15,
+     371,
+     374,
+     16,
      25
     ],
     [
      "LParen",
      "None",
-     351,
-     352,
-     15,
+     374,
+     375,
+     16,
      28
     ],
     [
      "Ident",
      "m",
-     352,
-     353,
-     15,
+     375,
+     376,
+     16,
      29
     ],
     [
      "RParen",
      "None",
-     353,
-     354,
-     15,
+     376,
+     377,
+     16,
      30
     ],
     [
      "Comma",
      "None",
-     354,
-     355,
-     15,
+     377,
+     378,
+     16,
      31
     ],
     [
      "Ident",
      "inc",
-     356,
-     359,
-     15,
+     379,
+     382,
+     16,
      33
     ],
     [
      "LParen",
      "None",
-     359,
-     360,
-     15,
+     382,
+     383,
+     16,
      36
     ],
     [
      "Ident",
      "m",
-     360,
-     361,
-     15,
+     383,
+     384,
+     16,
      37
     ],
     [
      "RParen",
      "None",
-     361,
-     362,
-     15,
+     384,
+     385,
+     16,
      38
     ],
     [
      "RBracket",
      "None",
-     362,
-     363,
-     15,
-     39
-    ],
-    [
-     "Newline",
-     "None",
-     363,
-     364,
-     15,
-     40
-    ],
-    [
-     "Ident",
-     "assert",
-     366,
-     372,
-     16,
-     3
-    ],
-    [
-     "Ident",
-     "rs",
-     373,
-     375,
-     16,
-     10
-    ],
-    [
-     "Dot",
-     "None",
-     375,
-     376,
-     16,
-     12
-    ],
-    [
-     "Ident",
-     "len",
-     376,
-     379,
-     16,
-     13
-    ],
-    [
-     "LParen",
-     "None",
-     379,
-     380,
-     16,
-     16
-    ],
-    [
-     "RParen",
-     "None",
-     380,
-     381,
-     16,
-     17
-    ],
-    [
-     "EqEq",
-     "None",
-     382,
-     384,
-     16,
-     19
-    ],
-    [
-     "Int",
-     "3",
      385,
      386,
      16,
-     22
+     39
     ],
     [
      "Newline",
@@ -20482,7 +20610,7 @@
      386,
      387,
      16,
-     23
+     40
     ],
     [
      "Ident",
@@ -20494,38 +20622,30 @@
     ],
     [
      "Ident",
-     "m",
+     "rs",
      396,
-     397,
+     398,
      17,
      10
     ],
     [
      "Dot",
      "None",
-     397,
      398,
-     17,
-     11
-    ],
-    [
-     "Ident",
-     "get",
-     398,
-     401,
+     399,
      17,
      12
     ],
     [
-     "LParen",
-     "None",
-     401,
+     "Ident",
+     "len",
+     399,
      402,
      17,
-     15
+     13
     ],
     [
-     "RParen",
+     "LParen",
      "None",
      402,
      403,
@@ -20533,43 +20653,155 @@
      16
     ],
     [
+     "RParen",
+     "None",
+     403,
+     404,
+     17,
+     17
+    ],
+    [
      "EqEq",
      "None",
-     404,
-     406,
+     405,
+     407,
      17,
-     18
+     19
     ],
     [
      "Int",
      "3",
-     407,
-     408,
-     17,
-     21
-    ],
-    [
-     "Newline",
-     "None",
      408,
      409,
      17,
      22
     ],
     [
-     "Dedent",
+     "Newline",
      "None",
      409,
-     409,
+     410,
+     17,
+     23
+    ],
+    [
+     "Ident",
+     "assert",
+     412,
+     418,
      18,
+     3
+    ],
+    [
+     "Ident",
+     "m",
+     419,
+     420,
+     18,
+     10
+    ],
+    [
+     "Dot",
+     "None",
+     420,
+     421,
+     18,
+     11
+    ],
+    [
+     "Ident",
+     "with_lock",
+     421,
+     430,
+     18,
+     12
+    ],
+    [
+     "LParen",
+     "None",
+     430,
+     431,
+     18,
+     21
+    ],
+    [
+     "Pipe",
+     "None",
+     431,
+     432,
+     18,
+     22
+    ],
+    [
+     "Ident",
+     "v",
+     432,
+     433,
+     18,
+     23
+    ],
+    [
+     "Pipe",
+     "None",
+     433,
+     434,
+     18,
+     24
+    ],
+    [
+     "Ident",
+     "v",
+     435,
+     436,
+     18,
+     26
+    ],
+    [
+     "RParen",
+     "None",
+     436,
+     437,
+     18,
+     27
+    ],
+    [
+     "EqEq",
+     "None",
+     438,
+     440,
+     18,
+     29
+    ],
+    [
+     "Int",
+     "3",
+     441,
+     442,
+     18,
+     32
+    ],
+    [
+     "Newline",
+     "None",
+     442,
+     443,
+     18,
+     33
+    ],
+    [
+     "Dedent",
+     "None",
+     443,
+     443,
+     19,
      1
     ],
     [
      "Eof",
      "None",
-     409,
-     409,
-     18,
+     443,
+     443,
+     19,
      1
     ]
    ]

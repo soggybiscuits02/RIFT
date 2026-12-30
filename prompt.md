@@ -9,7 +9,10 @@
 
 ---
 
-You are integrating **RIFT v0.4** into this project's agent harness.
+You are integrating **RIFT v0.5.1** (Rust binary; the Python engine is
+frozen at v0.4 — the `std/{proc,regex,db}` battery, `rift refactor`,
+and the `rift_refactor` tool below are Rust-binary only) into this
+project's agent harness.
 RIFT is a programming language + toolchain built for AI coding
 agents: canonical formatting, content-addressed caching, NDJSON
 diagnostics with machine-applicable fixes, and verified,
@@ -21,7 +24,9 @@ end (format at the bottom).
 
 ## Step 0 — Get a working `rift` command
 
-Try in order, stop at the first that prints `rift 0.4.0`:
+Try in order, stop at the first that prints `rift 0.5.1` (the Python
+toolchain prints `rift 0.4.0` and lacks the v0.5 surfaces — prefer
+the static binary):
 
 ```sh
 rift --version                                   # static binary already on PATH
@@ -157,7 +162,9 @@ verification never touches a file, so retrying is cheap and safe.
    failure). Prefer this over sequential `rift_patch` calls.
 6. `rift_check` — standalone diagnostics (`auto_fix` writes fixes
    then re-checks). `rift_impact` before renaming/changing a
-   symbol. `rift_equiv` to prove a refactor preserves behavior;
+   symbol; for the rename itself use `rift_refactor` (Rust binary:
+   whole-program verified rename with rollback, `dry_run=true` to
+   preview). `rift_equiv` to prove a refactor preserves behavior;
    `rift_mutate` to find boundaries your tests miss.
 
 CLI equivalents exist for every tool (`map`, `slice`, `impact`,
@@ -168,7 +175,8 @@ CLI equivalents exist for every tool (`map`, `slice`, `impact`,
 
 **Tools** (MCP names; daemon `tool` field identical):
 `rift_map`, `rift_slice`, `rift_impact`, `rift_patch`, `rift_tx`,
-`rift_check`, `rift_test`, `rift_equiv`, `rift_mutate`.
+`rift_check`, `rift_test`, `rift_equiv`, `rift_mutate`, and (Rust
+binary only) `rift_refactor`.
 
 **Response shapes.** Over MCP `tools/call`, the payload arrives as
 JSON text in `content[0].text` (plus `structuredContent` where
@@ -210,21 +218,33 @@ script against.
   paths explicitly in every call.
 - **First `check` is slower** (it spawns the warm daemon); ~1 ms
   after. Don't mistake the cold call for the steady-state cost.
+- **The v0.5 std battery is Rust-binary only.** `regex.*` is
+  pattern-first (`regex.replace(pat, subj, repl)`); `proc.run`
+  needs a `!Proc` signature **and** a `--allow proc[:binary,...]`
+  grant at run/build time (else fallible `E903`); `db.*` binds
+  parameters by value (never interpolate SQL) and has no WASI
+  build. In tests prefer `Proc.mock`/`DB.mock` scopes — real
+  `proc.run` in a sandbox harness will be denied by design.
+  v0.5.1 also Rust-only: `@derive(Sql)` CRUD over `std/db`, `inv <expr>`
+  loop invariants for Tier-2, `E154` on unheld `Mutex.get/.set` (use
+  `with_lock`), and `rift_refactor` ops `add_param`/`change_ret`.
 
 ## Step 4 — Verify (must pass before you report success)
 
 Run these and keep the outputs for your report:
 
 ```sh
-RIFT_CMD --version                       # expect: rift 0.4.0
-RIFT_CMD spec --compact | head -3        # expect: RIFT v0.4 — compact spec…
+RIFT_CMD --version                       # expect: rift 0.5.1 (Rust binary; Python prints 0.4.0)
+RIFT_CMD spec --compact | head -3        # expect: RIFT v0.5.1 — compact spec…
 RIFT_CMD check --agent .                 # expect: exit 0 + {"ok":true,…} on a clean tree
 ```
 
 Plus, on your chosen path:
 
 - **Path A:** MCP `initialize` → `serverInfo.name == "rift-dev-mcp"`;
-  `tools/list` → exactly the 9 tools above; `tools/call rift_check`
+  `tools/list` → exactly the 10 tools above on the Rust binary
+  (9 on the Python engine, which has no `rift_refactor`);
+  `tools/call rift_check`
   on the project → `{"ok": true, "diagnostics": []}` (or real
   diagnostics on a dirty tree — either proves the wire works);
   `tools/call rift_slice` on the symbol from Step 1 → its source.

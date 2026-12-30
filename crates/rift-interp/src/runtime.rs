@@ -26,6 +26,8 @@ pub enum CapKind {
     Clock,
     Rand,
     Unsafe,
+    Proc,
+    Db,
 }
 
 pub struct MockHandler {
@@ -52,7 +54,7 @@ impl MockHandler {
         }))
     }
 
-    fn lookup(&self, key: &Value) -> TResult<Value> {
+    pub(crate) fn lookup(&self, key: &Value) -> TResult<Value> {
         let k = py_str(key);
         match self.map.iter().find(|(ek, _)| *ek == k) {
             Some((_, v)) => Ok(v.clone()),
@@ -89,6 +91,13 @@ pub struct Ctx {
     pub mocks: Vec<(String, Rc<RefCell<MockHandler>>)>,
     pub caps: HashMap<String, CapKind>,
     pub blame: bool,
+    /// v0.5 `!Proc` grant: `None` = denied (E903), `Some([])` =
+    /// allow any binary, `Some(list)` = allowlist of binary names
+    /// (matched against the command as given and its basename).
+    pub proc_allow: Option<Vec<String>>,
+    /// v0.5 `std/db` handles by id (closed on drop).
+    pub db_handles: HashMap<i64, crate::db::DbHandle>,
+    pub next_db_id: i64,
 }
 
 impl Ctx {
@@ -113,6 +122,9 @@ impl Ctx {
             mocks: Vec::new(),
             caps: default_caps(),
             blame: false,
+            proc_allow: None,
+            db_handles: HashMap::new(),
+            next_db_id: 0,
         }
     }
 
@@ -230,7 +242,14 @@ impl Ctx {
         // external IO (env/fs/net), never the program's own output
         if op != "print" {
             if let Some(mock) = self.mock_handler(effect) {
-                return mock_op(&mock, effect, op, args);
+                // v0.5 batteries have op-specific mock keys:
+                // Proc.run keys on the joined command line, DB ops
+                // on the SQL text (open/close need no lookup).
+                match (effect, op) {
+                    ("Proc", "run") => return proc_mock_op(&mock, args),
+                    ("DB", _) => return crate::db::mock_op(self, &mock, op, args),
+                    _ => return mock_op(&mock, effect, op, args),
+                }
             }
         }
         let kind = match self.caps.get(effect) {
@@ -259,6 +278,8 @@ fn default_caps() -> HashMap<String, CapKind> {
     m.insert("Err".to_string(), CapKind::Unsafe);
     m.insert("Crypto".to_string(), CapKind::Unsafe);
     m.insert("Env".to_string(), CapKind::Io);
+    m.insert("Proc".to_string(), CapKind::Proc);
+    m.insert("DB".to_string(), CapKind::Db);
     m
 }
 
@@ -308,6 +329,93 @@ fn mock_op(mock: &Rc<RefCell<MockHandler>>, effect: &str, op: &str, args: &[Valu
                     "",
                 ))
             }
+        }
+    }
+}
+
+/// v0.5 `Proc.mock({...})`: key is the joined command line
+/// (`"git status"`), value is returned as-is (a ProcOut struct).
+fn proc_mock_op(mock: &Rc<RefCell<MockHandler>>, args: &[Value]) -> TResult<Value> {
+    let cmd = py_str(&arg0(args));
+    let mut parts: Vec<String> = vec![cmd];
+    if let Some(Value::List(rc)) = args.get(1) {
+        parts.extend(rc.borrow().iter().map(py_str));
+    } else if let Some(v) = args.get(1) {
+        parts.push(py_str(v));
+    }
+    let key = parts.join(" ");
+    mock.borrow().lookup(&Value::Str(key))
+}
+
+fn proc_out_value(code: i64, stdout: String, stderr: String) -> Value {
+    Value::dict_from_strs(vec![
+        ("__type__".to_string(), Value::Str("ProcOut".to_string())),
+        ("code".to_string(), Value::Int(code as i128)),
+        ("stdout".to_string(), Value::Str(stdout)),
+        ("stderr".to_string(), Value::Str(stderr)),
+    ])
+}
+
+/// v0.5 `std/proc`: direct exec (never a shell), gated by
+/// `Ctx.proc_allow`, fuel charged before spawn and sized by the
+/// captured output afterwards; spawn failure is a fallible E904
+/// (converted to Err by `!Err` presult, like !FS failures).
+fn proc_run(ctx: &mut Ctx, args: &[Value], sym: &str) -> TResult<Value> {
+    let cmd = py_str(&arg0(args));
+    let mut rest: Vec<String> = Vec::new();
+    if let Some(Value::List(rc)) = args.get(1) {
+        rest = rc.borrow().iter().map(py_str).collect();
+    } else if let Some(v) = args.get(1) {
+        rest.push(py_str(v));
+    }
+    match &ctx.proc_allow {
+        None => {
+            return Err(RiftTrap::fallible(
+                "E903",
+                format!(
+                    "capability !Proc denied for '{}' (grant with --allow=proc[:binary,...])",
+                    cmd
+                ),
+                sym,
+            ));
+        }
+        Some(list) if !list.is_empty() => {
+            let base = cmd.rsplit('/').next().unwrap_or(&cmd);
+            if !list.iter().any(|b| b == &cmd || b == base) {
+                return Err(RiftTrap::fallible(
+                    "E903",
+                    format!(
+                        "capability !Proc denied for '{}' (not in --allow=proc:{} allowlist)",
+                        cmd,
+                        list.join(",")
+                    ),
+                    sym,
+                ));
+            }
+        }
+        _ => {}
+    }
+    ctx.charge_fuel(100, sym)?;
+    let spawned = std::process::Command::new(&cmd)
+        .args(&rest)
+        .stdin(std::process::Stdio::null())
+        .output();
+    match spawned {
+        Err(e) => Err(RiftTrap::fallible(
+            "E904",
+            format!("!Proc spawn failed: {}: {}", cmd, e),
+            sym,
+        )),
+        Ok(out) => {
+            let stdout =
+                String::from_utf8_lossy(&out.stdout).into_owned();
+            let stderr =
+                String::from_utf8_lossy(&out.stderr).into_owned();
+            let nbytes = (stdout.len() + stderr.len()) as i128;
+            ctx.charge_mem(nbytes, sym)?;
+            ctx.charge_fuel(nbytes, sym)?;
+            let code = out.status.code().unwrap_or(-1) as i64;
+            Ok(proc_out_value(code, stdout, stderr))
         }
     }
 }
@@ -382,6 +490,8 @@ fn real_op(
             format!("abort: {}", fmt_value(&arg0(args))),
             "",
         )),
+        (CapKind::Proc, "run") => proc_run(ctx, args, sym),
+        (CapKind::Db, op) => crate::db::handle(ctx, op, args, sym),
         _ => Err(e903_no_op(effect, op, sym)),
     }
 }
@@ -432,7 +542,7 @@ pub fn normpath(p: &str) -> String {
     }
 }
 
-fn fs_path(ctx: &Ctx, p: &Value) -> TResult<std::path::PathBuf> {
+pub(crate) fn fs_path(ctx: &Ctx, p: &Value) -> TResult<std::path::PathBuf> {
     let ps = py_str(p);
     let root = match &ctx.fs_root {
         Some(r) => r.clone(),

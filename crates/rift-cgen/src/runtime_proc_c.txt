@@ -1,0 +1,173 @@
+
+/* ---- v0.5 std/proc (feature-gated: emitted only when the program
+   uses proc.* or Proc.mock; `rift_proc_mode`/`rift_proc_allow*` are
+   baked by codegen from --allow) ---- */
+#include <poll.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+
+static Val *proc_mock_stack[16];
+static long proc_mock_depth_v = 0;
+static void proc_mock_push(Val *mv) { if (proc_mock_depth_v < 16) proc_mock_stack[proc_mock_depth_v++] = mv; }
+static void proc_mock_pop(void) { if (proc_mock_depth_v > 0) proc_mock_depth_v--; }
+
+static void buf_append(char **buf, size_t *len, size_t *cap, const char *data, size_t n) {
+    if (*len + n + 1 > *cap) {
+        size_t nc = (*cap ? *cap : 4096);
+        while (*len + n + 1 > nc) nc *= 2;
+        *buf = (char*)realloc(*buf, nc);
+        *cap = nc;
+    }
+    memcpy(*buf + *len, data, n);
+    *len += n;
+    (*buf)[*len] = 0;
+}
+
+static Val *proc_run(Val *cmdv, Val *argsv, const char *sym) {
+    const char *cmd = (cmdv && cmdv->tag == T_STR && cmdv->s) ? cmdv->s : "";
+    long nargs = (argsv && argsv->tag == T_LIST) ? argsv->len : 0;
+    if (proc_mock_depth_v > 0) {
+        Val *m = proc_mock_stack[proc_mock_depth_v - 1];
+        char *key = NULL; size_t klen = 0, kcap = 0;
+        buf_append(&key, &klen, &kcap, cmd, strlen(cmd));
+        for (long i = 0; i < nargs; i++) {
+            Val *e = argsv->elems[i];
+            const char *s = (e && e->tag == T_STR && e->s) ? e->s : "";
+            buf_append(&key, &klen, &kcap, " ", 1);
+            buf_append(&key, &klen, &kcap, s, strlen(s));
+        }
+        Val *hit = dict_get_str(m, key ? key : "");
+        if (!hit) {
+            snprintf(trap_buf, sizeof(trap_buf), "mock !Proc miss: no entry for '%s'", key ? key : "");
+            free(key);
+            return trap_fallible_ret("E905", trap_buf, sym);
+        }
+        free(key);
+        return hit;
+    }
+    {
+        const char *base = strrchr(cmd, '/');
+        base = base ? base + 1 : cmd;
+        int allowed = 0;
+        if (rift_proc_mode == 1) {
+            allowed = 1;
+        } else if (rift_proc_mode == 2) {
+            for (long i = 0; rift_proc_allow[i]; i++) {
+                if (!strcmp(rift_proc_allow[i], cmd) || !strcmp(rift_proc_allow[i], base)) { allowed = 1; break; }
+            }
+        }
+        if (!allowed) {
+            if (rift_proc_mode == 2) {
+                snprintf(trap_buf, sizeof(trap_buf),
+                    "capability !Proc denied for '%s' (not in --allow=proc:%s allowlist)",
+                    cmd, rift_proc_allow_str);
+            } else {
+                snprintf(trap_buf, sizeof(trap_buf),
+                    "capability !Proc denied for '%s' (grant with --allow=proc[:binary,...])", cmd);
+            }
+            return trap_fallible_ret("E903", trap_buf, sym);
+        }
+    }
+    charge_fuel(100, sym);
+    {
+        char **argv = (char**)malloc(sizeof(char*) * (size_t)(nargs + 2));
+        char *obuf = NULL, *ebuf = NULL;
+        size_t olen = 0, ocap = 0, elen = 0, ecap = 0;
+        int outp[2], errp[2], xerrp[2];
+        pid_t pid;
+        int status = 0;
+        long code;
+        Val **vals;
+        char **names;
+        Val *r;
+        argv[0] = (char*)cmd;
+        for (long i = 0; i < nargs; i++) {
+            Val *e = argsv->elems[i];
+            argv[i + 1] = (e && e->tag == T_STR && e->s) ? (char*)e->s : (char*)"";
+        }
+        argv[nargs + 1] = NULL;
+        if (pipe(outp) || pipe(errp) || pipe(xerrp)) {
+            snprintf(trap_buf, sizeof(trap_buf), "!Proc spawn failed: %s: pipe: %s", cmd, strerror(errno));
+            free(argv);
+            return trap_fallible_ret("E904", trap_buf, sym);
+        }
+        fcntl(xerrp[1], F_SETFD, FD_CLOEXEC);
+        pid = fork();
+        if (pid == 0) {
+            int devnull = open("/dev/null", O_RDONLY);
+            dup2(outp[1], 1);
+            dup2(errp[1], 2);
+            if (devnull >= 0) dup2(devnull, 0);
+            close(outp[0]); close(outp[1]);
+            close(errp[0]); close(errp[1]);
+            close(xerrp[0]);
+            execvp(cmd, argv);
+            {
+                int e = errno;
+                ssize_t w = write(xerrp[1], &e, sizeof(e));
+                (void)w;
+            }
+            _exit(127);
+        }
+        free(argv);
+        close(outp[1]);
+        close(errp[1]);
+        close(xerrp[1]);
+        if (pid < 0) {
+            snprintf(trap_buf, sizeof(trap_buf), "!Proc spawn failed: %s: fork: %s", cmd, strerror(errno));
+            close(outp[0]); close(errp[0]); close(xerrp[0]);
+            return trap_fallible_ret("E904", trap_buf, sym);
+        }
+        {
+            int open_out = 1, open_err = 1;
+            char chunk[4096];
+            while (open_out || open_err) {
+                struct pollfd pfds[2];
+                nfds_t np = 0;
+                int oi = -1, ei = -1;
+                if (open_out) { oi = (int)np; pfds[np].fd = outp[0]; pfds[np].events = POLLIN; pfds[np].revents = 0; np++; }
+                if (open_err) { ei = (int)np; pfds[np].fd = errp[0]; pfds[np].events = POLLIN; pfds[np].revents = 0; np++; }
+                if (poll(pfds, np, -1) < 0) break;
+                if (oi >= 0 && (pfds[oi].revents & (POLLIN | POLLHUP | POLLERR))) {
+                    ssize_t rd = read(outp[0], chunk, sizeof(chunk));
+                    if (rd > 0) buf_append(&obuf, &olen, &ocap, chunk, (size_t)rd);
+                    else open_out = 0;
+                }
+                if (ei >= 0 && (pfds[ei].revents & (POLLIN | POLLHUP | POLLERR))) {
+                    ssize_t rd = read(errp[0], chunk, sizeof(chunk));
+                    if (rd > 0) buf_append(&ebuf, &elen, &ecap, chunk, (size_t)rd);
+                    else open_err = 0;
+                }
+            }
+        }
+        close(outp[0]);
+        close(errp[0]);
+        {
+            int xerr = 0;
+            ssize_t xr = read(xerrp[0], &xerr, sizeof(xerr));
+            close(xerrp[0]);
+            while (waitpid(pid, &status, 0) < 0 && errno == EINTR) { }
+            if (xr == (ssize_t)sizeof(xerr)) {
+                snprintf(trap_buf, sizeof(trap_buf), "!Proc spawn failed: %s: %s", cmd, strerror(xerr));
+                free(obuf); free(ebuf);
+                return trap_fallible_ret("E904", trap_buf, sym);
+            }
+        }
+        code = WIFEXITED(status) ? (long)WEXITSTATUS(status) : -1;
+        charge_mem((long long)(olen + elen), sym);
+        charge_fuel((long long)(olen + elen), sym);
+        names = (char**)malloc(sizeof(char*) * 3);
+        names[0] = (char*)"code";
+        names[1] = (char*)"stdout";
+        names[2] = (char*)"stderr";
+        vals = (Val**)malloc(sizeof(Val*) * 3);
+        vals[0] = mk_int((int64_t)code);
+        vals[1] = mk_strn(obuf ? obuf : "", olen);
+        vals[2] = mk_strn(ebuf ? ebuf : "", elen);
+        r = mk_struct("ProcOut", names, vals, 3);
+        free(obuf); free(ebuf); free(names); free(vals);
+        return r;
+    }
+}

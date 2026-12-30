@@ -1,6 +1,6 @@
 [package]
 name = "riftd"
-version = "0.4.0"
+version = "0.5.1"
 edition = "2021"
 license = "MIT"
 description = "riftd: RIFT daemon + MCP stdio server over the rift-core hot path (RUST_PORT.md M1/M3)"

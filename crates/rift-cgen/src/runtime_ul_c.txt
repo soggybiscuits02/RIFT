@@ -1,0 +1,94 @@
+/* ---- unboxed scalar lists (Rust cgen only; ~[T] scalar path) ----
+   Feature-gated: emitted only when a scalar-path function uses an
+   unboxed list kind, so battery-free boxed programs keep byte-
+   identical C to the Python emitter. See SPEC.md sec.11 (Rust-only
+   cgen divergence) and CGEN_EPOCH in lib.rs. */
+
+#define UL_DEF(SUF, CT) \
+typedef struct { CT *elems; uint64_t len; uint64_t cap; } UL_##SUF; \
+static UL_##SUF *ul_new_##SUF(uint64_t n) { \
+    UL_##SUF *u = (UL_##SUF *)malloc(sizeof(UL_##SUF)); \
+    u->cap = n; u->len = n; \
+    u->elems = n ? (CT *)malloc(sizeof(CT) * (size_t)n) : NULL; \
+    return u; \
+} \
+static void ul_push_##SUF(UL_##SUF *u, CT x) { \
+    if (u->len >= u->cap) { \
+        u->cap = u->cap ? u->cap * 2 : 8; \
+        u->elems = (CT *)realloc(u->elems, sizeof(CT) * (size_t)u->cap); \
+    } \
+    u->elems[u->len++] = x; \
+} \
+static UL_##SUF *ul_slice_##SUF(UL_##SUF *u, int64_t lo, int64_t hi) { \
+    int64_t n = (int64_t)u->len; \
+    if (lo < 0) lo = 0; \
+    if (lo > n) lo = n; \
+    if (hi < 0) hi = 0; \
+    if (hi > n) hi = n; \
+    if (hi < lo) hi = lo; \
+    UL_##SUF *r = ul_new_##SUF((uint64_t)(hi - lo)); \
+    for (int64_t k = lo; k < hi; k++) r->elems[k - lo] = u->elems[k]; \
+    return r; \
+}
+
+UL_DEF(i64, int64_t)
+UL_DEF(u64, uint64_t)
+UL_DEF(f64, double)
+UL_DEF(u8, uint8_t)
+
+#undef UL_DEF
+
+static UL_i64 *ul_range_i64(int64_t lo, int64_t hi, int incl) {
+    int64_t n = hi - lo + (incl ? 1 : 0);
+    if (n < 0) n = 0;
+    UL_i64 *u = ul_new_i64((uint64_t)n);
+    for (int64_t k = 0; k < n; k++) u->elems[k] = lo + k;
+    return u;
+}
+
+static UL_i64 *ul_from_val_i64(Val *v) {
+    if (!v || v->tag != T_LIST) return ul_new_i64(0);
+    UL_i64 *u = ul_new_i64((uint64_t)v->len);
+    for (long k = 0; k < v->len; k++) u->elems[k] = (int64_t)v->elems[k]->i;
+    return u;
+}
+static UL_u64 *ul_from_val_u64(Val *v) {
+    if (!v || v->tag != T_LIST) return ul_new_u64(0);
+    UL_u64 *u = ul_new_u64((uint64_t)v->len);
+    for (long k = 0; k < v->len; k++) u->elems[k] = (uint64_t)v->elems[k]->i;
+    return u;
+}
+static UL_f64 *ul_from_val_f64(Val *v) {
+    if (!v || v->tag != T_LIST) return ul_new_f64(0);
+    UL_f64 *u = ul_new_f64((uint64_t)v->len);
+    for (long k = 0; k < v->len; k++)
+        u->elems[k] = v->elems[k]->tag == T_FLOAT ? v->elems[k]->f : (double)v->elems[k]->i;
+    return u;
+}
+static UL_u8 *ul_from_val_u8(Val *v) {
+    if (!v || v->tag != T_LIST) return ul_new_u8(0);
+    UL_u8 *u = ul_new_u8((uint64_t)v->len);
+    for (long k = 0; k < v->len; k++) u->elems[k] = (uint8_t)v->elems[k]->i;
+    return u;
+}
+
+static void ul_writeback_i64(Val *l, UL_i64 *u) {
+    if (!l || l->tag != T_LIST) return;
+    l->len = 0;
+    for (uint64_t k = 0; k < u->len; k++) list_push(l, mk_int(u->elems[k]));
+}
+static void ul_writeback_u64(Val *l, UL_u64 *u) {
+    if (!l || l->tag != T_LIST) return;
+    l->len = 0;
+    for (uint64_t k = 0; k < u->len; k++) list_push(l, mk_int((int64_t)u->elems[k]));
+}
+static void ul_writeback_f64(Val *l, UL_f64 *u) {
+    if (!l || l->tag != T_LIST) return;
+    l->len = 0;
+    for (uint64_t k = 0; k < u->len; k++) list_push(l, mk_float(u->elems[k]));
+}
+static void ul_writeback_u8(Val *l, UL_u8 *u) {
+    if (!l || l->tag != T_LIST) return;
+    l->len = 0;
+    for (uint64_t k = 0; k < u->len; k++) list_push(l, mk_int((int64_t)u->elems[k]));
+}

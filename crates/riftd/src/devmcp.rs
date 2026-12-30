@@ -268,6 +268,66 @@ pub fn dev_tools() -> Json {
             "Run test/prop/verify suites; returns summary + failures (with schedules for races).",
             schema(vec![("target", s()), ("filter", s()), ("blame", obj(vec![("type", js("boolean")), ("default", Json::Bool(false))]))], &[]),
         ),
+        tool(
+            "rift_refactor",
+            "Verified whole-program refactors. op='rename' (default): rename a fn/type/enum symbol — rewrites the declaration, same-module references, qualified `mod::name` references, and bare references in modules without their own same-named symbol. op='add_param': add a parameter ('param'='name: Type', 'default'=expr spliced at every call site, 'position'='end'|'start') to a fn and all its call sites in one transaction. op='change_ret': rewrite a fn's declared return type ('new_ret'=type text); body rets are yours to fix and verification reports mismatches. All ops verify the WHOLE program before writing (verify_mode 'check' default, 'test' also runs suites in memory, 'prove' also checks Tier-2 obligations, 'none' blind-writes); any failure rolls back and writes nothing. dry_run=true plans + verifies without writing. Returns {ok, renamed|param_added|ret_changed, to, op, files, edits, diagnostics, rolled_back}.",
+            schema(
+                vec![
+                    ("symbol", sdesc("Symbol to refactor, e.g. 'add' or 'mod::add'")),
+                    ("new_name", sdesc("New short name for op='rename' (must be a valid identifier)")),
+                    (
+                        "op",
+                        obj(vec![
+                            ("type", js("string")),
+                            (
+                                "enum",
+                                Json::Array(vec![js("rename"), js("add_param"), js("change_ret")]),
+                            ),
+                            ("default", js("rename")),
+                            ("description", js("rename (default) | add_param | change_ret")),
+                        ]),
+                    ),
+                    ("param", sdesc("For op='add_param': 'name: Type' declaration text")),
+                    ("default", sdesc("For op='add_param': default expression spliced at every call site")),
+                    (
+                        "position",
+                        obj(vec![
+                            ("type", js("string")),
+                            ("enum", Json::Array(vec![js("end"), js("start")])),
+                            ("default", js("end")),
+                            ("description", js("For op='add_param': where to insert the new parameter")),
+                        ]),
+                    ),
+                    ("new_ret", sdesc("For op='change_ret': new return type text, e.g. 'u64?' or 'Result[u64, str]'")),
+                    (
+                        "verify_mode",
+                        obj(vec![
+                            ("type", js("string")),
+                            (
+                                "enum",
+                                Json::Array(vec![js("check"), js("test"), js("prove"), js("none")]),
+                            ),
+                            ("default", js("check")),
+                        ]),
+                    ),
+                    (
+                        "dry_run",
+                        obj(vec![
+                            ("type", js("boolean")),
+                            ("default", Json::Bool(false)),
+                            ("description", js("Plan + verify only; write nothing")),
+                        ]),
+                    ),
+                    (
+                        "lock_spec",
+                        obj(vec![("type", js("boolean")), ("default", Json::Bool(false))]),
+                    ),
+                    ("filter", s()),
+                    ("target", s()),
+                ],
+                &["symbol", "new_name"],
+            ),
+        ),
     ])
 }
 
@@ -459,7 +519,7 @@ impl DevMcp {
         let known = matches!(
             name,
             "rift_map" | "rift_impact" | "rift_slice" | "rift_patch" | "rift_check" | "rift_mutate"
-                | "rift_test" | "rift_tx" | "rift_equiv"
+                | "rift_test" | "rift_tx" | "rift_equiv" | "rift_refactor"
         );
         if !known {
             // §5.3 fallback: unknown tools proxy to Python first.
@@ -496,6 +556,7 @@ impl DevMcp {
             "rift_test" => self.tool_test(args),
             "rift_tx" => self.tool_tx(args),
             "rift_equiv" => self.tool_equiv(args),
+            "rift_refactor" => self.tool_refactor(args),
             _ => Ok(err_dict(&format!("unknown tool '{}'", name))),
         }
     }
@@ -692,6 +753,11 @@ impl DevMcp {
         let by_file = group_diags_by_file(&loaded.diags, &loaded.filemap);
         let mut applied: i64 = 0;
         let mut changed: Vec<Json> = Vec::new();
+        // (module, display, abspath, new text) for store refresh:
+        // files are written to DISK here, but the daemon's in-memory
+        // ItemStore would keep serving the pre-fix text (unfixed
+        // signatures) until re-indexed.
+        let mut refresh: Vec<(String, String, String, String)> = Vec::new();
         for entry in &loaded.files {
             let abspath = match &entry.abspath {
                 Some(a) => a,
@@ -707,7 +773,21 @@ impl DevMcp {
                 applied += if n > 0 { n as i64 } else { 1 };
                 changed.push(js(&entry.display));
                 std::fs::write(abspath, &new_src).map_err(|e| CallErr::Msg(format!("{}", e)))?;
+                refresh.push((
+                    entry.module.clone(),
+                    entry.display.clone(),
+                    abspath.clone(),
+                    new_src,
+                ));
             }
+        }
+        if !refresh.is_empty() {
+            let _ = self.with_store(&target, |store| {
+                for (module, display, abspath, new_src) in &refresh {
+                    let _ = store.index_file(module, display, abspath, new_src);
+                }
+                Ok(())
+            });
         }
         let reloaded = match load_program(&target) {
             Ok(l) => l,
@@ -952,12 +1032,15 @@ impl DevMcp {
                     }
                     std::fs::write(&item.abspath, &updated_src)
                         .map_err(|e| CallErr::Msg(format!("{}", e)))?;
-                    if auto_fixed > 0 {
-                        // Keep the cached store in sync with the
-                        // post-fix text (the in-memory splice still
-                        // holds the unfixed replacement). fixed_src
-                        // already parsed clean, so index_file's lex
-                        // cannot fail here.
+                    // Keep the cached store byte-identical to what
+                    // was written, unconditionally: the in-memory
+                    // splice holds the pre-auto-fix text, so serving
+                    // from the store without re-indexing would hand
+                    // later calls an unfixed signature. Skipped when
+                    // the bytes already match (preserves item order);
+                    // index_file's lex cannot fail — the written
+                    // text just parsed clean.
+                    if store.files.get(&item.abspath) != Some(&updated_src) {
                         let _ = store.index_file(
                             &item.module,
                             &item.file,
@@ -1903,6 +1986,473 @@ impl DevMcp {
         }
         result_pairs.push(("rolled_back".to_string(), Json::Bool(false)));
         Ok(Json::Object(result_pairs))
+    }
+
+    fn tool_refactor(&self, args: &Json) -> CResult<Json> {
+        // v0.5 rename refactor: plan token edits over the store's
+        // file texts (rift_core::refactor), verify the whole
+        // program in memory (tx pattern), then write touched files
+        // only on success; any failure restores the store snapshot
+        // and writes nothing. dry_run verifies then restores.
+        let target = self.target_of(args);
+        let mode: String = match args.get("verify_mode") {
+            Some(Json::Str(s)) if !s.is_empty() => s.clone(),
+            Some(v) if json_truthy(Some(v)) => py_str_of(v),
+            _ => "check".to_string(),
+        };
+        if !matches!(mode.as_str(), "check" | "test" | "prove" | "none") {
+            return Ok(err_dict(&format!("bad verify_mode '{}'", mode)));
+        }
+        let dry_run = arg_truthy(args, "dry_run");
+        let lock_spec = arg_truthy(args, "lock_spec");
+        let verify = mode != "none";
+        let symbol = arg_string(args, "symbol", "");
+        let new_name = arg_string(args, "new_name", "");
+        // op: "rename" (default) | "add_param" | "change_ret".
+        // add_param needs param ("name: Type") + default (expr)
+        // + optional position ("end" default | "start");
+        // change_ret needs new_ret (type text). Both apply to fn
+        // symbols only and splice the declaration plus every
+        // recognized call site (change_ret: declaration only).
+        let op = arg_string(args, "op", "rename");
+        let param_decl = arg_string(args, "param", "");
+        let default_expr = arg_string(args, "default", "");
+        let position = arg_string(args, "position", "end");
+        let new_ret = arg_string(args, "new_ret", "");
+        if !matches!(op.as_str(), "rename" | "add_param" | "change_ret") {
+            return Ok(err_dict(&format!(
+                "E090: rift_refactor op must be rename|add_param|change_ret, not '{}'",
+                op
+            )));
+        }
+        if symbol.is_empty() {
+            return Ok(err_dict("rift_refactor needs a symbol"));
+        }
+        if op == "rename" {
+            if new_name.is_empty() {
+                return Ok(err_dict("rift_refactor needs a new_name"));
+            }
+            if !rift_core::refactor::valid_new_name(&new_name) {
+                return Ok(err_dict(&format!(
+                    "E090: '{}' is not a valid identifier",
+                    new_name
+                )));
+            }
+        }
+        let verb_key = match op.as_str() {
+            "add_param" => "param_added",
+            "change_ret" => "ret_changed",
+            _ => "renamed",
+        };
+
+        fn agent_diags(diags: &[Diagnostic], filemap: &[(String, String)]) -> Vec<Json> {
+            emit_diags(diags, filemap, true)
+                .iter()
+                .map(|l| Json::parse(l).unwrap_or(Json::Null))
+                .collect()
+        }
+
+        enum RFPhase {
+            Done(Json),
+            Prepared {
+                snapshot: (HashMap<String, String>, Vec<String>, Vec<IndexedItem>),
+                old_qname: String,
+                new_qname: String,
+                touched: Vec<String>,
+                metas: Vec<(String, String, String)>, // (abspath, module, display)
+                edit_count: usize,
+                prepared_files: Vec<(String, rift_core::ast::FileAst)>,
+                filemap: Vec<(String, String)>,
+                parse_err: Option<Json>,
+            },
+        }
+
+        let phase = self.with_store(&target, |store| -> CResult<RFPhase> {
+            let item: IndexedItem = match store.resolve(&symbol) {
+                Some(it) => it.clone(),
+                None => {
+                    return Ok(RFPhase::Done(e090_dict(&format!(
+                        "E091: symbol '{}' not found",
+                        symbol
+                    ))));
+                }
+            };
+            if op != "rename" {
+                if item.kind != "fn" {
+                    return Ok(RFPhase::Done(err_dict(&format!(
+                        "E090: rift_refactor {} applies to fn symbols, not '{}' ({})",
+                        op, symbol, item.kind
+                    ))));
+                }
+            } else if !matches!(item.kind.as_str(), "fn" | "type" | "enum") {
+                return Ok(RFPhase::Done(err_dict(&format!(
+                    "E090: rift_refactor renames fn/type/enum symbols, not '{}' ({})",
+                    symbol, item.kind
+                ))));
+            }
+            let new_qname = if op == "rename" {
+                format!("{}::{}", item.module, new_name)
+            } else {
+                item.symbol.clone()
+            };
+            if op == "rename" && store.resolve(&new_qname).is_some() {
+                return Ok(RFPhase::Done(err_dict(&format!(
+                    "E090: symbol '{}' already exists",
+                    new_qname
+                ))));
+            }
+            let mut meta: HashMap<String, (String, String)> = HashMap::new();
+            let mut defining: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+            for it in &store.items {
+                meta.insert(
+                    it.abspath.clone(),
+                    (it.module.clone(), it.file.clone()),
+                );
+                if it.name == item.name && matches!(it.kind.as_str(), "fn" | "type" | "enum") {
+                    defining.insert(it.module.clone());
+                }
+            }
+            let mut files: Vec<rift_core::refactor::RenameFile> = Vec::new();
+            let mut metas: Vec<(String, String, String)> = Vec::new();
+            for (ap, text) in &store.files {
+                if let Some((module, display)) = meta.get(ap) {
+                    files.push(rift_core::refactor::RenameFile {
+                        module: module.clone(),
+                        abspath: ap.clone(),
+                        src: text.clone(),
+                    });
+                    metas.push((ap.clone(), module.clone(), display.clone()));
+                }
+            }
+            let plan = match op.as_str() {
+                "add_param" => rift_core::refactor::plan_add_param(
+                    &files,
+                    &item.module,
+                    &item.name,
+                    &param_decl,
+                    &default_expr,
+                    &position,
+                    &defining,
+                ),
+                "change_ret" => rift_core::refactor::plan_change_ret(
+                    &files,
+                    &item.module,
+                    &item.name,
+                    &new_ret,
+                ),
+                _ => rift_core::refactor::plan_rename(
+                    &files,
+                    &item.module,
+                    &item.name,
+                    &new_name,
+                    &defining,
+                ),
+            };
+            let plan = match plan {
+                Ok(p) => p,
+                Err(m) => return Ok(RFPhase::Done(err_dict(&format!("E090: {}", m)))),
+            };
+            let snapshot = store.snapshot();
+            let mut by_ap: HashMap<String, String> = plan.new_srcs.iter().cloned().collect();
+            let mut touched: Vec<String> = Vec::new();
+            for (ap, text) in by_ap.drain() {
+                store.files.insert(ap.clone(), text);
+                touched.push(ap);
+            }
+            touched.sort();
+            let touched_metas: Vec<(String, String, String)> = metas
+                .iter()
+                .filter(|(ap, _, _)| touched.contains(ap))
+                .cloned()
+                .collect();
+            if !verify && !dry_run {
+                // Blind write: no prepared texts needed.
+                return Ok(RFPhase::Prepared {
+                    snapshot,
+                    old_qname: item.symbol.clone(),
+                    new_qname,
+                    touched,
+                    metas: touched_metas,
+                    edit_count: plan.edit_count,
+                    prepared_files: Vec::new(),
+                    filemap: Vec::new(),
+                    parse_err: None,
+                });
+            }
+            let mut texts: Vec<(String, String, String, String)> = Vec::new();
+            for (ap, text) in &store.files {
+                if let Some((module, display)) = meta.get(ap) {
+                    texts.push((
+                        ap.clone(),
+                        module.clone(),
+                        display.clone(),
+                        text.clone(),
+                    ));
+                }
+            }
+            let (prepared_files, filemap, parse_err) = Self::tx_prepare(&texts);
+            Ok(RFPhase::Prepared {
+                snapshot,
+                old_qname: item.symbol.clone(),
+                new_qname,
+                touched,
+                metas: touched_metas,
+                edit_count: plan.edit_count,
+                prepared_files,
+                filemap,
+                parse_err,
+            })
+        })?;
+
+        let (snapshot, old_qname, new_qname, touched, metas, edit_count, mut prepared_files, filemap, parse_err) =
+            match phase {
+                RFPhase::Done(p) => return Ok(p),
+                RFPhase::Prepared {
+                    snapshot,
+                    old_qname,
+                    new_qname,
+                    touched,
+                    metas,
+                    edit_count,
+                    prepared_files,
+                    filemap,
+                    parse_err,
+                } => (
+                    snapshot,
+                    old_qname,
+                    new_qname,
+                    touched,
+                    metas,
+                    edit_count,
+                    prepared_files,
+                    filemap,
+                    parse_err,
+                ),
+            };
+        let files_disp: Vec<Json> = metas.iter().map(|(_, _, d)| js(d)).collect();
+        let snap_type = snapshot.clone();
+        let do_rollback = |snap: &(HashMap<String, String>, Vec<String>, Vec<IndexedItem>)| -> CResult<()> {
+            let snap = snap.clone();
+            self.with_store(&target, |store| {
+                store.restore(snap);
+                Ok(())
+            })
+        };
+        macro_rules! rf_fail {
+            ($pairs:expr) => {{
+                do_rollback(&snap_type)?;
+                let mut pairs = $pairs;
+                pairs.push(("rolled_back".to_string(), Json::Bool(true)));
+                return Ok(Json::Object(pairs));
+            }};
+        }
+
+        let mut extra_pairs: Vec<(String, Json)> =
+            vec![("op".to_string(), js(&op))];
+        match op.as_str() {
+            "add_param" => {
+                extra_pairs.push(("param".to_string(), js(&param_decl)));
+                extra_pairs.push(("default".to_string(), js(&default_expr)));
+            }
+            "change_ret" => {
+                extra_pairs.push(("new_ret".to_string(), js(&new_ret)));
+            }
+            _ => {}
+        }
+        if verify {
+            if let Some(perr) = parse_err {
+                rf_fail!(vec![
+                    ("ok".to_string(), Json::Bool(false)),
+                    (verb_key.to_string(), js(&old_qname)),
+                    ("to".to_string(), js(&new_qname)),
+                    ("diagnostics".to_string(), Json::Array(vec![perr])),
+                ]);
+            }
+            let mut checker = prepare_program(&mut prepared_files);
+            if lock_spec {
+                let dir = rift_core::loader::target_dir(&target);
+                let sds = rift_core::loader::spec_lock_diags(&checker.prog, &dir);
+                if !sds.is_empty() {
+                    let dobjs = agent_diags(&sds, &filemap);
+                    rf_fail!(vec![
+                        ("ok".to_string(), Json::Bool(false)),
+                        (verb_key.to_string(), js(&old_qname)),
+                        ("to".to_string(), js(&new_qname)),
+                        ("diagnostics".to_string(), Json::Array(dobjs)),
+                    ]);
+                }
+            }
+            let mut vdiags = checker.check_program();
+            if !vdiags.is_empty() {
+                let dir = rift_core::loader::target_dir(&target);
+                vdiags.extend(rift_core::loader::firewall_diags(&dir, &checker.prog));
+            }
+            if !vdiags.is_empty() {
+                let dobjs = agent_diags(&vdiags, &filemap);
+                rf_fail!(vec![
+                    ("ok".to_string(), Json::Bool(false)),
+                    (verb_key.to_string(), js(&old_qname)),
+                    ("to".to_string(), js(&new_qname)),
+                    ("diagnostics".to_string(), Json::Array(dobjs)),
+                ]);
+            }
+            if mode == "prove" {
+                let entries = rift_interp::prove::prove_program(&checker.prog, true);
+                let mut pdiags: Vec<Json> = Vec::new();
+                let mut status = "skipped".to_string();
+                for entry in &entries {
+                    if entry.symbol == new_qname {
+                        status = entry.status.clone();
+                        for ob in &entry.detail {
+                            if ob.status == "refuted" {
+                                let mut d: Vec<(String, Json)> = vec![
+                                    (
+                                        "id".to_string(),
+                                        js(if ob.kind == "termination" {
+                                            "E221"
+                                        } else {
+                                            "E230"
+                                        }),
+                                    ),
+                                    ("sym".to_string(), js(&new_qname)),
+                                    ("kind".to_string(), js(&ob.kind)),
+                                    ("line".to_string(), Json::Int(ob.line as i128)),
+                                    ("msg".to_string(), js(&ob.msg)),
+                                ];
+                                if let Some(ins) = &ob.fix {
+                                    d.push((
+                                        "fix".to_string(),
+                                        obj(vec![("ins", js(ins))]),
+                                    ));
+                                }
+                                pdiags.push(Json::Object(d));
+                            }
+                        }
+                    }
+                }
+                extra_pairs.push(("prove".to_string(), js(&status)));
+                if !pdiags.is_empty() {
+                    let mut pairs: Vec<(String, Json)> = vec![
+                        ("ok".to_string(), Json::Bool(false)),
+                        (verb_key.to_string(), js(&old_qname)),
+                        ("to".to_string(), js(&new_qname)),
+                        ("diagnostics".to_string(), Json::Array(pdiags)),
+                    ];
+                    pairs.extend(extra_pairs);
+                    rf_fail!(pairs);
+                }
+            }
+            if mode == "test" {
+                let filter = arg_filter(args, "filter");
+                let t = self.tx_run_tests(&mut checker, filter.as_deref(), &target);
+                let tok = matches!(t.get("ok"), Some(Json::Bool(true)));
+                extra_pairs.push(("test".to_string(), t));
+                if !tok {
+                    let mut pairs: Vec<(String, Json)> = vec![
+                        ("ok".to_string(), Json::Bool(false)),
+                        (verb_key.to_string(), js(&old_qname)),
+                        ("to".to_string(), js(&new_qname)),
+                        ("diagnostics".to_string(), Json::Array(vec![])),
+                    ];
+                    pairs.extend(extra_pairs);
+                    rf_fail!(pairs);
+                }
+            }
+            if dry_run {
+                do_rollback(&snap_type)?;
+                let mut pairs: Vec<(String, Json)> = vec![
+                    ("ok".to_string(), Json::Bool(true)),
+                    ("dry_run".to_string(), Json::Bool(true)),
+                    (verb_key.to_string(), js(&old_qname)),
+                    ("to".to_string(), js(&new_qname)),
+                    ("files".to_string(), Json::Array(files_disp.clone())),
+                    ("edits".to_string(), Json::Int(edit_count as i128)),
+                    ("diagnostics".to_string(), Json::Array(vec![])),
+                    ("rolled_back".to_string(), Json::Bool(true)),
+                ];
+                pairs.extend(extra_pairs);
+                return Ok(Json::Object(pairs));
+            }
+        }
+
+        if dry_run {
+            // verify_mode=none + dry_run reaches here (the verify
+            // block returns earlier for checked modes).
+            do_rollback(&snap_type)?;
+            return Ok(obj(vec![
+                ("ok", Json::Bool(true)),
+                ("dry_run", Json::Bool(true)),
+                (verb_key, js(&old_qname)),
+                ("to", js(&new_qname)),
+                ("files", Json::Array(files_disp)),
+                ("edits", Json::Int(edit_count as i128)),
+                ("diagnostics", Json::Array(vec![])),
+                ("rolled_back", Json::Bool(true)),
+            ]));
+        }
+
+        // Write touched files from the (mutated) store texts; on
+        // OSError restore the on-disk originals and roll back.
+        let texts: Vec<(String, String)> = self.with_store(&target, |store| {
+            Ok(touched
+                .iter()
+                .map(|ap| {
+                    (
+                        ap.clone(),
+                        store.files.get(ap).cloned().unwrap_or_default(),
+                    )
+                })
+                .collect())
+        })?;
+        let backups: Vec<(String, String)> = touched
+            .iter()
+            .map(|ap| {
+                (
+                    ap.clone(),
+                    snapshot.0.get(ap).cloned().unwrap_or_default(),
+                )
+            })
+            .collect();
+        for (ap, text) in &texts {
+            if let Err(e) = std::fs::write(ap, text) {
+                for (bap, btext) in &backups {
+                    let _ = std::fs::write(bap, btext);
+                }
+                rf_fail!(vec![
+                    ("ok".to_string(), Json::Bool(false)),
+                    (verb_key.to_string(), js(&old_qname)),
+                    ("to".to_string(), js(&new_qname)),
+                    (
+                        "error".to_string(),
+                        js(&format!("rift_refactor write failed: {}", e)),
+                    ),
+                    ("diagnostics".to_string(), Json::Array(vec![])),
+                ]);
+            }
+        }
+        // Re-index touched files so later resolves see the new name.
+        let metas2 = metas.clone();
+        let texts2: Vec<(String, String)> = texts.clone();
+        let _ = self.with_store(&target, |store| {
+            for (ap, module, display) in &metas2 {
+                if let Some(text) = texts2.iter().find(|(a, _)| a == ap).map(|(_, t)| t) {
+                    let _ = store.index_file(module, display, ap, text);
+                }
+            }
+            Ok(())
+        });
+        let mut pairs: Vec<(String, Json)> = vec![
+            ("ok".to_string(), Json::Bool(true)),
+            (verb_key.to_string(), js(&old_qname)),
+            ("to".to_string(), js(&new_qname)),
+            ("files".to_string(), Json::Array(files_disp)),
+            ("edits".to_string(), Json::Int(edit_count as i128)),
+            ("diagnostics".to_string(), Json::Array(vec![])),
+            ("rolled_back".to_string(), Json::Bool(false)),
+        ];
+        pairs.extend(extra_pairs);
+        Ok(Json::Object(pairs))
     }
 
     fn tool_test(&self, args: &Json) -> CResult<Json> {

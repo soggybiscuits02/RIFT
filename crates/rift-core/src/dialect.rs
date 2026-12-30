@@ -88,6 +88,15 @@ fn scan(src: &[u8]) -> (Vec<u8>, Vec<(bool, i32, Option<usize>)>) {
             }
             continue;
         }
+        if c == b'=' && i + 1 < n && src[i + 1] == b'>' {
+            // match-arm reflex `=>` -> `->` (length-preserving;
+            // `>=` and `==` unaffected, strings/comments handled
+            // by earlier branches)
+            out[i] = b'-';
+            out[i + 1] = b'>';
+            i += 2;
+            continue;
+        }
         if c == b'(' || c == b'[' || c == b'{' {
             depth += 1;
             i += 1;
@@ -368,9 +377,105 @@ fn elif_pass(text: &str) -> String {
 
 /// Dialect-normalize `src`. Preserving mode: token swaps + colon
 /// insertion. Full mode additionally restructures elif chains.
+/// Index of the `#` comment start on one line (outside strings).
+fn comment_start(b: &[u8]) -> Option<usize> {
+    let mut in_str = false;
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        if in_str {
+            if c == b'\\' {
+                i += 2;
+                continue;
+            }
+            if c == b'"' {
+                in_str = false;
+            }
+        } else if c == b'"' {
+            in_str = true;
+        } else if c == b'#' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Rebuild pass for reflexes `scan` cannot do in-place (they change
+/// length): `nil` -> `None`, trailing `;` strip. String/comment
+/// aware. Only runs on dialect-fallback paths (raw parse already
+/// failed), so valid programs using `nil` as an identifier are
+/// never rewritten.
+fn lexical_pass(text: &str) -> String {
+    text.split('\n')
+        .map(|line| {
+            let b = line.as_bytes();
+            let mut out: Vec<u8> = Vec::with_capacity(b.len() + 4);
+            let mut i = 0usize;
+            let mut in_str = false;
+            while i < b.len() {
+                let c = b[i];
+                if in_str {
+                    out.push(c);
+                    if c == b'\\' && i + 1 < b.len() {
+                        out.push(b[i + 1]);
+                        i += 2;
+                        continue;
+                    }
+                    if c == b'"' {
+                        in_str = false;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if c == b'"' {
+                    in_str = true;
+                    out.push(c);
+                    i += 1;
+                    continue;
+                }
+                if c == b'#' {
+                    out.extend_from_slice(&b[i..]);
+                    break;
+                }
+                if is_ident_start(c) {
+                    let mut j = i + 1;
+                    while j < b.len() && is_ident_cont(b[j]) {
+                        j += 1;
+                    }
+                    if &b[i..j] == b"nil" && (i == 0 || b[i - 1] != b'.') {
+                        out.extend_from_slice(b"None");
+                    } else {
+                        out.extend_from_slice(&b[i..j]);
+                    }
+                    i = j;
+                    continue;
+                }
+                out.push(c);
+                i += 1;
+            }
+            // Strip trailing semicolons (before any comment).
+            let mut s = String::from_utf8_lossy(&out).into_owned();
+            loop {
+                let code_end = comment_start(s.as_bytes()).unwrap_or(s.len());
+                let code = s[..code_end].trim_end();
+                if code.ends_with(';') {
+                    let cut = code.len() - 1;
+                    s = format!("{}{}", &s[..cut], &s[cut + 1..]);
+                } else {
+                    break;
+                }
+            }
+            s
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 pub fn normalize_source(src: &str, full: bool) -> String {
     let (out_b, _) = scan(src.as_bytes());
     let text = String::from_utf8_lossy(&out_b).into_owned();
+    let text = lexical_pass(&text);
     let text = colon_pass(&text);
     if full {
         elif_pass(&text)
@@ -426,6 +531,33 @@ mod tests {
     #[test]
     fn dialect_parses_full() {
         let f = parse_source_dialect(DIALECT, "main", "main.rf").expect("dialect parses");
+        assert_eq!(f.items.len(), 1);
+    }
+
+    #[test]
+    fn reflexive_fixups() {
+        // `nil`, match-arm `=>`, trailing `;` (reflexes from
+        // Python/Rust/TS habits) normalize to canonical RIFT.
+        let src = "fn f(x: i64) -> i64:\n  ret nil;\n";
+        let out = normalize_source(src, false);
+        assert!(out.contains("None"), "{}", out);
+        assert!(!out.contains(';'), "{}", out);
+        assert!(!out.contains("nil"), "{}", out);
+
+        let src2 = "fn g(x: i64) -> str:\n  match x:\n    1 => \"one\"\n    _ => \"other\"\n";
+        let out2 = normalize_source(src2, false);
+        assert!(out2.contains("1 ->"), "{}", out2);
+        assert!(!out2.contains("=>"), "{}", out2);
+
+        // Strings and comments are never rewritten.
+        let src3 = "fn h() -> str:\n  # nil => note;\n  ret \"nil => ;\"\n";
+        let out3 = normalize_source(src3, false);
+        assert!(out3.contains("\"nil => ;\""), "{}", out3);
+        assert!(out3.contains("# nil => note;"), "{}", out3);
+
+        // The normalized reflex program parses.
+        let src4 = "def f(x: i64) -> str\n  match x\n    1 => \"one\"\n    _ => \"other\"\n";
+        let f = parse_source_dialect(src4, "main", "main.rf").expect("reflex parses");
         assert_eq!(f.items.len(), 1);
     }
 

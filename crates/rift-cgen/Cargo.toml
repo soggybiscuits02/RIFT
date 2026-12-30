@@ -1,6 +1,6 @@
 [package]
 name = "rift-cgen"
-version = "0.4.0"
+version = "0.5.1"
 edition = "2021"
 license = "MIT"
 description = "RIFT RIR -> C codegen (byte-parity port of src/rift/cgen.py, RUST_PORT.md M4c)"

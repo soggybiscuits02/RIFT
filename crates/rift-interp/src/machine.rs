@@ -42,6 +42,9 @@ const CAP_EFFECT: &[(&str, &str)] = &[
     ("log", "Log"),
     ("io", "IO"),
     ("env", "IO"),
+    // v0.5 std batteries (Rust-only)
+    ("proc", "Proc"),
+    ("db", "DB"),
 ];
 
 const SCHED_OPS: &[&str] = &[
@@ -2452,7 +2455,7 @@ impl<'a> Machine<'a> {
             "upper" => Ok(Value::Str(py_str(obj).to_uppercase())),
             "lower" => Ok(Value::Str(py_str(obj).to_lowercase())),
             "strip" | "trim" => Ok(Value::Str(py_str(obj).trim().to_string())),
-            "eq" | "equals" | "hash" | "to_json" | "to_cli" => {
+            "eq" | "equals" | "hash" | "to_json" | "to_cli" | "to_sql_params" => {
                 let suffix = if method == "equals" { "eq" } else { method };
                 let mut tnames: Vec<String> = Vec::new();
                 if let Value::Dict(_) = obj {
@@ -2573,6 +2576,13 @@ impl<'a> Machine<'a> {
                 ))
             }
             "env" => self.ctx.dispatch("IO", "env", args, sym),
+            // v0.5: tag of a payload-enum/Result dict or bare enum
+            // (lowerer-emitted for `Int(n)` pattern tests; never
+            // traps — None when the value has no tag).
+            "__enum_tag" => Ok(enum_tag_of(&a0o)),
+            "regex.is_match" | "regex.find" | "regex.find_all" | "regex.replace" => {
+                crate::regex_engine::builtin(&mut self.ctx, name, args, sym)
+            }
             "json.encode" => Ok(Value::Str(to_json(&a0).dumps(false))),
             "json.decode" => {
                 let text = match &a0 {
@@ -2588,6 +2598,14 @@ impl<'a> Machine<'a> {
                         return self.ctx.dispatch(&eff, op, args, sym);
                     }
                 }
+                // v0.5 payload-enum variant construction (`Int(5)`):
+                // variant of exactly one payload enum -> dict value
+                // {__type__: <Enum>, tag: <Variant>, value: <arg>}.
+                if !name.contains('.') {
+                    if let Some(v) = self.payload_variant_value(name, &a0o) {
+                        return Ok(v);
+                    }
+                }
                 Err(RiftTrap::new(
                     "E162",
                     format!("unknown builtin '{}'", name),
@@ -2595,6 +2613,29 @@ impl<'a> Machine<'a> {
                 ))
             }
         }
+    }
+
+    /// v0.5: construct a payload-enum variant value when `name` is
+    /// a variant of exactly one payload enum in the program.
+    fn payload_variant_value(&self, name: &str, arg: &Value) -> Option<Value> {
+        let prog = self.prog?;
+        let mut found: Option<&String> = None;
+        for en in &prog.payload_enums {
+            if let Some(vs) = prog.enums.get(en) {
+                if vs.iter().any(|v| v == name) {
+                    if found.is_some() {
+                        return None;
+                    }
+                    found = Some(en);
+                }
+            }
+        }
+        let en = found?;
+        Some(Value::dict_from_strs(vec![
+            ("__type__".to_string(), Value::Str(en.clone())),
+            ("tag".to_string(), Value::Str(name.to_string())),
+            ("value".to_string(), arg.clone()),
+        ]))
     }
 
     fn json_decode(&mut self, text: &str, typeargs: &[String], sym: &str) -> TResult<Value> {
@@ -2670,6 +2711,19 @@ impl<'a> Machine<'a> {
             }
             other => from_json_raw(other),
         }
+    }
+}
+
+/// v0.5: tag string of an enum-ish value (payload dicts carry
+/// `tag`; bare variants are `Value::Enum`), else None. Never traps.
+fn enum_tag_of(v: &Value) -> Value {
+    match v {
+        Value::Enum(s) => Value::Str(s.clone()),
+        Value::Dict(_) => match dget_str(v, "tag") {
+            Some(Value::Str(s)) => Value::Str(s),
+            _ => Value::None,
+        },
+        _ => Value::None,
     }
 }
 

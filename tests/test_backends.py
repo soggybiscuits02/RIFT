@@ -1107,6 +1107,133 @@ class TestScalarFastPath(unittest.TestCase):
                             f"{name}: {err}")
 
 
+RUST_BIN = os.path.join(ROOT, "target", "release", "rift")
+
+
+@unittest.skipUnless(os.path.exists(RUST_BIN), "Rust binary required")
+class TestUnboxedLists(unittest.TestCase):
+    """Rust-only unboxed ~[T] cgen (SPEC.md sec.11 divergence):
+    scalar-path fns over ~[i64] params/locals emit flat UL_*
+    storage instead of boxed Val lists. Behavior must match the
+    interpreter exactly, including mutation visibility through
+    the Val* adapter copy-back."""
+
+    def _rust_run(self, src):
+        with tempfile.TemporaryDirectory() as td:
+            target = os.path.join(td, "app.rf")
+            with open(target, "w") as fh:
+                fh.write(src)
+            env = dict(os.environ)
+            env["RIFT_NO_DAEMON"] = "1"
+            a = subprocess.run([RUST_BIN, "run", target], cwd=td,
+                               capture_output=True, text=True, timeout=300, env=env)
+            self.assertEqual(a.returncode, 0, a.stderr)
+            bpath = os.path.join(td, "app")
+            b = subprocess.run([RUST_BIN, "build", target, "-o", bpath], cwd=td,
+                               capture_output=True, text=True, timeout=300, env=env)
+            self.assertEqual(b.returncode, 0, b.stderr)
+            c = subprocess.run([bpath], cwd=td, capture_output=True, text=True, timeout=60)
+            self.assertEqual(c.returncode, 0, c.stderr)
+            self.assertEqual(c.stdout, a.stdout)
+            return a.stdout
+
+    def _check(self, src, expected):
+        out = self._rust_run(src)
+        self.assertEqual(out.splitlines(), expected)
+        lines, err = run_interpreted(src)
+        self.assertIsNone(err)
+        self.assertEqual(lines, expected)
+
+    def test_ul_param_sum(self):
+        self._check("""fn sum(xs: ~[i64]) -> i64:
+  mut s: i64 = 0
+  for x in xs:
+    s = s + x
+  ret s
+
+fn main() !IO:
+  mut xs: ~[i64] = [1, 2, 3, 4]
+  print(str(sum(xs)))
+""", ["10"])
+
+    def test_ul_mutation_visible_to_caller(self):
+        self._check("""fn add1(xs: ~[i64]) -> i64:
+  xs.push(9)
+  mut t: i64 = 0
+  for x in xs:
+    t = t + x
+  ret t
+
+fn main() !IO:
+  mut xs: ~[i64] = [1, 2]
+  let s = add1(xs)
+  print(str(s))
+  print(str(xs.len()))
+""", ["12", "3"])
+
+    def test_ul_local_build_slice_indexset(self):
+        self._check("""fn f(n: i64) -> i64:
+  mut ys: ~[i64] = [10, 20, 30, 40]
+  ys[1] = 99
+  ys.push(50)
+  let w = ys.slice(1, 4)
+  mut t: i64 = 0
+  for x in w:
+    t = t + x
+  mut u: i64 = 0
+  for x in ys:
+    u = u + x
+  ret t + u
+
+fn main() !IO:
+  print(str(f(3)))
+""", ["398"])
+
+    def _emit_c(self, src):
+        with tempfile.TemporaryDirectory() as td:
+            target = os.path.join(td, "app.rf")
+            with open(target, "w") as fh:
+                fh.write(src)
+            cpath = os.path.join(td, "app.c")
+            env = dict(os.environ)
+            env["RIFT_NO_DAEMON"] = "1"
+            r = subprocess.run([RUST_BIN, "build", target, "--emit-c", "-o", cpath],
+                               cwd=td, capture_output=True, text=True,
+                               timeout=300, env=env)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            with open(cpath) as fh:
+                return fh.read()
+
+    def test_ul_emission_engages(self):
+        c = self._emit_c("""fn sum(xs: ~[i64]) -> i64:
+  mut s: i64 = 0
+  for x in xs:
+    s = s + x
+  ret s
+
+fn main() !IO:
+  mut xs: ~[i64] = [1, 2, 3]
+  print(str(sum(xs)))
+""")
+        self.assertIn("UL_i64", c)
+        self.assertIn("ul_from_val_i64", c)
+
+    def test_boxed_param_stays_boxed(self):
+        # Heap [i64] params keep the boxed ABI (mutations stay
+        # visible through the shared Val list): no UL section.
+        c = self._emit_c("""fn sum(xs: [i64]) -> i64:
+  mut s: i64 = 0
+  for x in xs:
+    s = s + x
+  ret s
+
+fn main() !IO:
+  mut xs: [i64] = [1, 2, 3]
+  print(str(sum(xs)))
+""")
+        self.assertNotIn("UL_i64", c)
+
+
 class TestContractParity(unittest.TestCase):
     """req/ens/old() lowered to native guards: identical traps and
     snapshot semantics on interp, native, native-threaded, WASI."""

@@ -138,6 +138,18 @@ pub struct CGen<'a> {
     pub consts: HashMap<i64, Json>,
     pub lambda_caps: HashMap<String, Vec<String>>,
     pub lambda_ids: HashMap<String, i64>,
+    /// v0.5 feature detection over the RIR (std/proc, std/regex,
+    /// std/db usage) — gates the extra C runtime sections so
+    /// battery-free programs emit byte-identical C to v0.4.
+    pub uses_proc: bool,
+    pub uses_regex: bool,
+    pub uses_db: bool,
+    /// Set by `compute_scalar` when any scalar-path fn uses an
+    /// unboxed `~[T]` list kind — gates `RUNTIME_UL_C`.
+    pub uses_ul: bool,
+    /// Baked `!Proc` grant for native binaries: None = deny,
+    /// Some([]) = allow all, Some(list) = binary allowlist.
+    pub proc_allow: Option<Vec<String>>,
 }
 
 impl<'a> CGen<'a> {
@@ -167,9 +179,22 @@ impl<'a> CGen<'a> {
             consts: HashMap::new(),
             lambda_caps: HashMap::new(),
             lambda_ids: HashMap::new(),
+            uses_proc: false,
+            uses_regex: false,
+            uses_db: false,
+            uses_ul: false,
+            proc_allow: None,
         };
+        let (up, ur, ud) = scan_v05_features(fns);
+        cg.uses_proc = up;
+        cg.uses_regex = ur;
+        cg.uses_db = ud;
         cg.structs_c = cg.struct_tables();
         cg
+    }
+
+    pub fn set_proc_allow(&mut self, allow: Option<Vec<String>>) {
+        self.proc_allow = allow;
     }
 
     pub fn fn_get(&self, qname: &str) -> Option<&'a RirFn> {
@@ -190,8 +215,61 @@ pub fn generate_c(
     proven: &HashSet<String>,
     total_fns: &HashSet<String>,
 ) -> CResult<String> {
+    generate_c_ex(prog, fns, entry_qname, threaded, release, proven, total_fns, None)
+}
+
+/// `generate_c` with a baked `!Proc` grant for the native binary
+/// (None = deny all proc.run with E903, Some([]) = allow any,
+/// Some(list) = binary allowlist matched on name/basename).
+#[allow(clippy::too_many_arguments)]
+pub fn generate_c_ex(
+    prog: &Prog,
+    fns: &[(String, RirFn)],
+    entry_qname: &str,
+    threaded: bool,
+    release: bool,
+    proven: &HashSet<String>,
+    total_fns: &HashSet<String>,
+    proc_allow: Option<Vec<String>>,
+) -> CResult<String> {
     let mut cg = CGen::new(prog, fns, threaded, release, proven, total_fns);
+    cg.set_proc_allow(proc_allow);
     cg.generate(entry_qname)
+}
+
+/// Scan RIR for v0.5 battery usage: (proc, regex, db).
+fn scan_v05_features(fns: &[(String, RirFn)]) -> (bool, bool, bool) {
+    let (mut up, mut ur, mut ud) = (false, false, false);
+    for (_q, fn_) in fns {
+        for (_bid, blk) in &fn_.blocks {
+            for inst in &blk.insts {
+                match ig(inst, "op") {
+                    Some(Json::Str(op)) if op == "call" => {
+                        if let Some(Json::Str(c)) = ig(inst, "callee") {
+                            if c.starts_with("std::proc.") {
+                                up = true;
+                            } else if c.starts_with("std::regex.") {
+                                ur = true;
+                            } else if c.starts_with("std::db.") {
+                                ud = true;
+                            }
+                        }
+                    }
+                    Some(Json::Str(op)) if op == "mockbegin" => {
+                        if let Some(Json::Str(cap)) = ig(inst, "cap") {
+                            if cap == "Proc" {
+                                up = true;
+                            } else if cap == "DB" {
+                                ud = true;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    (up, ur, ud)
 }
 
 // --------------------------------------------------------------- compile_c
@@ -248,10 +326,10 @@ pub fn find_zig() -> Option<Vec<String>> {
 
 /// Content-addressed native object cache (v0.4 #1): native builds
 /// compile the generated C to `~/.rift/cache/native/<key>.o`
-/// (key = blake2b of opt level | threaded | link args | C source),
-/// so repeat builds — across projects and across the Python/Rust
-/// engines, which share the key format — run cc only on a cache
-/// miss and link the cached object thereafter. The `.c` sidecar
+/// (key = blake2b of CGEN_EPOCH | opt level | threaded | link args
+/// | C source), so repeat builds across projects run cc only on a
+/// cache miss and link the cached object thereafter. (The Python
+/// engine's key has no epoch — see `CGEN_EPOCH`.) The `.c` sidecar
 /// sits next to the object for debugging. `$RIFT_CACHE_DIR`
 /// overrides the base; `RIFT_NO_NATIVE_CACHE=1` disables.
 pub fn native_cache_dir() -> Option<std::path::PathBuf> {
@@ -264,6 +342,15 @@ pub fn native_cache_dir() -> Option<std::path::PathBuf> {
         .map(|h| std::path::PathBuf::from(h).join(".rift").join("cache").join("native"))
 }
 
+/// Codegen epoch for the native object cache. Bump whenever
+/// compile/link assumptions change (cc flags, runtime-helper ABI,
+/// driver behavior) — even if the generated C happens to be
+/// unchanged — so an upgraded binary can never reuse a stale `.o`.
+/// The frozen Python engine keeps the pre-epoch key format, so
+/// after an epoch bump the engines no longer share `.o` filenames
+/// (one recompile per C body per engine; results identical).
+pub const CGEN_EPOCH: &str = "cg2";
+
 fn native_cache_key(
     csrc: &str,
     target: &str,
@@ -271,9 +358,10 @@ fn native_cache_key(
     threaded: bool,
     release: bool,
 ) -> String {
-    let _ = target; // native-only cache; key format shared with Python
+    let _ = target; // native-only cache
     rift_core::hash::content_hash(&format!(
-        "native-v1|{}|{}|{}|{}",
+        "native-v1|{}|{}|{}|{}|{}",
+        CGEN_EPOCH,
         if release { "-O3" } else { "-O2" },
         if threaded { "1" } else { "0" },
         link_args.join(","),
@@ -312,6 +400,28 @@ fn run_compile_cmd(cmd: &[String]) -> CResult<()> {
 }
 
 /// `cgen.compile_c`. Returns `out_path` on success.
+/// v0.5 std/db link fallback: when `-lsqlite3` is present in the
+/// link args, return the same args with the glibc versioned-soname
+/// form (`-l:libsqlite3.so.0`) for hosts lacking the dev symlink.
+fn sqlite_fallback_args(link_args: &[String]) -> Option<Vec<String>> {
+    if link_args.iter().any(|a| a == "-lsqlite3") {
+        Some(
+            link_args
+                .iter()
+                .map(|a| {
+                    if a == "-lsqlite3" {
+                        "-l:libsqlite3.so.0".to_string()
+                    } else {
+                        a.clone()
+                    }
+                })
+                .collect(),
+        )
+    } else {
+        None
+    }
+}
+
 pub fn compile_c(
     csrc: &str,
     out_path: &str,
@@ -345,20 +455,21 @@ pub fn compile_c(
                         let key =
                             native_cache_key(csrc, target, link_args, threaded, release);
                         let obj_path = dir.join(format!("{}.o", key));
-                        let link_cmd = |obj: &std::path::Path| -> Vec<String> {
-                            let mut c: Vec<String> = vec![
-                                cc.clone(),
-                                obj.to_string_lossy().into_owned(),
-                                "-o".to_string(),
-                                out_path.to_string(),
-                            ];
-                            if threaded {
-                                c.push("-pthread".to_string());
-                            }
-                            c.extend(link_args.iter().cloned());
-                            c.push("-lm".to_string());
-                            c
-                        };
+                        let link_cmd =
+                            |obj: &std::path::Path, largs: &[String]| -> Vec<String> {
+                                let mut c: Vec<String> = vec![
+                                    cc.clone(),
+                                    obj.to_string_lossy().into_owned(),
+                                    "-o".to_string(),
+                                    out_path.to_string(),
+                                ];
+                                if threaded {
+                                    c.push("-pthread".to_string());
+                                }
+                                c.extend(largs.iter().cloned());
+                                c.push("-lm".to_string());
+                                c
+                            };
                         if !obj_path.exists() {
                             let c_path = dir.join(format!("{}.c", key));
                             if std::fs::write(&c_path, csrc).is_ok() {
@@ -393,8 +504,21 @@ pub fn compile_c(
                             }
                         }
                         if obj_path.exists() {
-                            run_compile_cmd(&link_cmd(&obj_path))?;
-                            return Ok(out_path.to_string());
+                            match run_compile_cmd(&link_cmd(&obj_path, link_args)) {
+                                Ok(()) => return Ok(out_path.to_string()),
+                                Err(e) => {
+                                    // v0.5 std/db: hosts with only
+                                    // the versioned soname (no
+                                    // libsqlite3.so dev symlink)
+                                    // retry -lsqlite3 as
+                                    // -l:libsqlite3.so.0 (glibc ld).
+                                    if let Some(alt) = sqlite_fallback_args(link_args) {
+                                        run_compile_cmd(&link_cmd(&obj_path, &alt))?;
+                                        return Ok(out_path.to_string());
+                                    }
+                                    return Err(e);
+                                }
+                            }
                         }
                     }
                 }
@@ -421,8 +545,29 @@ pub fn compile_c(
             }
             cmd.extend(link_args.iter().cloned());
             cmd.push("-lm".to_string());
-            run_compile_cmd(&cmd)?;
-            Ok(out_path.to_string())
+            match run_compile_cmd(&cmd) {
+                Ok(()) => Ok(out_path.to_string()),
+                Err(e) => {
+                    if let Some(alt) = sqlite_fallback_args(link_args) {
+                        let mut cmd2: Vec<String> = cmd
+                            .iter()
+                            .map(|a| {
+                                if a == "-lsqlite3" {
+                                    "-l:libsqlite3.so.0".to_string()
+                                } else {
+                                    a.clone()
+                                }
+                            })
+                            .collect();
+                        let _ = &mut cmd2;
+                        let _ = alt;
+                        run_compile_cmd(&cmd2)?;
+                        Ok(out_path.to_string())
+                    } else {
+                        Err(e)
+                    }
+                }
+            }
         }
         "wasi" => {
             if threaded {
