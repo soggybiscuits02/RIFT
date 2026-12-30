@@ -298,6 +298,16 @@ that had the binary. A `blood` llm_eval track would need native
 Blood — the wasm REPL lacks the file/tool semantics the other
 tracks exercise.)
 
+## Closing the interpreter gap
+
+Blood's VM lowers each function once into packed `u64` instruction
+words (`compiler/eval/bytecode.blood`); RIFT's VM re-discovers
+every instruction from string-keyed JSON per step. Full research,
+cost catalogue, and the phased fix (Phase 1 micro-fixes landed;
+Phase 2 = decode-once typed instructions with a slow-path
+fallback, targeting ≤ Blood's 1.7 s in native code):
+[`INTERP_SPEEDUP.md`](INTERP_SPEEDUP.md).
+
 ## Verdict
 
 Blood is the closest thing to a sibling project RIFT has: same bet

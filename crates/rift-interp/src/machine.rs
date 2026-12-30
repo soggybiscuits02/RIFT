@@ -1139,11 +1139,32 @@ impl ExecFrame {
     }
 
     fn slot_get(&self, name: &str) -> Value {
-        dget(&self.slots.borrow(), &Value::Str(name.to_string())).unwrap_or(Value::None)
+        // Str-keyed scan without allocating a key Value per access
+        // (the old dget path built Value::Str(name.to_string()) on
+        // every slot read). Semantics identical: first Str-key match
+        // wins, missing reads as None.
+        let slots = self.slots.borrow();
+        for (k, v) in slots.iter() {
+            if let Value::Str(k) = k {
+                if k == name {
+                    return v.clone();
+                }
+            }
+        }
+        Value::None
     }
 
     fn slot_set(&self, name: &str, v: Value) {
-        dset(&mut self.slots.borrow_mut(), Value::Str(name.to_string()), v);
+        let mut slots = self.slots.borrow_mut();
+        for (k, val) in slots.iter_mut() {
+            if let Value::Str(k) = k {
+                if k == name {
+                    *val = v;
+                    return;
+                }
+            }
+        }
+        slots.push((Value::Str(name.to_string()), v));
     }
 
     fn pending_propagates(&self) -> bool {
@@ -1262,10 +1283,15 @@ fn exec_step(m: &mut Machine, e: &mut ExecFrame, children: &mut Vec<Frame>) -> T
             // Rc, not the Json) so no per-inst clone is needed.
             let inst_ref = &blk.insts[e.ip];
             e.ip += 1;
-            let op = istr(inst_ref, "op");
+            // Borrow the op str out of the Json (istr cloned a String
+            // per instruction on the hot path).
+            let op: &str = match inst_ref.get("op") {
+                Some(Json::Str(s)) => s,
+                _ => "",
+            };
             match exec_inst(m, e, inst_ref, &op, children)? {
                 InstFlow::Next => {
-                    if op != "parbegin" && m.sched_active() && SCHED_OPS.contains(&op.as_str()) {
+                    if op != "parbegin" && m.sched_active() && SCHED_OPS.contains(op) {
                         return Ok(FrameStep::Yield(YieldEv::Sched(sched_desc(inst_ref))));
                     }
                     continue;
@@ -1342,12 +1368,18 @@ fn exec_inst(
             e.set_reg(dst, v);
         }
         "load" => {
-            let slot = istr(inst, "slot");
-            let v = e.slot_get(&slot);
+            let slot: &str = match inst.get("slot") {
+                Some(Json::Str(s)) => s,
+                _ => "",
+            };
+            let v = e.slot_get(slot);
             e.set_reg(dst, v);
         }
         "store" => {
-            let slot = istr(inst, "slot");
+            let slot: &str = match inst.get("slot") {
+                Some(Json::Str(s)) => s,
+                _ => "",
+            };
             let v = e.opt_reg(inst, "src");
             if m.ctx.blame {
                 let line = match inst.get("span") {
@@ -1358,12 +1390,12 @@ fn exec_inst(
                 m.blame_rec(Json::Object(vec![
                     ("ev".to_string(), Json::Str("store".to_string())),
                     ("sym".to_string(), Json::Str(sym.clone())),
-                    ("slot".to_string(), Json::Str(slot.clone())),
+                    ("slot".to_string(), Json::Str(slot.to_string())),
                     ("val".to_string(), Json::Str(val)),
                     ("line".to_string(), line),
                 ]));
             }
-            e.slot_set(&slot, v);
+            e.slot_set(slot, v);
         }
         "alloc" | "reusealloc" => {
             m.ctx.charge_mem(iint_or(inst, "size", 32) as i128, &sym)?;
@@ -1485,10 +1517,13 @@ fn exec_inst(
             }
         }
         "binop" => {
-            let bop = istr(inst, "bin");
+            let bop: &str = match inst.get("bin") {
+                Some(Json::Str(s)) => s,
+                _ => "",
+            };
             let a = e.reg(iint(inst, "a"));
             let b = e.reg(iint(inst, "b"));
-            let v = m.binop(&bop, &a, &b, &sym)?;
+            let v = m.binop(bop, &a, &b, &sym)?;
             e.set_reg(dst, v);
         }
         "unop" => {
