@@ -8,17 +8,18 @@
 //!
 //!   init check run sandbox record replay test equiv build fmt
 //!   map impact slice patch mutate eval spec daemon dev-mcp
+//!   mcp tools bindgen migrate import-py import-ts
 //!
 //! `rift check` (plain) auto-daemonizes: on first use it spawns a
 //! detached `rift daemon` (idle-exit after 15m, `RIFT_DAEMON_IDLE_SECS`
 //! to tune, 0 disables) bound to a per-target AF_UNIX socket and
 //! answers `rift_check` over it; later invocations are a socket
 //! round-trip. `RIFT_NO_DAEMON=1` / `check --no-daemon` forces the
-//! in-process path. The Python-implementation-only surfaces
-//! (`mcp` public @tool server, `tools`, `bindgen`, `migrate`,
-//! `import-py`/`import-ts`, `--zipapp`/`--lib` packaging) are not
-//! reimplemented natively and fail with E095 pointing at
-//! `python3 -m rift`.
+//! in-process path. The remaining Python-CLI surfaces (`mcp`
+//! public @tool server, `tools`, `bindgen`, `migrate`,
+//! `import-py`/`import-ts`, `--zipapp`/`--lib` packaging) are
+//! reimplemented natively (Option C, zero-Python parity) over the
+//! same engines.
 
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -42,6 +43,11 @@ use rift_core::types::{prepare_program, Checker, Prog};
 use rift_interp::machine::Machine;
 use rift_interp::runtime::Ctx;
 use rift_interp::{find_main, lower_cached, make_ctx};
+
+mod bindgen;
+mod mcp;
+mod migrate;
+mod zipapp;
 
 const VERSION: &str = "0.3.0";
 const SPEC_COMPACT: &str = include_str!("spec_compact.txt");
@@ -1394,12 +1400,6 @@ fn cmd_build(rest: &[String], g: &G) -> i32 {
     if !gate(&loaded, g) {
         return 1;
     }
-    if zipapp {
-        return e095(
-            g.agent,
-            "--zipapp/--lib packaging needs the Python runtime (use `python3 -m rift build --zipapp`)",
-        );
-    }
     let stem = loaded
         .files
         .first()
@@ -1415,6 +1415,25 @@ fn cmd_build(rest: &[String], g: &G) -> i32 {
         })
         .unwrap_or_else(|| "app".to_string());
     let out = o.out.clone().unwrap_or(stem);
+    if zipapp {
+        // cli.cmd_build --zipapp/--lib: self-contained Python zipapp
+        let sources: Vec<(String, String, String)> = loaded
+            .files
+            .iter()
+            .map(|f| (f.display.clone(), f.module.clone(), f.source.clone()))
+            .collect();
+        let bytes = zipapp::build_zipapp_bytes(&sources);
+        if let Err(e) = std::fs::write(&out, &bytes) {
+            eprintln!("error: {}", e);
+            return 1;
+        }
+        let _ = std::fs::set_permissions(
+            &out,
+            std::fs::Permissions::from_mode(0o755),
+        );
+        println!("built {} (self-contained rift executable, zipapp)", out);
+        return 0;
+    }
     let link_args = link_args_of(&o);
     if wasm && o.threaded {
         return e095(g.agent, "threaded par not supported on wasm32-wasi");
@@ -1608,6 +1627,247 @@ fn cmd_fmt(rest: &[String], g: &G) -> i32 {
         }
     }
     rc
+}
+
+/// Python `[Errno N] ...: 'path'` rendering of an OSError.
+fn python_os_error(e: &std::io::Error, path: &str) -> String {
+    match e.raw_os_error() {
+        Some(errno) => {
+            let what = match errno {
+                1 => "Operation not permitted",
+                2 => "No such file or directory",
+                13 => "Permission denied",
+                20 => "Not a directory",
+                21 => "Is a directory",
+                17 => "File exists",
+                28 => "No space left on device",
+                _ => "I/O error",
+            };
+            format!("[Errno {}] {}: '{}'", errno, what, path)
+        }
+        None => format!("{}", e),
+    }
+}
+
+fn cmd_tools(rest: &[String], g: &G) -> i32 {
+    let p = P::parse(rest, &["format"]);
+    let target = p.pos1(0).unwrap_or_else(|| ".".to_string());
+    let loaded = match load_or_report(&target, g) {
+        Some(l) => l,
+        None => return 1,
+    };
+    if !gate(&loaded, g) {
+        return 1;
+    }
+    let tools = mcp::public_tools(&mcp::build_tools(&loaded.checker.prog));
+    let fmt = p
+        .val("format")
+        .filter(|f| !f.is_empty())
+        .unwrap_or_else(|| "mcp".to_string());
+    let field = |t: &Json, key: &str| t.get(key).cloned().unwrap_or(Json::Null);
+    let desc = |t: &Json| {
+        t.get("description")
+            .cloned()
+            .unwrap_or_else(|| js(""))
+    };
+    let out: Json = match fmt.as_str() {
+        "jsonschema" => Json::Array(
+            tools
+                .iter()
+                .map(|t| {
+                    obj(vec![
+                        ("name", field(t, "name")),
+                        ("description", desc(t)),
+                        ("parameters", field(t, "inputSchema")),
+                    ])
+                })
+                .collect(),
+        ),
+        "openai" => Json::Array(
+            tools
+                .iter()
+                .map(|t| {
+                    obj(vec![
+                        ("type", js("function")),
+                        (
+                            "function",
+                            obj(vec![
+                                ("name", field(t, "name")),
+                                ("description", desc(t)),
+                                ("parameters", field(t, "inputSchema")),
+                            ]),
+                        ),
+                    ])
+                })
+                .collect(),
+        ),
+        "anthropic" => Json::Array(
+            tools
+                .iter()
+                .map(|t| {
+                    obj(vec![
+                        ("name", field(t, "name")),
+                        ("description", desc(t)),
+                        ("input_schema", field(t, "inputSchema")),
+                    ])
+                })
+                .collect(),
+        ),
+        _ => obj(vec![("tools", Json::Array(tools))]),
+    };
+    println!("{}", out.dumps(false));
+    0
+}
+
+fn cmd_mcp(rest: &[String], g: &G) -> i32 {
+    let p = P::parse(rest, &[]);
+    let target = p.pos1(0).unwrap_or_else(|| ".".to_string());
+    let loaded = match load_or_report(&target, g) {
+        Some(l) => l,
+        None => return 1,
+    };
+    if !gate(&loaded, g) {
+        return 1;
+    }
+    if p.bools.contains("schema") {
+        let tools = mcp::public_tools(&mcp::build_tools(&loaded.checker.prog));
+        let doc = obj(vec![("tools", Json::Array(tools))]);
+        println!("{}", mcp::dumps_indent2(&doc));
+        return 0;
+    }
+    let fns = lower_cached(&loaded.checker, &loaded.root);
+    let stdin = std::io::stdin();
+    let mut input = stdin.lock();
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    mcp::serve_stdio(&loaded.checker.prog, &fns, &mut out, &mut input)
+}
+
+fn cmd_bindgen(rest: &[String], _g: &G) -> i32 {
+    let p = P::parse(rest, &[]);
+    let path = match p.pos1(0) {
+        Some(h) => h,
+        None => {
+            eprintln!("usage: rift bindgen <header.h> [-o out]");
+            return 2;
+        }
+    };
+    let text = match std::fs::read(&path) {
+        Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+        Err(e) => {
+            eprintln!(
+                "error: bindgen: cannot read {}: {}",
+                path,
+                python_os_error(&e, &path)
+            );
+            return 1;
+        }
+    };
+    let base = std::path::Path::new(&path)
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.clone());
+    let out_text = bindgen::bindgen_header(&text, &base);
+    match p.val("out") {
+        Some(dest) => {
+            if let Err(e) = std::fs::write(&dest, &out_text) {
+                eprintln!(
+                    "error: bindgen: cannot write {}: {}",
+                    dest,
+                    python_os_error(&e, &dest)
+                );
+                return 1;
+            }
+            println!("wrote {} (rift bindgen)", dest);
+        }
+        None => print!("{}", out_text),
+    }
+    0
+}
+
+fn cmd_migrate(rest: &[String], _g: &G) -> i32 {
+    let p = P::parse(rest, &["to"]);
+    let target = p.pos1(0).unwrap_or_else(|| ".".to_string());
+    let to_v = p
+        .val("to")
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "0.2.0".to_string());
+    let apply = p.bools.contains("apply");
+    let files = match discover_files(&target) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("error: {}", e);
+            return 1;
+        }
+    };
+    let mut changed_files = 0usize;
+    let mut total = 0usize;
+    for f in &files {
+        let (new_src, n) = migrate::migrate_source(&f.source, &to_v);
+        if n > 0 {
+            if let Some(abspath) = &f.abspath {
+                total += n;
+                changed_files += 1;
+                if apply {
+                    if let Err(e) = std::fs::write(abspath, &new_src) {
+                        eprintln!("error: {}", e);
+                        return 1;
+                    }
+                }
+            }
+        }
+    }
+    println!(
+        "migrate to {}: {} replacement(s) in {} file(s){}",
+        to_v,
+        total,
+        changed_files,
+        if apply { "" } else { " (dry run; pass --apply)" }
+    );
+    0
+}
+
+fn cmd_import(rest: &[String], ts: bool) -> i32 {
+    let p = P::parse(rest, &[]);
+    let file = match p.pos1(0) {
+        Some(f) => f,
+        None => {
+            eprintln!(
+                "usage: rift import-{} <file> [-o out]",
+                if ts { "ts" } else { "py" }
+            );
+            return 2;
+        }
+    };
+    let text = match std::fs::read_to_string(&file) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("error: {}", python_os_error(&e, &file));
+            return 1;
+        }
+    };
+    let out = if ts {
+        migrate::import_ts(&text)
+    } else {
+        match migrate::import_py(&text) {
+            Ok(o) => o,
+            Err(e) => {
+                eprintln!("error: {}", e);
+                return 1;
+            }
+        }
+    };
+    match p.val("out") {
+        Some(dest) => {
+            if let Err(e) = std::fs::write(&dest, &out) {
+                eprintln!("error: {}", e);
+                return 1;
+            }
+            println!("wrote {}", dest);
+        }
+        None => print!("{}", out),
+    }
+    0
 }
 
 fn cmd_map(rest: &[String], g: &G) -> i32 {
@@ -2023,7 +2283,7 @@ commands:\n\
   replay [target] [--trace trace.rlog]\n\
   test [target] [filter] [--fuel N] [--iterations N]\n\
   equiv [target] <old> <new> [--all] [--prove] [--fuel N] [--iterations N] [--seed N]\n\
-  build [target] [-o out] [--release] [--wasm] [--threaded] [--link-obj F]... [--link L]...\n\
+  build [target] [-o out] [--release] [--wasm] [--threaded] [--link-obj F]... [--link L]... [--zipapp|--lib]\n\
   fmt [files...] [--check] [--stdout]  (`-` formats stdin)\n\
   map [target] [--level full|modules] [--module M] [--query Q]\n\
   impact <symbol> [target]\n\
@@ -2033,12 +2293,19 @@ commands:\n\
   eval [--fuel N] <source...>\n\
   spec                             compact spec for agents\n\
   daemon <socket> [target]         dev-mcp socket server (auto-daemonized by check)\n\
-  dev-mcp [target]                 dev-mcp tools over MCP stdio\n\
+  dev-mcp [target]                 dev-mcp tools over MCP stdio
+  tools [target] [--format mcp|openai|anthropic|jsonschema]
+                                     export @tool fns for an agent SDK
+  mcp [target] [--schema]            @tool MCP server over stdio (--schema prints the tools JSON)
+  bindgen <header.h> [-o out]        C header -> extern fn declarations
+  migrate [target] [--to V] [--apply]
+                                     0.2.0 scaffolding migration (dry run by default)
+  import-py <file.py> [-o out]       Python subset -> RIFT scaffold
+  import-ts <file.ts> [-o out]       TypeScript subset -> RIFT scaffold\n\
   --version                        print version\n\n\
 global: --agent (or RIFT_AGENT=1) NDJSON diagnostics; --lock-spec refuses\n\
 locked req/ens/@total/@verify/@equiv header changes (E092).\n\
-Python-only surfaces (mcp @tool server, tools, bindgen, migrate,\n\
-import-py/import-ts, build --zipapp/--lib): use `python3 -m rift`.",
+",
         VERSION
     )
 }
@@ -2110,6 +2377,12 @@ fn real_main() -> i32 {
         "mutate" => cmd_mutate(rest, &g),
         "eval" => cmd_eval(rest, &g),
         "spec" => cmd_spec(),
+        "tools" => cmd_tools(rest, &g),
+        "mcp" => cmd_mcp(rest, &g),
+        "bindgen" => cmd_bindgen(rest, &g),
+        "migrate" => cmd_migrate(rest, &g),
+        "import-py" => cmd_import(rest, false),
+        "import-ts" => cmd_import(rest, true),
         "daemon" => {
             let p = P::parse(rest, &[]);
             match p.pos1(0) {
@@ -2129,22 +2402,8 @@ fn real_main() -> i32 {
             riftd::server::serve_mcp_stdio(&target, g.python_sock.clone())
         }
         other => {
-            let py_only = [
-                "mcp", "tools", "bindgen", "migrate", "import-py", "import-ts",
-            ]
-            .contains(&other);
-            if py_only {
-                e095(
-                    g.agent,
-                    &format!(
-                        "`rift {}` is implemented by the Python runtime; use `python3 -m rift {}` (native equivalents: `rift dev-mcp`, `rift check`, `rift equiv`, `rift build`)",
-                        other, other
-                    ),
-                )
-            } else {
-                eprintln!("rift: unknown command '{}'\n\n{}", other, usage());
-                2
-            }
+            eprintln!("rift: unknown command '{}'\n\n{}", other, usage());
+            2
         }
     }
 }

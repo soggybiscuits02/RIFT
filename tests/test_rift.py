@@ -1925,6 +1925,86 @@ test "fib(10) == 55":
         r = self._rift(["run", d], cwd="/")
         self.assertEqual(r.stdout, "10\n")
 
+    def test_tools_and_mcp_schema_parity(self):
+        # Option C: the formerly Python-only (E095) surfaces are
+        # native now and byte-identical to the Python CLI.
+        d = self._proj('@tool\npub fn add(a: u64, b: u64) -> u64:\n'
+                       '  ret a + b\n\n'
+                       '@tool\npub fn neg(x: i64) -> i64:\n  req x != 0\n'
+                       '  ret -x\n')
+        for args in (["tools"], ["tools", "--format", "openai"],
+                     ["tools", "--format", "anthropic"],
+                     ["tools", "--format", "jsonschema"],
+                     ["mcp", "--schema"]):
+            a = self._rift(args + [d], cwd="/")
+            b = cli(args + [d], cwd="/")
+            self.assertEqual(a.returncode, 0, a.stderr + b.stderr)
+            self.assertEqual(a.stdout, b.stdout, args)
+            self.assertEqual(a.stderr, b.stderr, args)
+
+    def test_mcp_stdio_parity(self):
+        d = self._proj('@tool\npub fn add(a: u64, b: u64) -> u64:\n'
+                       '  ret a + b\n\n'
+                       '@tool\npub fn neg(x: i64) -> i64:\n  req x != 0\n'
+                       '  ret -x\n')
+        reqs = "\n".join([
+            '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}',
+            '{"jsonrpc":"2.0","id":2,"method":"ping"}',
+            '{"jsonrpc":"2.0","id":3,"method":"tools/list"}',
+            '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"add","arguments":{"a":2,"b":40}}}',
+            '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"neg","arguments":{"x":0}}}',
+            '{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"nope","arguments":{}}}',
+            '{"jsonrpc":"2.0","id":7,"method":"bogus"}',
+            '{"jsonrpc":"2.0","method":"bogus"}',
+        ]) + "\n"
+        a = self._rift(["mcp", d], cwd="/", stdin=reqs)
+        b = cli(["mcp", d], cwd="/", stdin=reqs)
+        self.assertEqual(a.returncode, 0, a.stderr)
+        self.assertEqual(a.stdout, b.stdout)
+
+    def test_bindgen_import_migrate_parity(self):
+        d = self._proj()
+        with open(os.path.join(d, "x.h"), "w") as fh:
+            fh.write("double cos(double x);\nchar *strdup(const char *s);\n"
+                     "int printf_like(const char *fmt, ...);\n")
+        a = self._rift(["bindgen", "x.h"], cwd=d)
+        b = cli(["bindgen", "x.h"], cwd=d)
+        self.assertEqual(a.returncode, 0, a.stderr)
+        self.assertEqual(a.stdout, b.stdout)
+        with open(os.path.join(d, "s.py"), "w") as fh:
+            fh.write('def total(prices: list, t: float) -> float:\n'
+                     '    s = 0.0\n    for p in prices:\n'
+                     '        if p > t:\n            s = s + p\n'
+                     '    return s\n')
+        a = self._rift(["import-py", "s.py"], cwd=d)
+        b = cli(["import-py", "s.py"], cwd=d)
+        self.assertEqual(a.returncode, 0, a.stderr)
+        self.assertEqual(a.stdout, b.stdout)
+        with open(os.path.join(d, "s.ts"), "w") as fh:
+            fh.write('function add(a: number, b: number): number {\n'
+                     '  return a + b;\n}\n')
+        a = self._rift(["import-ts", "s.ts"], cwd=d)
+        b = cli(["import-ts", "s.ts"], cwd=d)
+        self.assertEqual(a.returncode, 0, a.stderr)
+        self.assertEqual(a.stdout, b.stdout)
+        with open(os.path.join(d, "old.rf"), "w") as fh:
+            fh.write('fn main() !IO:\n  println("hi")\n')
+        a = self._rift(["migrate", "."], cwd=d)
+        b = cli(["migrate", "."], cwd=d)
+        self.assertEqual(a.returncode, 0, a.stderr)
+        self.assertEqual(a.stdout, b.stdout)
+
+    def test_build_zipapp_runs(self):
+        d = self._proj('fn main() !IO:\n  print("zip-ok")\n')
+        out = os.path.join(d, "app")
+        r = self._rift(["build", d, "-o", out, "--zipapp"], cwd="/")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("zipapp", r.stdout)
+        run = subprocess.run([out], cwd=d, capture_output=True, text=True,
+                             timeout=60)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(run.stdout, "zip-ok\n")
+
 
 
 class TestDevMcp(unittest.TestCase):

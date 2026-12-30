@@ -310,11 +310,11 @@ Two entry points ship with identical agent/human rendering:
 `python3 -m rift` (the full surface) and the single static native
 binary `rift` (`crates/rift-cli`, built by `scripts/build-rift.sh`;
 ~6 MB, no interpreter startup — cold start ~2 ms). The native
-binary implements `init|check|run|sandbox|record|replay|test|
-equiv|build|fmt|map|impact|slice|patch|mutate|eval|spec|daemon|
-dev-mcp`; the Python-only surfaces (`mcp` public `@tool` server,
-`tools`, `bindgen`, `migrate`, `import-py`/`import-ts`, and
-`build --zipapp|--lib` packaging) fail there with `E095`.
+binary implements the full surface — including the `mcp` public
+`@tool` server, `tools`, `bindgen`, `migrate`, `import-py`/
+`import-ts`, and `build --zipapp|--lib` packaging — with
+byte-identical output (zero-Python parity; `E095` remains only for
+the threaded/wasm/trace mode conflicts).
 
 - `check [--prove] [--emit-smt] [--fix] [--dry-run]` — Tier-0 (+Tier-2
   obligations). Plain `check` auto-daemonizes: the first invocation
