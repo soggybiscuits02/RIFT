@@ -18,7 +18,13 @@ use rift_core::store::{IndexedItem, ItemStore, PatchError};
 use rift_core::types::prepare_program;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
+/// Non-unix: the python-daemon proxy socket is AF_UNIX-only and
+/// unreachable here (proxy_call errors out); dev-mcp over stdio is
+/// unaffected. Alias keeps proxy_call compiling.
+#[cfg(not(unix))]
+type UnixStream = std::net::TcpStream;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -490,6 +496,14 @@ impl DevMcp {
     }
 
     fn proxy_call(&self, tool: &str, arguments: &Json) -> Result<Json, String> {
+        #[cfg(not(unix))]
+        {
+            let _ = (tool, arguments);
+            Err("python daemon proxy needs an AF_UNIX socket (unavailable on this platform)"
+                .to_string())
+        }
+        #[cfg(unix)]
+        {
         let sock = self
             .python_sock
             .clone()
@@ -513,6 +527,7 @@ impl DevMcp {
         }
         let resp = Json::parse(line.trim()).map_err(|e| e)?;
         Ok(resp.get("result").cloned().unwrap_or(Json::Null))
+        }
     }
 
     pub fn call(&self, name: &str, arguments: &Json) -> Result<Json, String> {

@@ -721,10 +721,23 @@ pub fn content_fp(target: &str) -> Result<Vec<(Option<String>, [u8; 16])>, Strin
     Ok(out)
 }
 
+#[cfg(unix)]
+fn file_ino(md: &std::fs::Metadata) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    md.ino()
+}
+
+/// Windows has no inode in std; the fingerprint falls back to
+/// (mtime_ns, size) plus the BLAKE2b content re-hash (content_fp),
+/// which together are collision-safe for freshness checks.
+#[cfg(not(unix))]
+fn file_ino(_md: &std::fs::Metadata) -> u64 {
+    0
+}
+
 /// Stat fingerprint: (abspath, inode, mtime_ns, size) per file,
 /// or None when unavailable (Python returns None likewise).
 pub fn stat_fp(target: &str) -> Option<Vec<(String, u64, i128, u64)>> {
-    use std::os::unix::fs::MetadataExt;
     let files = discover_files(target).ok()?;
     let mut out = Vec::new();
     for e in &files {
@@ -737,7 +750,7 @@ pub fn stat_fp(target: &str) -> Option<Vec<(String, u64, i128, u64)>> {
             },
             Err(_) => return None,
         };
-        out.push((ab.clone(), md.ino(), mtime_ns, md.len()));
+        out.push((ab.clone(), file_ino(&md), mtime_ns, md.len()));
     }
     Some(out)
 }

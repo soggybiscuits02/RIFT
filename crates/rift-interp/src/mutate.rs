@@ -602,13 +602,22 @@ pub fn run_mutation(target: &str, symbol: Option<&str>, max_mutants: i64) -> Res
     }
 
     let total = cands.len() as i128;
-    let survived_count = survived.len() as i128;
-    Ok(Json::Object(vec![
+    let mut fields: Vec<(String, Json)> = vec![
         js("ok", Json::Bool(survived.is_empty())),
         js("symbol", Json::Str(report_symbol)),
         js("total", Json::Int(total)),
         js("killed", Json::Int(killed as i128)),
         js("survived", Json::Array(survived)),
         js("tests_run", Json::Int(test_count as i128)),
-    ]))
+    ];
+    // No tests (and no req/ens contracts) covering the symbol: a
+    // "survived" mutant then means nothing was watching, not that
+    // a real test missed it — say so explicitly for agents.
+    let has_contracts = targets
+        .iter()
+        .any(|(_, decl, _)| !decl.reqs.is_empty() || !decl.enss.is_empty());
+    if test_count == 0 && !has_contracts {
+        fields.push(js("warning", js("zero_tests_covering_symbol")));
+    }
+    Ok(Json::Object(fields))
 }

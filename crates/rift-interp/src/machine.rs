@@ -109,9 +109,6 @@ struct ExecFrame {
     bid: i64,
     ip: usize,
     cur: Option<(i64, Rc<RirBlock>)>,
-    // Per-frame cache of cloned blocks by id: without it every loop
-    // backedge re-cloned the target block's whole instruction list.
-    blk_cache: Vec<(i64, Rc<RirBlock>)>,
     stop_bids: Vec<i64>,
     sizes: Vec<Option<i64>>,
     freed: Vec<i64>,
@@ -243,6 +240,12 @@ pub struct Machine<'a> {
     pub sched_record: Vec<SchedRecord>,
     cur_task: Option<i64>,
     blame_ring: std::collections::VecDeque<Json>,
+    // Per-function caches computed once per Machine (RIR is
+    // immutable after lowering): alloc sizes (was re-parsed from
+    // strings on every call frame) and cloned blocks (was
+    // re-cloned on every frame entry).
+    sizes_cache: HashMap<String, Vec<Option<i64>>>,
+    block_cache: HashMap<String, Vec<(i64, Rc<RirBlock>)>>,
 }
 
 impl<'a> Machine<'a> {
@@ -273,6 +276,8 @@ impl<'a> Machine<'a> {
             sched_record: Vec::new(),
             cur_task: None,
             blame_ring: std::collections::VecDeque::new(),
+            sizes_cache: HashMap::new(),
+            block_cache: HashMap::new(),
         }
     }
 
@@ -292,7 +297,35 @@ impl<'a> Machine<'a> {
             sched_record: Vec::new(),
             cur_task: None,
             blame_ring: std::collections::VecDeque::new(),
+            sizes_cache: HashMap::new(),
+            block_cache: HashMap::new(),
         }
+    }
+
+    fn sizes_for(&mut self, fn_rc: &RirFn) -> Vec<Option<i64>> {
+        if let Some(s) = self.sizes_cache.get(&fn_rc.symbol) {
+            return s.clone();
+        }
+        let s = sizes_map(fn_rc);
+        self.sizes_cache.insert(fn_rc.symbol.clone(), s.clone());
+        s
+    }
+
+    fn block_rc(&mut self, fn_rc: &Rc<RirFn>, bid: i64) -> Option<Rc<RirBlock>> {
+        let entry = self
+            .block_cache
+            .entry(fn_rc.symbol.clone())
+            .or_insert_with(|| {
+                fn_rc
+                    .blocks
+                    .iter()
+                    .map(|(b, blk)| (*b, Rc::new(blk.clone())))
+                    .collect()
+            });
+        entry
+            .iter()
+            .find(|(b, _)| *b == bid)
+            .map(|(_, rc)| rc.clone())
     }
 
     fn decl_of(&self, qname: &str) -> Option<&FnDef> {
@@ -458,9 +491,8 @@ impl<'a> Machine<'a> {
             bid: fn_rc.entry,
             ip: 0,
             cur: None,
-            blk_cache: Vec::new(),
             stop_bids: Vec::new(),
-            sizes: sizes_map(fn_rc),
+            sizes: self.sizes_for(fn_rc),
             freed: Vec::new(),
             owe: 1,
             pending: None,
@@ -853,9 +885,8 @@ fn poll_step(m: &mut Machine, p: &mut PollFrame, children: &mut Vec<Frame>) -> T
             bid: pfn.entry,
             ip: 0,
             cur: None,
-            blk_cache: Vec::new(),
             stop_bids: Vec::new(),
-            sizes: sizes_map(&pfn),
+            sizes: m.sizes_for(&pfn),
             freed: Vec::new(),
             owe: 0,
             pending: None,
@@ -1255,25 +1286,20 @@ fn exec_step(m: &mut Machine, e: &mut ExecFrame, children: &mut Vec<Frame>) -> T
         }
         let need_load = !matches!(&e.cur, Some((bid, _)) if *bid == e.bid);
         if need_load {
-            // Blocks are immutable once lowered; cache the Rc per block
-            // id so loop backedges don't re-clone the block's whole
-            // instruction list on every iteration.
-            if let Some((_, rc)) = e.blk_cache.iter().find(|(bid, _)| *bid == e.bid) {
-                e.cur = Some((e.bid, rc.clone()));
-            } else {
-                match e.fn_rc.block(e.bid) {
-                    Some(b) => {
-                        let rc = Rc::new(b.clone());
-                        e.blk_cache.push((e.bid, rc.clone()));
-                        e.cur = Some((e.bid, rc));
-                    }
-                    None => {
-                        return Err(RiftTrap::new(
-                            "E199",
-                            format!("missing block {}", e.bid),
-                            &e.sym.clone(),
-                        ))
-                    }
+            // Blocks are immutable once lowered; the Machine caches
+            // one Rc per (function, block) for its whole lifetime, so
+            // neither loop backedges nor repeated calls re-clone a
+            // block's instruction list.
+            match m.block_rc(&e.fn_rc, e.bid) {
+                Some(rc) => {
+                    e.cur = Some((e.bid, rc));
+                }
+                None => {
+                    return Err(RiftTrap::new(
+                        "E199",
+                        format!("missing block {}", e.bid),
+                        &e.sym.clone(),
+                    ))
                 }
             }
         }
@@ -1990,8 +2016,9 @@ fn make_sched_par(m: &Machine, e: &ExecFrame, inst: &Json) -> Frame {
             bid: *entry,
             ip: 0,
             cur: None,
-            blk_cache: Vec::new(),
             stop_bids: vec![stop],
+            // m is a shared &Machine here; cold sched path, so
+            // recompute sizes directly instead of via the cache.
             sizes: sizes_map(&e.fn_rc),
             freed: Vec::new(),
             owe: 0,

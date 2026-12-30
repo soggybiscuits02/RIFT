@@ -3058,6 +3058,27 @@ test "grade at boundary passes":
         self.assertFalse(r["ok"])
         self.assertTrue(any(s["op"] == ">=->>" for s in r["survived"]), r["survived"])
 
+    def test_zero_tests_warning(self):
+        # No test fns and no req/ens contracts: survivors mean
+        # "nothing was watching", and the report must say so.
+        from rift.mutate import run_mutation
+        src = self.SRC.split('test "grade at boundary passes"')[0]
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "app.rf")
+            with open(path, "w") as fh:
+                fh.write(src)
+            r = run_mutation(path, "grade", max_mutants=20)
+        self.assertEqual(r["tests_run"], 0)
+        self.assertEqual(r.get("warning"), "zero_tests_covering_symbol")
+        # With a covering test present, no warning.
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "app.rf")
+            with open(path, "w") as fh:
+                fh.write(self.SRC)
+            r2 = run_mutation(path, "grade", max_mutants=20)
+        self.assertGreater(r2["tests_run"], 0)
+        self.assertNotIn("warning", r2)
+
 
 class TestToolsExport(unittest.TestCase):
     """rift tools --format=...: @tool fns for OpenAI/Anthropic SDKs."""

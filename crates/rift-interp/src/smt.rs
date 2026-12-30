@@ -14,24 +14,53 @@ pub const TIMEOUT_MS: i64 = 2000;
 
 pub type Model = HashMap<String, i128>;
 
-fn which(cmd: &str) -> Option<String> {
+#[cfg(unix)]
+fn is_executable(p: &std::path::Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
-    if cmd.contains('/') {
+    p.is_file()
+        && std::fs::metadata(p)
+            .map(|m| m.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false)
+}
+
+#[cfg(not(unix))]
+fn is_executable(p: &std::path::Path) -> bool {
+    // Windows: executability is by extension (see exe_candidates);
+    // a plain file at a PATHEXT-suffixed name qualifies.
+    p.is_file()
+}
+
+#[cfg(windows)]
+fn exe_candidates(cmd: &str) -> Vec<String> {
+    vec![
+        cmd.to_string(),
+        format!("{}.exe", cmd),
+        format!("{}.bat", cmd),
+        format!("{}.cmd", cmd),
+        format!("{}.com", cmd),
+    ]
+}
+
+#[cfg(not(windows))]
+fn exe_candidates(cmd: &str) -> Vec<String> {
+    vec![cmd.to_string()]
+}
+
+fn which(cmd: &str) -> Option<String> {
+    if cmd.contains(std::path::is_separator) {
         let p = std::path::Path::new(cmd);
-        if p.is_file()
-            && std::fs::metadata(p).map(|m| m.permissions().mode() & 0o111 != 0).unwrap_or(false)
-        {
+        if is_executable(p) {
             return Some(cmd.to_string());
         }
         return None;
     }
     let path_var = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {
-        let cand = dir.join(cmd);
-        if cand.is_file()
-            && std::fs::metadata(&cand).map(|m| m.permissions().mode() & 0o111 != 0).unwrap_or(false)
-        {
-            return Some(cand.to_string_lossy().into_owned());
+        for name in exe_candidates(cmd) {
+            let cand = dir.join(&name);
+            if is_executable(&cand) {
+                return Some(cand.to_string_lossy().into_owned());
+            }
         }
     }
     None

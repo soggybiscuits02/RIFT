@@ -23,8 +23,13 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
+/// The AF_UNIX auto-daemon is unix-only; on Windows try_connect /
+/// ensure_daemon return None and checks run in-process (dev-mcp
+/// over stdio is unaffected). This alias keeps signatures compiling.
+#[cfg(not(unix))]
+type UnixStream = std::net::TcpStream;
 use std::time::Instant;
 
 use rift_core::ast::{FileAst, Item};
@@ -339,13 +344,48 @@ fn norm_abs(p: &str) -> String {
     format!("/{}", out.join("/"))
 }
 
+/// Native-build output path: Windows toolchains (MinGW gcc, cl)
+/// append `.exe` when the `-o` name has no extension, so name the
+/// output explicitly and execute/chmod the same path.
+fn exe_path(p: &str) -> String {
+    #[cfg(windows)]
+    {
+        if p.ends_with(".exe") {
+            p.to_string()
+        } else {
+            format!("{}.exe", p)
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        p.to_string()
+    }
+}
+
 fn try_connect(sock: &str) -> Option<UnixStream> {
-    UnixStream::connect(sock).ok()
+    #[cfg(unix)]
+    {
+        UnixStream::connect(sock).ok()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = sock;
+        None
+    }
 }
 
 /// Ensure a daemon answers on `sock`; spawn a detached
 /// `rift daemon` (idle-exit default 15m) when nothing listens.
 fn ensure_daemon(sock: &str, abs_tgt: &str) -> Option<UnixStream> {
+    #[cfg(not(unix))]
+    {
+        // No AF_UNIX daemon on this platform: callers fall back to
+        // the in-process check path (dev-mcp stdio still works).
+        let _ = (sock, abs_tgt);
+        None
+    }
+    #[cfg(unix)]
+    {
     if let Some(s) = try_connect(sock) {
         return Some(s);
     }
@@ -368,6 +408,7 @@ fn ensure_daemon(sock: &str, abs_tgt: &str) -> Option<UnixStream> {
         }
     }
     None
+    }
 }
 
 fn daemon_human_diag(d: &Json) -> String {
@@ -1057,7 +1098,7 @@ fn run_native(loaded: &LoadedProgram, o: &RunOpts, g: &G) -> i32 {
             cache_tag.push_str(&format!("_prc{}", &content_hash(&gr.join(","))[..8]));
         }
     }
-    let binary = bindir.join(cache_tag);
+    let binary = bindir.join(exe_path(&cache_tag));
     if !binary.exists() {
         let empty: HashSet<String> = HashSet::new();
         let csrc = match rift_cgen::generate_c_ex(
@@ -1086,7 +1127,11 @@ fn run_native(loaded: &LoadedProgram, o: &RunOpts, g: &G) -> i32 {
         {
             return e300(g.agent, &e.0);
         }
-        let _ = std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755));
+        }
     }
     let mut cmd = std::process::Command::new(&binary);
     if let Some(f) = parse_int_reward(o.fuel.as_deref()) {
@@ -1498,10 +1543,11 @@ fn cmd_build(rest: &[String], g: &G) -> i32 {
             eprintln!("error: {}", e);
             return 1;
         }
-        let _ = std::fs::set_permissions(
-            &out,
-            std::fs::Permissions::from_mode(0o755),
-        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o755));
+        }
         println!("built {} (self-contained rift executable, zipapp)", out);
         return 0;
     }
@@ -1633,13 +1679,20 @@ fn cmd_build(rest: &[String], g: &G) -> i32 {
     if uses_db_c && !link_args.iter().any(|a| a.contains("sqlite3")) {
         link_args.push("-lsqlite3".to_string());
     }
-    if let Err(e) = rift_cgen::compile_c(&csrc, &out, "native", &link_args, o.threaded, release) {
+    let exe_out = exe_path(&out);
+    if let Err(e) =
+        rift_cgen::compile_c(&csrc, &exe_out, "native", &link_args, o.threaded, release)
+    {
         return e300(g.agent, &e.0);
     }
-    let _ = std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o755));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&exe_out, std::fs::Permissions::from_mode(0o755));
+    }
     println!(
         "built {} (native binary via RIR -> C -> gcc{})",
-        out,
+        exe_out,
         if release { ", release profile" } else { "" }
     );
     let _ = std::io::stdout().flush();

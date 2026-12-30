@@ -12,7 +12,14 @@ use crate::devmcp::{dev_tools, DevMcp};
 use rift_core::json::Json;
 use rift_core::loader::{json_truthy, py_str_of};
 use std::io::{BufRead, BufReader, Write};
+#[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
+/// AF_UNIX sockets do not exist on Windows: serve_daemon is a stub
+/// there (clients fall back to in-process checks). This alias keeps
+/// handle_conn's signature compiling; it is never connected on
+/// non-unix platforms.
+#[cfg(not(unix))]
+type UnixStream = std::net::TcpStream;
 use std::sync::Arc;
 
 fn obj(pairs: Vec<(&str, Json)>) -> Json {
@@ -63,6 +70,17 @@ pub fn real_main() -> i32 {
 
 // ---------------------------------------------------------------- daemon
 pub fn serve_daemon(sock_path: &str, default_target: &str, python_sock: Option<String>) -> i32 {
+    #[cfg(not(unix))]
+    {
+        let _ = (sock_path, default_target, python_sock);
+        eprintln!(
+            "rift daemon: AF_UNIX sockets are unavailable on this platform; \
+             checks run in-process instead (see RIFT_NO_DAEMON)"
+        );
+        3
+    }
+    #[cfg(unix)]
+    {
     let dev = Arc::new(DevMcp::new(default_target, python_sock));
     let path = std::path::Path::new(sock_path);
     if path.exists() {
@@ -117,6 +135,7 @@ pub fn serve_daemon(sock_path: &str, default_target: &str, python_sock: Option<S
         }
     }
     0
+    }
 }
 
 fn handle_conn(conn: UnixStream, dev: Arc<DevMcp>) {

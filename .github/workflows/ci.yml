@@ -37,3 +37,19 @@ jobs:
           diff /tmp/hello_wasi.out <(./rift run examples/hello.rf)
       - name: Benchmarks
         run: python bench/bench.py --quick
+  windows-build:
+    # First real Windows compile of the Rust workspace. The AF_UNIX
+    # auto-daemon is stubbed off-unix (in-process check fallback);
+    # stdio dev-mcp is unaffected. Guards the cfg(unix) gating in
+    # crates/ against regressions.
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build release binary
+        run: cargo build --release
+      - name: Smoke check + run (in-process; no AF_UNIX daemon on Windows)
+        shell: bash
+        run: |
+          ./target/release/rift.exe check examples/hello.rf
+          ./target/release/rift.exe run examples/hello.rf
