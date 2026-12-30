@@ -220,6 +220,7 @@ def run_prop(make_machine, prog, qname: str, iterations: int = 200, seed: int = 
                     "counterexample": [fmt_value(v) for v in counter[0]],
                     "counterexample_values": counter[0],
                     "error": f"{trap.code}: {trap.msg}",
+                    "blame": trap.detail.get("blame"),
                     "bindings": trap.detail.get("bindings", {})}
     return {"ok": True, "iterations": iterations, "skipped": skipped}
 
@@ -332,6 +333,7 @@ def run_verify(make_machine, qname: str, seeds=range(16)):
         except RiftTrap as trap:
             return {"ok": False, "states": explored, "seed": int(s),
                     "error": f"{trap.code}: {trap.msg}",
+                    "blame": trap.detail.get("blame"),
                     "bindings": trap.detail.get("bindings", {})}
         if _has_branching(machine.sched_record):
             trap, record, nodes = _explore_schedules(
@@ -344,6 +346,7 @@ def run_verify(make_machine, qname: str, seeds=range(16)):
                 schedule = [[r["task"], r.get("event")] for r in srecord]
                 return {"ok": False, "states": explored, "seed": int(s),
                         "error": f"{trap.code}: {trap.msg}",
+                        "blame": trap.detail.get("blame"),
                         "bindings": trap.detail.get("bindings", {}),
                         "schedule": schedule, "choices": short}
     return {"ok": True, "states": explored}

@@ -491,11 +491,6 @@ static int val_in(Val *cont, Val *item, const char *sym) {
         return item->len == 0 || strstr(cont->s, item->s) != NULL;
     }
     if (cont && cont->tag == T_DICT) {
-        if (item && (item->tag == T_DICT || item->tag == T_LIST || item->tag == T_STRUCT || item->tag == T_CLOSURE)) {
-            char m[128];
-            snprintf(m, sizeof(m), "unhashable type: '%s'", py_type_name_c(item));
-            trap_now("E153", m, sym);
-        }
         return dict_get(cont, item) != NULL;
     }
     if (cont && cont->tag == T_ENUM) {
@@ -1274,7 +1269,7 @@ class CGen:
         # forward declarations
         for qname, fn in sorted(self.fns.items()):
             params = ", ".join("Val *a%d" % i for i in range(len(fn.get("params", []))))
-            if qname in self._lambda_caps:
+            if qname in self._lambda_caps and qname not in self.prog.fns:
                 params = "Val *__cl" + (", " + params if params else "")
             out.append(f"static Val *{_sy(qname)}_impl({params});")
             out.append(f"static Val *{_sy(qname)}({params});")
@@ -1379,7 +1374,8 @@ class CGen:
         ]
         for qname, lid in sorted(self._lambda_ids.items(), key=lambda kv: kv[1]):
             fn = self.fns[qname]
-            cargs = ", ".join(["__cl"] + [f"__args[{i}]" for i in range(len(fn.get("params", [])))])
+            cargs = ", ".join((["__cl"] if qname not in self.prog.fns else [])
+                              + [f"__args[{i}]" for i in range(len(fn.get("params", [])))])
             lines.append(f"        case {lid}: return {_sy(qname)}({cargs});")
         lines.append("        default: { char m[160]; snprintf(m, sizeof(m), \"missing closure fn %s\", __cl->s ? __cl->s : \"\"); trap_now(\"E162\", m, __sym); }")
         lines.append("    }")
@@ -1389,7 +1385,7 @@ class CGen:
 
     def _wrapper(self, qname, fn):
         _np = len(fn.get("params", []))
-        if qname in getattr(self, "_lambda_caps", {}):
+        if qname in getattr(self, "_lambda_caps", {}) and qname not in self.prog.fns:
             params = ", ".join(["Val *__cl"] + ["Val *a%d" % i for i in range(_np)])
             arglist = ", ".join(["__cl"] + ["a%d" % i for i in range(_np)])
         else:
@@ -1841,7 +1837,7 @@ class CGen:
             if term.get("cond") is not None:
                 regs.add(term["cond"])
         lines = []
-        if _caps is not None:
+        if _caps is not None and qname not in self.prog.fns:
             _plist = ["Val *__cl"] + ["Val *a%d" % i for i in range(len(fn.get("params", [])))]
             params = ", ".join(_plist)
         else:
@@ -2440,7 +2436,8 @@ class CGen:
         if method == "get":
             if not args:
                 return [f"    v{dst} = field_get({obj}, \"value\", {sym});"]
-            return [f"    {{ Val *__r = NULL; if ({obj} && {obj}->tag == T_DICT) __r = dict_get({obj}, {args[0]}); else if ({obj} && {obj}->tag == T_STRUCT && {args[0]}->tag == T_STR) {{ for (long k = 0; k < {obj}->len; k++) if (!strcmp({obj}->fnames[k], {args[0]}->s)) {{ __r = {obj}->elems[k]; break; }} }} v{dst} = __r ? __r : mk_none(); }}"]
+            dflt = args[1] if len(args) > 1 else "mk_none()"
+            return [f"    {{ Val *__r = NULL; if ({obj} && {obj}->tag == T_DICT) __r = dict_get({obj}, {args[0]}); else if ({obj} && {obj}->tag == T_STRUCT && {args[0]}->tag == T_STR) {{ for (long k = 0; k < {obj}->len; k++) if (!strcmp({obj}->fnames[k], {args[0]}->s)) {{ __r = {obj}->elems[k]; break; }} }} v{dst} = __r ? __r : {dflt}; }}"]
         if method == "set":
             return [f"    field_set({obj}, \"value\", {args[0]}, {sym}); v{dst} = mk_none();"]
         if method == "join":
@@ -2465,6 +2462,9 @@ class CGen:
             a0 = args[0] if args else "mk_none()"
             a1 = args[1] if len(args) > 1 else "mk_bool(1)"
             return [f"    {{ int __ex = 0; if ({obj} && {obj}->tag == T_DICT) __ex = dict_set({obj}, {a0}, {a1}); else trap_now(\"E153\", \"insert on non-dict\", {sym}); v{dst} = mk_bool(!__ex); }}"]
+        if method == "add":
+            a0 = args[0] if args else "mk_none()"
+            return [f"    {{ if ({obj} && {obj}->tag == T_DICT) dict_set({obj}, {a0}, mk_bool(1)); else trap_now(\"E153\", \"add on non-dict\", {sym}); v{dst} = mk_none(); }}"]
         if method == "remove":
             a0 = args[0] if args else "mk_none()"
             return [f"    {{ int __ex = 0; if ({obj} && {obj}->tag == T_DICT) __ex = dict_del({obj}, {a0}); else trap_now(\"E153\", \"remove on non-dict\", {sym}); v{dst} = mk_bool(__ex); }}"]
@@ -2748,10 +2748,35 @@ def find_zig():
         return None
 
 
+def _native_cache_dir():
+    """`~/.rift/cache/native` (or $RIFT_CACHE_DIR/native`); None if
+    HOME is unavailable. Shared with the Rust engine — the key
+    format below must stay identical in `rift-cgen`."""
+    import os
+    base = os.environ.get("RIFT_CACHE_DIR") or os.path.join(
+        os.path.expanduser("~"), ".rift", "cache")
+    if not base or base == "~/.rift/cache" and not os.path.expanduser("~"):
+        return None
+    return os.path.join(base, "native")
+
+
+def _run_cc(cmd):
+    p = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+    if p.returncode != 0:
+        raise CodegenError("E300: C compilation failed:\n" + p.stderr[-4000:])
+
+
 def compile_c(csrc: str, out_path: str, target: str = "native",
               link_args=(), threaded=False, release=False) -> str:
     """target: 'native' (gcc) or 'wasi' (zig cc). link_args are extra
-    linker inputs (object paths / -l<lib>). Returns out_path."""
+    linker inputs (object paths / -l<lib>). Returns out_path.
+
+    Native builds go through the content-addressed object cache
+    (v0.4 #1): the generated C compiles once to
+    `~/.rift/cache/native/<key>.o` (key = blake2b of opt level |
+    threaded | link args | C source, identical in the Rust engine)
+    and later builds just link it. `RIFT_NO_NATIVE_CACHE=1` opts out.
+    """
     import os
     import tempfile
     src_path = out_path + ".c"
@@ -2761,6 +2786,37 @@ def compile_c(csrc: str, out_path: str, target: str = "native",
         cc = shutil.which("gcc") or shutil.which("cc") or shutil.which("clang")
         if not cc:
             raise CodegenError("E300: native backend needs gcc/cc/clang on PATH")
+        opt = "-O3" if release else "-O2"
+        cache_dir = None
+        if os.environ.get("RIFT_NO_NATIVE_CACHE") != "1":
+            cache_dir = _native_cache_dir()
+        if cache_dir:
+            try:
+                from .store import content_hash
+                os.makedirs(cache_dir, exist_ok=True)
+                key = content_hash("native-v1|%s|%s|%s|%s" % (
+                    opt, "1" if threaded else "0",
+                    ",".join(link_args), csrc))
+                obj_path = os.path.join(cache_dir, key + ".o")
+                if not os.path.exists(obj_path):
+                    c_path = os.path.join(cache_dir, key + ".c")
+                    with open(c_path, "w", encoding="utf-8") as fh:
+                        fh.write(csrc)
+                    tmp_obj = obj_path + ".tmp%d" % os.getpid()
+                    _run_cc([cc, opt, "-std=c11", "-Wall", "-Wextra",
+                             "-Wno-unused-parameter", "-Wno-unused-variable",
+                             "-c", c_path, "-o", tmp_obj])
+                    os.replace(tmp_obj, obj_path)
+                cmd = [cc, obj_path, "-o", out_path]
+                if threaded:
+                    cmd.append("-pthread")
+                cmd += list(link_args) + ["-lm"]
+                _run_cc(cmd)
+                return out_path
+            except CodegenError:
+                raise
+            except Exception:
+                pass  # cache trouble falls back to the direct compile
         cmd = [cc, "-O3" if release else "-O2", "-std=c11", "-Wall", "-Wextra", "-Wno-unused-parameter",
                "-Wno-unused-variable", src_path, "-o", out_path]
         if threaded:
@@ -2778,7 +2834,5 @@ def compile_c(csrc: str, out_path: str, target: str = "native",
                      "-Wno-unused-variable", src_path, "-o", out_path, "-lm"]
     else:
         raise ValueError(target)
-    p = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
-    if p.returncode != 0:
-        raise CodegenError("E300: C compilation failed:\n" + p.stderr[-4000:])
+    _run_cc(cmd)
     return out_path

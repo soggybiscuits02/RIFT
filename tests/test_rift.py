@@ -20,6 +20,7 @@ from rift.types import prepare_program
 
 LAUNCHER = os.path.join(ROOT, "rift")
 RIFTD_BIN = os.path.join(ROOT, "target", "release", "riftd")
+RIFT_BIN = os.path.join(ROOT, "target", "release", "rift")
 
 
 def compile_src(src, module="main"):
@@ -466,6 +467,118 @@ enum Role:
   Member
 ''')
         self.assertEqual([d.id for d in diags], ["E180"])
+
+    def test_map_key_requires_derive_e188(self):
+        _p, _c, diags = compile_src('''
+type Point:
+  x: i64
+  y: i64
+
+fn main() !IO:
+  mut m: Map[Point, i64] = {}
+  print(1)
+''')
+        self.assertTrue(diags)
+        self.assertEqual({d.id for d in diags}, {"E188"})
+
+    def test_map_key_list_field_struct_e188(self):
+        _p, _c, diags = compile_src('''
+@derive(Eq, Hash)
+type Bag:
+  ys: [i64]
+
+fn main() !IO:
+  mut m: Map[Bag, i64] = {}
+  print(1)
+''')
+        self.assertTrue(diags)
+        self.assertEqual({d.id for d in diags}, {"E188"})
+
+    def test_set_key_list_type_e188(self):
+        _p, _c, diags = compile_src('''
+fn main() !IO:
+  let s: Set[[i64]] = {[1, 2]}
+  print(1)
+''')
+        self.assertTrue(diags)
+        self.assertEqual({d.id for d in diags}, {"E188"})
+
+    def test_match_result_nonexhaustive_e110(self):
+        _p, _c, diags = compile_src('''
+fn f(x: i64) -> Result[i64, str]:
+  ret Ok(x)
+
+fn main() !IO:
+  match f(1):
+    Ok(v) -> print(v)
+''')
+        self.assertEqual({d.id for d in diags}, {"E110"})
+
+    def test_match_payloadless_variant_e111(self):
+        _p, _c, diags = compile_src('''
+enum Color:
+  Red
+  Green
+
+fn main() !IO:
+  match Green:
+    Red(v) -> print(v)
+    Green -> print("g")
+''')
+        self.assertIn("E111", {d.id for d in diags})
+
+    def test_err_payload_constraint_e202(self):
+        _p, _c, diags = compile_src('''
+fn g(x: i64) -> Result[i64, str] !Err(i64):
+  ret Err("e")
+
+fn f(x: i64) -> i64 !Err(i64):
+  ret x
+
+fn main() !IO:
+  print(1)
+''')
+        self.assertEqual({d.id for d in diags if d.id == "E202"},
+                         {"E202"})
+        self.assertEqual(sum(1 for d in diags if d.id == "E202"), 2)
+
+    def test_fn_type_mismatch_e101(self):
+        _p, _c, diags = compile_src('''
+fn apply(f: fn(i64) -> i64, x: i64) -> i64:
+  ret f(x)
+
+fn bad(v: str) -> i64:
+  ret 1
+
+fn main() !IO:
+  print(apply(bad, 41))
+''')
+        self.assertIn("E101", {d.id for d in diags})
+
+    def test_fn_type_annotation_parses_and_checks(self):
+        _m, _p, _f = machine_for('''
+fn inc(v: i64) -> i64:
+  ret v + 1
+
+fn apply(f: fn(i64) -> i64, x: i64) -> i64:
+  ret f(x)
+
+fn main() !IO:
+  print(apply(inc, 41))
+''')
+
+    def test_match_unknown_variant_e111(self):
+        _p, _c, diags = compile_src('''
+enum Color:
+  Red
+  Green
+
+fn main() !IO:
+  match Green:
+    Purple -> print("p")
+    _ -> print("x")
+''')
+        self.assertIn("E111", {d.id for d in diags})
 
     def test_derive_on_alias_rejected_e180(self):
         _p, _c, diags = compile_src('''
@@ -1532,6 +1645,527 @@ test "total":
             self.assertEqual(open(path).read(), before)
 
 
+class TestDidYouMean(unittest.TestCase):
+    """Did-you-mean candidates on Tier-0 diagnostics (v0.4 #2): E103
+    no-field, E104 unknown fn/method, and typed-hole candidate lists
+    carry the exact valid set in the agent NDJSON."""
+
+    SRC = """\
+type Point:
+  x: i64
+  y: i64
+
+fn dist2(p: Point) -> i64:
+  ret p.x * p.x + p.y * p.y
+
+fn main() !IO:
+  let p = Point(1, 2)
+  print(p.z)
+  print(dist(p))
+  print(p.lenght())
+  let q: Point = ???
+  print(q)
+"""
+
+    def _by_id(self, src):
+        _, _, diags = compile_src(src)
+        out = {}
+        for dg in diags:
+            out.setdefault(dg.id, []).append(dg)
+        return out
+
+    def test_field_candidates(self):
+        by = self._by_id(self.SRC)
+        e103 = [d for d in by["E103"] if "has no field" in d.msg][0]
+        self.assertEqual(e103.candidates, ["x", "y"])
+        agent = json.loads(e103.to_agent("main.rf"))
+        self.assertEqual(agent["candidates"], ["x", "y"])
+
+    def test_unknown_function_candidates(self):
+        by = self._by_id(self.SRC)
+        e104 = [d for d in by["E104"] if "unknown function" in d.msg][0]
+        self.assertIn("dist2", e104.candidates)
+        self.assertIn("clock.now", e104.candidates)
+        self.assertEqual(e104.candidates[0], "dist2")  # current module first
+
+    def test_unknown_method_candidates(self):
+        by = self._by_id(self.SRC)
+        e104 = [d for d in by["E104"] if "has no method" in d.msg][0]
+        self.assertEqual(e104.candidates, ["dist2"])
+
+    def test_hole_candidates_effect_filtered(self):
+        by = self._by_id(self.SRC)
+        hole = by["E183"][0]
+        self.assertIn("p", hole.candidates)
+        # fs.read needs !FS; main only allows !IO here
+        self.assertNotIn("std::fs.read", hole.candidates)
+
+    def test_clean_diags_have_no_candidates_key(self):
+        _, _, diags = compile_src("fn main() -> i64:\n  ret 1\n")
+        for dg in diags:
+            self.assertNotIn("candidates",
+                             json.loads(dg.to_agent("main.rf")))
+
+    @unittest.skipUnless(os.path.exists(RIFTD_BIN),
+                         "rust riftd binary required")
+    def test_rust_parity_candidates(self):
+        import socket
+        import time as _time
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "main.rf"), "w") as fh:
+                fh.write(self.SRC)
+            sock = os.path.join(d, "riftd.sock")
+            proc = subprocess.Popen([RIFTD_BIN, "daemon", sock, d],
+                                    stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL)
+            self.addCleanup(lambda: (proc.terminate(), proc.wait()))
+            for _ in range(100):
+                if os.path.exists(sock):
+                    break
+                _time.sleep(0.05)
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.connect(sock)
+            s.sendall((json.dumps({"id": 1, "tool": "rift_check",
+                                    "arguments": {"target": d}})
+                       + "\n").encode())
+            buf = b""
+            while not buf.endswith(b"\n"):
+                chunk = s.recv(65536)
+                if not chunk:
+                    break
+                buf += chunk
+            s.close()
+            r = json.loads(buf)["result"]
+            objs = [json.loads(x) for x in r["diagnostics"]]
+
+            def cands(pred):
+                return [o.get("candidates") for o in objs if pred(o)][0]
+
+            self.assertEqual(
+                cands(lambda o: "has no field" in o.get("msg", "")),
+                ["x", "y"])
+            self.assertEqual(
+                cands(lambda o: "has no method" in o.get("msg", "")),
+                ["dist2"])
+            self.assertIn("std::json.decode",
+                          cands(lambda o: o.get("id") == "E183"))
+
+
+class TestDialect(unittest.TestCase):
+    """Dialect tolerance (v0.4 #4): Python-accented RIFT (def/return/
+    elif/null/True, missing colons) loads, runs, and canonicalizes
+    via --fix/auto_fix; canonical source is never rewritten."""
+
+    DIALECT = """\
+def classify(x: i64) -> str
+  if x < 0
+    return "neg"
+  elif x == 0
+    return "zero"
+  elif x < 10
+    return "small"
+  else
+    return "big"
+
+def main() !IO
+  print(classify(0 - 5))
+  print(classify(0))
+  print(classify(7))
+  print(classify(42))
+  let n = null
+  print(n)
+  let t = True
+  print(t)
+"""
+
+    CANONICAL = """\
+fn classify(x: i64) -> str:
+  if x < 0:
+    ret "neg"
+  else if x == 0:
+    ret "zero"
+  else if x < 10:
+    ret "small"
+  else:
+    ret "big"
+
+fn main() !IO:
+  print(classify(0 - 5))
+  print(classify(0))
+  print(classify(7))
+  print(classify(42))
+  let n = None
+  print(n)
+  let t = true
+  print(t)
+"""
+
+    def test_dialect_runs(self):
+        from rift.cli import load_program
+        from rift.interp import Machine
+        from rift.rir import lower_program
+        from rift.runtime import Ctx
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "main.rf"), "w") as fh:
+                fh.write(self.DIALECT)
+            prog, checker, _f, _r, diags, _fm = load_program(d)
+            self.assertEqual(diags, [])
+            fns = lower_program(prog, checker)
+            m = Machine(prog, fns, Ctx(fuel=10_000_000, seed=0,
+                                       deterministic=True,
+                                       fs_root=os.getcwd(),
+                                       net_allowed=False),
+                        enforce_contracts=True)
+            m.call("main::main", [])
+            self.assertEqual(m.ctx.out,
+                             ["neg", "zero", "small", "big", "None",
+                              "true"])
+
+    def test_normalize_identity_on_canonical(self):
+        from rift.dialect import normalize_for_fix, normalize_source
+        src = ("fn f(x: i64) -> str:\n"
+               "  ret \"def return null True elif: no\"\n")
+        self.assertEqual(normalize_source(src, full=True), src)
+        self.assertEqual(normalize_for_fix(self.CANONICAL), self.CANONICAL)
+        self.assertEqual(normalize_source(self.CANONICAL), self.CANONICAL)
+
+    def test_full_normalize_shape(self):
+        from rift.dialect import normalize_source
+        out = normalize_source(self.DIALECT, full=True)
+        self.assertNotIn("elif", out)
+        self.assertNotIn("return", out)
+        self.assertIn("classify(x: i64) -> str:", out)
+        self.assertIn("None", out)
+        self.assertIn("true", out)
+
+    def test_apply_safe_fixes_gate(self):
+        # dialect text missing !IO: the fix gate normalizes, then
+        # E201 insertions apply on the normalized text.
+        from rift.cli import apply_safe_fixes
+        from rift.dialect import parse_source_dialect
+        src = "def main()\n  print(1)\n"
+        fixed, n = apply_safe_fixes(src, [])
+        self.assertGreaterEqual(n, 1)
+        self.assertIn("fn main() !IO", fixed)
+        parse_source_dialect(fixed, "main", "main.rf")  # parses clean
+
+    def test_nested_elif_chain(self):
+        from rift.dialect import parse_source_dialect
+        src = ("fn g(x: i64) -> i64:\n"
+               "  if x > 0:\n"
+               "    if x < 5:\n"
+               "      ret 1\n"
+               "    elif x < 9:\n"
+               "      ret 2\n"
+               "    else:\n"
+               "      ret 3\n"
+               "  ret 0\n")
+        parse_source_dialect(src, "main", "main.rf")  # must not raise
+
+    @unittest.skipUnless(os.path.exists(RIFTD_BIN),
+                         "rust riftd binary required")
+    def test_rust_parity_dialect_check(self):
+        import socket
+        import time as _time
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "main.rf"), "w") as fh:
+                fh.write(self.DIALECT)
+            sock = os.path.join(d, "riftd.sock")
+            proc = subprocess.Popen([RIFTD_BIN, "daemon", sock, d],
+                                    stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL)
+            self.addCleanup(lambda: (proc.terminate(), proc.wait()))
+            for _ in range(100):
+                if os.path.exists(sock):
+                    break
+                _time.sleep(0.05)
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.connect(sock)
+            s.sendall((json.dumps({"id": 1, "tool": "rift_check",
+                                    "arguments": {"target": d}})
+                       + "\n").encode())
+            buf = b""
+            while not buf.endswith(b"\n"):
+                chunk = s.recv(65536)
+                if not chunk:
+                    break
+                buf += chunk
+            s.close()
+            r = json.loads(buf)["result"]
+            self.assertTrue(r["ok"], r)
+
+
+@unittest.skipUnless(os.path.exists(RIFT_BIN), "native rift binary required (scripts/build-rift.sh)")
+class TestRiftCli(unittest.TestCase):
+    """v0.4 #1: the single static `rift` binary mirrors the Python
+    CLI (run/check/test/equiv/build/fmt/eval) with byte-identical
+    agent output, auto-daemonizes `check`, and shares the
+    content-addressed native object cache with Python builds."""
+
+    SRC = """\
+fn fib(n: u64) -> u64:
+  if n < 2:
+    ret n
+  ret fib(n - 1) + fib(n - 2)
+
+fn inc_v1(x: i64) -> i64:
+  ret x + 1
+
+fn inc_bad(x: i64) -> i64:
+  ret x + 2
+
+fn absent_v1(x: i64) -> i64:
+  if x < 0:
+    ret 0 - x
+  ret x
+
+fn absent_v2(x: i64) -> i64:
+  if x < 0:
+    ret 0 - x
+  ret x
+
+fn main() !IO:
+  print(fib(10))
+
+test "fib(10) == 55":
+  assert fib(10) == 55
+"""
+
+    def _proj(self, src=None):
+        import shutil
+        d = tempfile.mkdtemp()
+        self.addCleanup(lambda: shutil.rmtree(d, ignore_errors=True))
+        with open(os.path.join(d, "main.rf"), "w") as fh:
+            fh.write(src or self.SRC)
+        return d
+
+    def _rift(self, args, cwd, stdin=None, env=None):
+        e = dict(os.environ)
+        if env:
+            e.update(env)
+        return subprocess.run([RIFT_BIN] + args, cwd=cwd, input=stdin,
+                              capture_output=True, text=True, timeout=120, env=e)
+
+    def test_run_and_eval(self):
+        d = self._proj()
+        r = self._rift(["run", d], cwd="/")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout, "55\n")
+        r = self._rift(["eval", "1 + 2 * 3"], cwd=d)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout, "7\n")
+
+    def test_check_agent_parity_and_errors(self):
+        d = self._proj()
+        a = self._rift(["check", "--agent", "--no-daemon", d], cwd="/")
+        b = cli(["check", "--agent", d], cwd="/")
+        self.assertEqual(a.returncode, 0, a.stderr)
+        ja, jb = json.loads(a.stdout), json.loads(b.stdout)
+        ja.pop("ms"); jb.pop("ms")
+        self.assertEqual(ja, jb)
+        # error diagnostics are byte-identical lines
+        bad = self._proj("fn main() !IO:\n  print(nope_fn(1))\n")
+        a = self._rift(["check", "--agent", "--no-daemon", bad], cwd="/")
+        b = cli(["check", "--agent", bad], cwd="/")
+        self.assertEqual(a.returncode, 1)
+        self.assertEqual(a.stdout, b.stdout)
+
+    def test_blame_parity(self):
+        d = self._proj("""\
+fn helper(x: i64) -> i64:
+  if x > 10:
+    ret x * 2
+  ret x + 1
+
+fn calc(x: i64) -> i64:
+  let y = helper(x)
+  let z = y + 5
+  if z > 20:
+    ret z / 0
+  ret z
+
+test "calc fails":
+  let r = calc(3)
+  assert r == 999
+""")
+        a = self._rift(["test", "--agent", "--blame", d], cwd="/",
+                       env={"RIFT_NO_DAEMON": "1"})
+        b = cli(["test", "--agent", "--blame", d], cwd="/")
+        self.assertEqual(a.returncode, 1)
+        self.assertEqual(b.returncode, 1)
+        ja = [json.loads(x) for x in a.stdout.splitlines() if x.strip()]
+        jb = [json.loads(x) for x in b.stdout.splitlines() if x.strip()]
+        ja[-1].pop("ms"); jb[-1].pop("ms")
+        self.assertEqual(ja, jb)
+        self.assertEqual(ja[0]["blame"][0]["ev"], "call")
+        self.assertEqual(ja[0]["blame"][0]["callee"], "main::calc")
+
+    def test_check_auto_daemon_warm(self):
+        d = self._proj()
+        sock = os.path.join(d, "auto.sock")
+        env = {"RIFT_DAEMON_SOCK": sock, "RIFT_DAEMON_IDLE_SECS": "2"}
+        r1 = self._rift(["check", "--agent", d], cwd="/", env=env)
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        self.assertTrue(os.path.exists(sock), "daemon socket created")
+        r2 = self._rift(["check", "--agent", d], cwd="/", env=env)
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        j1, j2 = json.loads(r1.stdout), json.loads(r2.stdout)
+        self.assertTrue(j1["ok"] and j2["ok"])
+        self.assertLess(j2["ms"], j1["ms"],
+                        "warm daemon check should beat cold spawn+load")
+
+    def test_test_and_equiv_parity(self):
+        d = self._proj()
+        r = self._rift(["test", d], cwd="/")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("1/1 passed", r.stdout)
+        # Tier-2 proved pair: agent JSON identical to Python CLI
+        a = self._rift(["equiv", "--agent", "--prove", d,
+                        "absent_v1", "absent_v2"], cwd="/")
+        b = cli(["equiv", "--agent", "--prove", d,
+                 "absent_v1", "absent_v2"], cwd="/")
+        self.assertEqual(a.returncode, 0, a.stderr)
+        self.assertEqual(a.stdout, b.stdout)
+        # divergent pair exits 1 both engines
+        a = self._rift(["equiv", d, "inc_v1", "inc_bad"], cwd="/")
+        self.assertEqual(a.returncode, 1)
+        self.assertIn("DIVERGENT main::inc_v1 != main::inc_bad at (0)", a.stdout)
+
+    def test_build_native_and_cache(self):
+        import shutil
+        if not (shutil.which("gcc") or shutil.which("cc")):
+            self.skipTest("no C compiler")
+        d = self._proj()
+        cache = os.path.join(d, "cache")
+        env = {"RIFT_CACHE_DIR": cache}
+        out = os.path.join(d, "app")
+        r = self._rift(["build", d, "-o", out], cwd="/", env=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        run = subprocess.run([out], capture_output=True, text=True, timeout=60)
+        self.assertEqual(run.stdout, "55\n")
+        objs = [f for f in os.listdir(os.path.join(cache, "native"))
+                if f.endswith(".o")]
+        self.assertTrue(objs, "content-addressed object cached")
+        # second build reuses the cached object (mtime unchanged)
+        obj = os.path.join(cache, "native", objs[0])
+        mtime = os.path.getmtime(obj)
+        import time as _t; _t.sleep(1.05)
+        r = self._rift(["build", d, "-o", out], cwd="/", env=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(os.path.getmtime(obj), mtime)
+
+    def test_fmt_stdin_and_patch(self):
+        r = self._rift(["fmt", "-"], cwd="/",
+                       stdin="fn main() !IO:\n  print( 1 )\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("print(1)", r.stdout)
+        d = self._proj()
+        new_fib = "fn fib(n: u64) -> u64:\n  ret n\n"
+        r = self._rift(["patch", "main::fib", d, "--from", "-"],
+                       cwd="/", stdin=new_fib)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        r = self._rift(["run", d], cwd="/")
+        self.assertEqual(r.stdout, "10\n")
+
+    def test_tools_and_mcp_schema_parity(self):
+        # Option C: the formerly Python-only (E095) surfaces are
+        # native now and byte-identical to the Python CLI.
+        d = self._proj('@tool\npub fn add(a: u64, b: u64) -> u64:\n'
+                       '  ret a + b\n\n'
+                       '@tool\npub fn neg(x: i64) -> i64:\n  req x != 0\n'
+                       '  ret -x\n')
+        for args in (["tools"], ["tools", "--format", "openai"],
+                     ["tools", "--format", "anthropic"],
+                     ["tools", "--format", "jsonschema"],
+                     ["mcp", "--schema"]):
+            a = self._rift(args + [d], cwd="/")
+            b = cli(args + [d], cwd="/")
+            self.assertEqual(a.returncode, 0, a.stderr + b.stderr)
+            self.assertEqual(a.stdout, b.stdout, args)
+            self.assertEqual(a.stderr, b.stderr, args)
+
+    def test_mcp_stdio_parity(self):
+        d = self._proj('@tool\npub fn add(a: u64, b: u64) -> u64:\n'
+                       '  ret a + b\n\n'
+                       '@tool\npub fn neg(x: i64) -> i64:\n  req x != 0\n'
+                       '  ret -x\n')
+        reqs = "\n".join([
+            '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}',
+            '{"jsonrpc":"2.0","id":2,"method":"ping"}',
+            '{"jsonrpc":"2.0","id":3,"method":"tools/list"}',
+            '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"add","arguments":{"a":2,"b":40}}}',
+            '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"neg","arguments":{"x":0}}}',
+            '{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"nope","arguments":{}}}',
+            '{"jsonrpc":"2.0","id":7,"method":"bogus"}',
+            '{"jsonrpc":"2.0","method":"bogus"}',
+        ]) + "\n"
+        a = self._rift(["mcp", d], cwd="/", stdin=reqs)
+        b = cli(["mcp", d], cwd="/", stdin=reqs)
+        self.assertEqual(a.returncode, 0, a.stderr)
+        self.assertEqual(a.stdout, b.stdout)
+
+    def test_bindgen_import_migrate_parity(self):
+        d = self._proj()
+        with open(os.path.join(d, "x.h"), "w") as fh:
+            fh.write("double cos(double x);\nchar *strdup(const char *s);\n"
+                     "int printf_like(const char *fmt, ...);\n")
+        a = self._rift(["bindgen", "x.h"], cwd=d)
+        b = cli(["bindgen", "x.h"], cwd=d)
+        self.assertEqual(a.returncode, 0, a.stderr)
+        self.assertEqual(a.stdout, b.stdout)
+        with open(os.path.join(d, "s.py"), "w") as fh:
+            fh.write('def total(prices: list, t: float) -> float:\n'
+                     '    s = 0.0\n    for p in prices:\n'
+                     '        if p > t:\n            s = s + p\n'
+                     '    return s\n')
+        a = self._rift(["import-py", "s.py"], cwd=d)
+        b = cli(["import-py", "s.py"], cwd=d)
+        self.assertEqual(a.returncode, 0, a.stderr)
+        self.assertEqual(a.stdout, b.stdout)
+        with open(os.path.join(d, "s.ts"), "w") as fh:
+            fh.write('function add(a: number, b: number): number {\n'
+                     '  return a + b;\n}\n')
+        a = self._rift(["import-ts", "s.ts"], cwd=d)
+        b = cli(["import-ts", "s.ts"], cwd=d)
+        self.assertEqual(a.returncode, 0, a.stderr)
+        self.assertEqual(a.stdout, b.stdout)
+        with open(os.path.join(d, "old.rf"), "w") as fh:
+            fh.write('fn main() !IO:\n  println("hi")\n')
+        a = self._rift(["migrate", "."], cwd=d)
+        b = cli(["migrate", "."], cwd=d)
+        self.assertEqual(a.returncode, 0, a.stderr)
+        self.assertEqual(a.stdout, b.stdout)
+
+    def test_build_zipapp_runs(self):
+        d = self._proj('fn main() !IO:\n  print("zip-ok")\n')
+        out = os.path.join(d, "app")
+        r = self._rift(["build", d, "-o", out, "--zipapp"], cwd="/")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("zipapp", r.stdout)
+        run = subprocess.run([out], cwd=d, capture_output=True, text=True,
+                             timeout=60)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(run.stdout, "zip-ok\n")
+
+    def test_check_daemon_file_target_and_parse_rows(self):
+        # The check auto-daemon must (a) render load-failure rows as
+        # diagnostics (not an E000 repr blob) and (b) honor a file
+        # target as just that file, like the in-process Python path.
+        d = self._proj('fn main() !IO:\n  print(1)\n')
+        with open(os.path.join(d, "broken.rf"), "w") as fh:
+            fh.write('fn broken(:\n')
+        r = self._rift(["check", os.path.join(d, "main.rf")], cwd="/")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        r = self._rift(["check", d], cwd="/")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("E010", r.stderr)
+        self.assertNotIn("E000 ([", r.stderr)
+        b = cli(["check", d], cwd="/")
+        self.assertEqual(b.returncode, 1)
+        self.assertEqual(r.stderr, b.stderr)
+
+
+
 class TestDevMcp(unittest.TestCase):
     """rift dev-mcp: coding tools over MCP stdio for any agent harness."""
 
@@ -2441,6 +3075,350 @@ class TestShebang(unittest.TestCase):
     def test_shebang_program_runs(self):
         _p, _c, diags = compile_src('#!/usr/bin/env rift run\nfn main() !IO:\n  print(7)\n')
         self.assertEqual([d.id for d in diags], [])
+
+
+class TestMessyProofs(unittest.TestCase):
+    """v0.4 #5: compositional callee summaries (prove the callee's
+    req at the call site before assuming its ens; fresh result
+    constrained by return-type invariants even without ens;
+    old(param) rewritten to the caller's pre-call argument;
+    havoc only mutable collection arguments) and the E232 ->
+    Tier-1 fuzz fallback (counterexample refutes; a pass is only
+    ever unproved_fuzz_ok, never proved)."""
+
+    CLAMP = """\
+fn clamp(x: i64) -> i64:
+  req x >= 0
+  ens res >= 0
+  ens res <= 1000000
+  ens res == old(x) + 1
+  mut i = 0
+  while i < x:
+    i = i + 1
+  ret x + 1
+"""
+
+    def _cli_env(self, args, cwd, extra_env):
+        e = dict(os.environ)
+        e.update(extra_env)
+        return subprocess.run([sys.executable, LAUNCHER] + args, cwd=cwd,
+                              capture_output=True, text=True, timeout=300,
+                              env=e)
+
+    def _proj(self, src):
+        import shutil
+        d = tempfile.mkdtemp()
+        self.addCleanup(lambda: shutil.rmtree(d, ignore_errors=True))
+        with open(os.path.join(d, "main.rf"), "w") as fh:
+            fh.write(src)
+        return d
+
+    def test_summary_saves_caller_and_rewrites_old(self):
+        _solver_or_skip(self)
+        bump = _prove_entry(self.CLAMP + """
+@verify
+fn bump(x: i64) -> i64:
+  req x >= 0
+  ens res >= 1
+  ens res <= 1000001
+  ret clamp(x) + 1
+""", "::bump")
+        self.assertEqual(bump["status"], "proved", bump["detail"])
+        # old(x) in clamp's ens becomes the caller's argument:
+        # res == old(x) + 1 is exactly strong enough for step.
+        step = _prove_entry(self.CLAMP + """
+@verify
+fn step(x: i64) -> i64:
+  req x >= 0
+  ens res == x + 1
+  ret clamp(x)
+""", "::step")
+        self.assertEqual(step["status"], "proved", step["detail"])
+
+    def test_summary_req_is_caller_obligation(self):
+        _solver_or_skip(self)
+        bad = _prove_entry(self.CLAMP + """
+@verify
+fn bad_req(x: i64) -> i64:
+  req x >= 0
+  ens res >= 0
+  ret clamp(x - 1)
+""", "::bad_req")
+        self.assertEqual(bad["status"], "refuted")
+        reqobs = [o for o in bad["detail"] if o["kind"] == "req"]
+        self.assertEqual(len(reqobs), 1)
+        self.assertIn("clamp", reqobs[0]["msg"])
+        self.assertEqual(reqobs[0]["counterexample"], {"x": 0})
+
+    def test_fresh_result_constrained_by_return_type(self):
+        _solver_or_skip(self)
+        # mkport has no ens at all; the u16 return-type invariant
+        # alone (0 <= res <= 65535) must be enough for useport.
+        e = _prove_entry("""\
+fn mkport() -> u16:
+  mut i: u64 = 0
+  while i < 3:
+    i = i + 1
+  ret 8080
+
+@verify
+fn useport() -> u64:
+  ens res <= 65535
+  let p = mkport()
+  ret p
+""", "::useport")
+        self.assertEqual(e["status"], "proved", e["detail"])
+
+    def test_scalar_args_keep_facts_collection_args_havoced(self):
+        _solver_or_skip(self)
+        kept = _prove_entry(self.CLAMP + """
+@verify
+fn scalar_probe(x: i64) -> i64:
+  req x >= 0
+  ens res == x
+  let y = clamp(x)
+  ret x
+""", "::scalar_probe")
+        self.assertEqual(kept["status"], "proved", kept["detail"])
+        # ...but a collection argument may be mutated by the callee:
+        # xs.len() after grow(xs) is havoced, so the assert is
+        # (correctly) unprovable.
+        havoc = _prove_entry("""\
+fn grow(xs: [i64]) -> [i64]:
+  mut ys = xs
+  ys.push(1)
+  ret ys
+
+@verify
+fn havoc2(xs: [i64]) -> u64:
+  ens res >= 0
+  let n0 = xs.len()
+  let ys = grow(xs)
+  assert xs.len() == n0
+  ret xs.len()
+""", "::havoc2")
+        self.assertEqual(havoc["status"], "refuted")
+
+    def test_summary_old_len_binds_pre_havoc_post_len_fresh(self):
+        _solver_or_skip(self)
+        # grow2's ens mentions BOTH old(xs).len() (pre-call) and
+        # xs.len() (post-call, after the callee pushed). old() must
+        # bind to the pre-call length while ens xs.len() sees a
+        # fresh post-call symbol aliased into the caller state --
+        # binding xs.len() to the pre-call length instead would
+        # turn the true ens into the false assumption
+        # L == L + 1 and prove anything (baduse below).
+        src = """\
+fn grow2(xs: [i64]) -> u64:
+  ens res == old(xs).len() + 1
+  ens xs.len() == old(xs).len() + 1
+  mut ys = xs
+  ys.push(1)
+  ret ys.len()
+
+@verify
+fn usegrow(xs: [i64]) -> u64:
+  ens res == xs.len()
+  let r = grow2(xs)
+  ret r
+
+@verify
+fn baduse(xs: [i64]) -> u64:
+  ens res == 777
+  let r = grow2(xs)
+  ret r
+"""
+        good = _prove_entry(src, "::usegrow")
+        self.assertEqual(good["status"], "proved", good["detail"])
+        bad = _prove_entry(src, "::baduse")
+        self.assertEqual(bad["status"], "refuted")
+
+    def test_branch_local_assumptions_are_guarded(self):
+        _solver_or_skip(self)
+        ok = _prove_entry(self.CLAMP + """
+@verify
+fn branchy_ok(x: i64) -> i64:
+  req x >= 0
+  req x <= 99
+  ens res >= 0
+  if x < 50:
+    ret clamp(x)
+  ret 0
+""", "::branchy_ok")
+        self.assertEqual(ok["status"], "proved", ok["detail"])
+        bad = _prove_entry(self.CLAMP + """
+@verify
+fn branchy_bad(x: i64) -> i64:
+  req x >= 0
+  req x <= 99
+  ens res >= 0
+  if x < 50:
+    ret clamp(x)
+  ret x - 200
+""", "::branchy_bad")
+        self.assertEqual(bad["status"], "refuted")
+
+    def test_fuzz_fallback_never_proves(self):
+        d = self._proj(self.CLAMP + """
+@verify
+fn bump(x: i64) -> i64:
+  req x >= 0
+  ens res >= 1
+  ens res <= 1000001
+  ret clamp(x) + 1
+""")
+        r = self._cli_env(["check", "--prove", "--agent", d], "/",
+                          {"RIFT_FORCE_SMT_UNKNOWN": "1"})
+        self.assertEqual(r.returncode, 1)
+        self.assertIn('"id":"E232"', r.stdout)
+        summary = [json.loads(l) for l in r.stdout.splitlines()
+                   if '"symbol"' in l][0]
+        self.assertEqual(summary["status"], "unproved_fuzz_ok")
+        self.assertEqual(summary["fuzz"]["passed"], True)
+        self.assertEqual(summary["fuzz"]["cases"], 256)
+
+    def test_fuzz_fallback_refutes_on_counterexample(self):
+        d = self._proj("""\
+@verify
+fn liar(x: i64) -> i64:
+  req x >= 0
+  ens res == x + 2
+  mut i = 0
+  while i < x:
+    i = i + 1
+  ret x + 1
+""")
+        r = self._cli_env(["check", "--prove", "--agent", d], "/",
+                          {"RIFT_FORCE_SMT_UNKNOWN": "1"})
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("Tier-1 fuzz counterexample", r.stdout)
+        summary = [json.loads(l) for l in r.stdout.splitlines()
+                   if '"symbol"' in l][0]
+        self.assertEqual(summary["status"], "refuted")
+        self.assertEqual(summary["fuzz"]["passed"], False)
+
+    def test_fuzz_fallback_skips_unmockable_cleanly(self):
+        d = self._proj("""\
+@verify
+fn needs_fs(path: str) -> u64 !FS:
+  ens res >= 0
+  ret path.len()
+
+@verify
+fn via_task(t: Task[u64]) -> u64:
+  ens res >= 0
+  ret 0
+""")
+        r = self._cli_env(["check", "--prove", "--agent", d], "/",
+                          {"RIFT_FORCE_SMT_UNKNOWN": "1"})
+        self.assertEqual(r.returncode, 1)
+        summaries = {json.loads(l)["symbol"]: json.loads(l)
+                     for l in r.stdout.splitlines() if '"symbol"' in l}
+        fs = summaries["main::needs_fs"]
+        self.assertEqual(fs["status"], "unknown")
+        self.assertTrue(fs["fuzz"]["skipped"])
+        self.assertIn("unmocked effects", fs["fuzz"]["reason"])
+        task = summaries["main::via_task"]
+        self.assertEqual(task["status"], "unknown")
+        self.assertIn("unsupported param type", task["fuzz"]["reason"])
+
+    def test_total_never_proved_by_fuzz(self):
+        _solver_or_skip(self)
+        d = self._proj("""\
+@total(dec(n))
+fn countdown(n: u64) -> u64:
+  if n == 0:
+    ret 0
+  ret countdown(n - 1)
+""")
+        # Real SMT proves termination...
+        r = self._cli_env(["check", "--prove", d], "/", {})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("main::countdown: proved", r.stdout)
+        # ...but under SMT-unknown the fuzz fallback (deep-but-
+        # terminating recursion is sampled, resource traps are
+        # skipped samples) must never claim a proof.
+        r = self._cli_env(["check", "--prove", "--agent", d], "/",
+                          {"RIFT_FORCE_SMT_UNKNOWN": "1"})
+        self.assertEqual(r.returncode, 1)
+        summary = [json.loads(l) for l in r.stdout.splitlines()
+                   if '"symbol"' in l][0]
+        self.assertEqual(summary["status"], "unproved_fuzz_ok")
+        self.assertTrue(summary["fuzz"]["passed"])
+
+    @unittest.skipUnless(os.path.exists(RIFT_BIN), "native rift binary required")
+    def test_rust_binary_summary_parity(self):
+        import shutil
+        _solver_or_skip(self)
+        d = self._proj(self.CLAMP + """
+@verify
+fn bump(x: i64) -> i64:
+  req x >= 0
+  ens res >= 1
+  ens res <= 1000001
+  ret clamp(x) + 1
+
+@verify
+fn bad_req(x: i64) -> i64:
+  req x >= 0
+  ens res >= 0
+  ret clamp(x - 1)
+""")
+        env = dict(os.environ)
+        env["PATH"] = os.path.dirname(shutil.which("z3") or "/nonexistent") \
+            + os.pathsep + env.get("PATH", "")
+        a = subprocess.run([RIFT_BIN, "check", "--prove", d],
+                           cwd="/", capture_output=True, text=True,
+                           timeout=300, env=env)
+        b = self._cli_env(["check", "--prove", d], "/", {})
+        self.assertEqual(a.returncode, b.returncode, a.stderr)
+        self.assertEqual(a.stdout, b.stdout)
+        self.assertIn("main::bump: proved", a.stdout)
+
+    @unittest.skipUnless(os.path.exists(RIFT_BIN), "native rift binary required")
+    def test_emit_c_parity(self):
+        import shutil, tempfile
+        src = """
+fn inc(v: i64) -> i64:
+  ret v + 1
+
+fn main() !IO:
+  print(inc(41))
+"""
+        with tempfile.TemporaryDirectory() as d:
+            target = os.path.join(d, "app.rf")
+            with open(target, "w") as fh:
+                fh.write(src)
+            py_c = os.path.join(d, "py", "app.c")
+            rs_c = os.path.join(d, "rs", "app.c")
+            for sub in ("py", "rs"):
+                os.makedirs(os.path.join(d, sub))
+            env = dict(os.environ)
+            env["PYTHONPATH"] = os.path.join(ROOT, "src")
+            env["RIFT_NO_DAEMON"] = "1"
+            a = subprocess.run([sys.executable, "-m", "rift", "build", target,
+                                "--emit-c", "-o", py_c],
+                               cwd=d, capture_output=True, text=True,
+                               timeout=300, env=env)
+            self.assertEqual(a.returncode, 0, a.stderr)
+            self.assertIn("(C source via RIR -> C)", a.stdout)
+            b = subprocess.run([RIFT_BIN, "build", target,
+                                "--emit-c", "-o", rs_c],
+                               cwd=d, capture_output=True, text=True,
+                               timeout=300, env=env)
+            self.assertEqual(b.returncode, 0, b.stderr)
+            with open(py_c, "rb") as fh:
+                py_bytes = fh.read()
+            with open(rs_c, "rb") as fh:
+                rs_bytes = fh.read()
+            self.assertEqual(py_bytes, rs_bytes)
+            # the emitted C compiles and runs
+            exe = os.path.join(d, "appbin")
+            subprocess.run(["gcc", "-O1", "-o", exe, py_c, "-lm"],
+                           check=True, capture_output=True, timeout=300)
+            out = subprocess.run([exe], capture_output=True, text=True,
+                                 timeout=60)
+            self.assertEqual(out.stdout.strip(), "42")
 
 
 if __name__ == "__main__":

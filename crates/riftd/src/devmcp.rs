@@ -550,7 +550,7 @@ impl DevMcp {
         let mut loaded = match load_program(&target) {
             Ok(l) => l,
             Err(LoadError::Failure(f)) => {
-                let diags_arr: Vec<Json> = if f.rows.len() >= 5 {
+                let diags_arr: Vec<Json> = if !f.rows.is_empty() {
                     f.rows
                         .iter()
                         .map(|(file, code, line, col, msg)| {
@@ -611,9 +611,58 @@ impl DevMcp {
             })
             .collect();
         let has_diags = !loaded.diags.is_empty();
+        // v0.4 #1: additive files/cache fields so the native `rift`
+        // CLI's auto-daemon check path can render the exact
+        // `rift check --agent` ok payload ({files, cache:{hits,
+        // misses}, ms}) without re-loading client-side.
+        let mut cache_hits: i128 = 0;
+        let mut cache_total: i128 = 0;
+        {
+            let mut mods: Vec<&(String, rift_core::ast::FileAst)> =
+                loaded.checker.prog.modules.iter().collect();
+            mods.sort_by(|a, b| a.0.cmp(&b.0));
+            for (mod_name, file) in mods {
+                {
+                    for item in &file.items {
+                        if let rift_core::ast::Item::Fn(decl) = item {
+                            let k = format!(
+                                "{}::{}={}",
+                                mod_name,
+                                decl.name,
+                                rift_core::hash::content_hash(
+                                    &rift_core::fmt::format_item(item)
+                                )
+                            );
+                            cache_total += 1;
+                            let kk = rift_core::hash::content_hash(&format!(
+                                "{}|{}",
+                                rift_interp::CACHE_VERSION,
+                                k
+                            ));
+                            if rift_core::store::cache_get(
+                                &loaded.root,
+                                &format!("item_{}", kk),
+                            )
+                            .is_some()
+                            {
+                                cache_hits += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let mut payload = obj(vec![
             ("ok", Json::Bool(!has_diags)),
             ("diagnostics", Json::Array(out)),
+            ("files", Json::Int(loaded.files.len() as i128)),
+            (
+                "cache",
+                obj(vec![
+                    ("hits", Json::Int(cache_hits)),
+                    ("misses", Json::Int(cache_total - cache_hits)),
+                ]),
+            ),
         ]);
         if has_diags && include_slice && !symbol.is_empty() {
             self.maybe_slice(&mut payload, &symbol, &target);
@@ -751,7 +800,7 @@ impl DevMcp {
             module: &str,
             file: &str,
         ) -> Result<Vec<Diagnostic>, SourceError> {
-            let f = parse_source(src, module, file)?;
+            let f = rift_core::dialect::parse_source_dialect(src, module, file)?;
             let mut files = vec![(module.to_string(), f)];
             let mut chk = prepare_program(&mut files);
             Ok(chk.check_program())
@@ -785,7 +834,11 @@ impl DevMcp {
                         ])));
                     }
                 }
-                if let Ok(f) = parse_source(&replacement, &item.module, &item.file) {
+                if let Ok(f) = rift_core::dialect::parse_source_dialect(
+                    &replacement,
+                    &item.module,
+                    &item.file,
+                ) {
                     let lock = rift_core::loader::read_spec_lock(&dir);
                     for it in &f.items {
                         if let rift_core::ast::Item::Fn(decl) = it {
@@ -1234,7 +1287,7 @@ impl DevMcp {
             if !filemap.iter().any(|(m, _)| m == module) {
                 filemap.push((module.clone(), display.clone()));
             }
-            match parse_source(text, module, display) {
+            match rift_core::dialect::parse_source_dialect(text, module, display) {
                 Ok(fast) => {
                     if let Some(existing) = files.iter_mut().find(|(m, _)| m == module) {
                         existing.1.imports.extend(fast.imports);

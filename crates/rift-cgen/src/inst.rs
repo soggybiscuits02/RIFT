@@ -887,9 +887,10 @@ impl<'a> CGen<'a> {
                         dst, obj, sym
                     )];
                 }
+                let dflt = args.get(1).cloned().unwrap_or_else(|| "mk_none()".to_string());
                 return vec![format!(
-                    "    {{ Val *__r = NULL; if ({} && {}->tag == T_DICT) __r = dict_get({}, {}); else if ({} && {}->tag == T_STRUCT && {}->tag == T_STR) {{ for (long k = 0; k < {}->len; k++) if (!strcmp({}->fnames[k], {}->s)) {{ __r = {}->elems[k]; break; }} }} v{} = __r ? __r : mk_none(); }}",
-                    obj, obj, obj, args[0], obj, obj, args[0], obj, obj, args[0], obj, dst
+                    "    {{ Val *__r = NULL; if ({} && {}->tag == T_DICT) __r = dict_get({}, {}); else if ({} && {}->tag == T_STRUCT && {}->tag == T_STR) {{ for (long k = 0; k < {}->len; k++) if (!strcmp({}->fnames[k], {}->s)) {{ __r = {}->elems[k]; break; }} }} v{} = __r ? __r : {}; }}",
+                    obj, obj, obj, args[0], obj, obj, args[0], obj, obj, args[0], obj, dst, dflt
                 )];
             }
             "set" => {
@@ -933,6 +934,13 @@ impl<'a> CGen<'a> {
                 return vec![format!(
                     "    {{ int __ex = 0; if ({} && {}->tag == T_DICT) __ex = dict_set({}, {}, {}); else trap_now(\"E153\", \"insert on non-dict\", {}); v{} = mk_bool(!__ex); }}",
                     obj, obj, obj, a0, a1, sym, dst
+                )];
+            }
+            "add" => {
+                let a0 = args.first().cloned().unwrap_or_else(|| "mk_none()".to_string());
+                return vec![format!(
+                    "    {{ if ({} && {}->tag == T_DICT) dict_set({}, {}, mk_bool(1)); else trap_now(\"E153\", \"add on non-dict\", {}); v{} = mk_none(); }}",
+                    obj, obj, obj, a0, sym, dst
                 )];
             }
             "remove" => {

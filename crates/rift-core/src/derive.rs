@@ -187,6 +187,7 @@ fn fndef_e(
         generics: Vec::new(),
         ret: Some(ret),
         effects: Vec::new(),
+        err_ty: None,
         effect_span_end: 0,
         reqs: Vec::new(),
         enss: Vec::new(),

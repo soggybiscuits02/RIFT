@@ -71,6 +71,7 @@ class Pattern:
     kind: str = ""       # wild bind int str bool variant
     value: object = None
     span: Span = ZERO
+    args: list = field(default_factory=list)  # payload sub-patterns (variant)
 
 
 # ---------------------------------------------------------------- items
@@ -95,6 +96,7 @@ class FnDef:
     generics: list = field(default_factory=list)  # [(name, bound_text)]
     ret: object = None                   # TyRef | None (-> void)
     effects: list = field(default_factory=list)  # ["IO", "FS", ...]
+    err_ty: object = None              # TyRef | None: !Err(T) payload constraint
     effect_span_end: int = 0             # byte offset for agent fix insertion
     reqs: list = field(default_factory=list)     # [Expr]
     enss: list = field(default_factory=list)     # [Expr]

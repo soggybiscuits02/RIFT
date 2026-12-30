@@ -39,7 +39,7 @@ FnDef      := "fn" Ident Generics? "(" Params ")" ("->" Type)? Effects? ":" Bloc
 Generics   := "[" Ident (":" Type)? ("," Ident (":" Type)?)* "]"
 Params     := Param ("," Param)*
 Param      := Attr* ("~" | "own")? Ident (":" Type)?
-Effects    := "!" Ident ("," Ident)*
+Effects    := "!" Ident ("," Ident)*        # "!Err" may carry "(Type)": !Err(T)
 Block      := NEWLINE INDENT Contract* Stmt* DEDENT
 Contract   := ("req" | "ens") Expr NEWLINE
 TypeDef    := "type" Ident ":" (StructBlock | "{" Fields "}" | Type ("where" Expr)?)
@@ -47,12 +47,14 @@ EnumDef    := "enum" Ident ":" (VariantsBlock | Variant ("," Variant)*)
 TestDef    := ("test" | "prop" | "verify") Str ("(" Params ")")? ":" Block
 Type       := ("~" | "own")? (Prim | "[" Type "]" | "enum" "[" Idents "]"
               | "vec" "[" Type "," Int "]" | Ident ("[" TypeArgs "]")?) "?"?
+              | "fn" "(" (Type ("," Type)*)? ")" "->" Type
 Stmt       := "let" Bind | "mut" Bind | "ret" Expr? | "if" Expr ":" Block ("else" (":" Block | If))?
             | "for" Ident "in" Expr ":" Block | "while" Expr ":" Block
             | "match" Expr ":" CaseBlock | "with" Expr ":" Block
             | "assert" Expr | Assign | Expr
 Case       := Pattern "->" (Expr NEWLINE | ":" Block)
 Pattern    := "_" | LowerIdent | UpperIdent | Int | Float | Str | "true" | "false" | "None"
+              | UpperIdent "(" (Pattern | "_") ")"   # payload: Ok(v) Err(e) Some(x)
 Expr       := OrExpr with Pratt precedence:
   or < and < range(.., ..=) < == != < < <= > >= < + - < * / % & ^ < unary(!,-,not) < postfix
 Postfix    := "?" | "!" | "(" Args ")" | "[" Expr "]" | "." Ident | "[" TypeArgs "]" "(" Args ")"
@@ -68,7 +70,7 @@ body. `ens` binds `res` (the result) and `old(x)` (pre-call value).
 Primitives: `u8 u16 u32 u64 i8 i16 i32 i64 f32 f64 bool str bytes void`.
 Composites: `[T]`, `T?`, `~[T]`, `own T`, `vec[T, N]`, `Map[K, V]`,
 `Set[T]`, `Result[T, E]`, named structs, named/inline enums, refined
-aliases.
+aliases, and function types `fn(T1, T2) -> R` (empty params `fn() -> R`).
 
 - **Boundary signatures are explicit**: every parameter needs a type
   (`E120` otherwise). Bodies use HM-lite local inference with
@@ -82,13 +84,24 @@ aliases.
   concern, roadmap).
 - Structs are nominal; construction is positional `Item("a", 1.0)`.
   Enum values are bare variants; `Some(x)`/`None` are the `T?` values
-  (runtime: raw value / `None`).
+  (runtime: raw value / `None`). Qualified variants (`Color.Red`)
+  work as values and in patterns.
+- **Function values**: a named `fn` used as a value denotes a closure
+  over it (`let g = inc`, `apply(inc, 41)`); parameters, `let`
+  annotations, and struct fields may be typed `fn(T...) -> R`, and a
+  fn-typed field is callable (`b.f(x)`). Calls are checked against
+  the annotated signature (`E101` on mismatch). Match patterns may
+  bind payloads: `Ok(v)`, `Err(e)`, `Some(x)` (with `_` discarding);
+  a payload pattern on a payload-less variant or a scalar subject
+  is `E111`, a missing variant is `E110`.
 - **Maps, sets, results**: `Map[K, V]` literals use `{k: v, ...}`
   (`{}` is an empty map), `Set[T]` literals use `{a, b, ...}`; indexing
   a map by a missing key traps `E150` (`key not found: <repr>`), and
   map methods are `get` (returns `V?`), `keys`, `values`, `contains`,
-  `insert` (true iff the key is new), `remove` (true iff removed);
-  set methods are `contains`, `insert`, `remove`, `keys`. Sets are
+  `insert` (true iff the key is new), `remove` (true iff removed),
+  and `get(k, default)` (the default when absent; plain `get(k)`
+  returns `V?`); set methods are `contains`, `insert`, `add` (alias
+  of `insert`), `remove`, `keys`. Sets are
   maps to `true` at runtime. `Result[T, E]` values are built with
   `Ok(x)` / `Err(e)` (unless user fns of those names exist); methods
   `is_ok`, `is_err`, `unwrap_or(d)`. The prefix `try e` (E184 unless
@@ -177,7 +190,9 @@ Every side effect is a declared capability on the signature:
 `!FS !Net !IO !Log !Clock !Rand !Unsafe !Err`. Pure functions have no
 `!` clause. Calling a function whose effects are not declared (and not
 currently satisfied by a `with …mock` scope) is `E201`, with an agent
-fix that inserts the missing effect.
+fix that inserts the missing effect. `!Err` may pin the error
+payload: `!Err(T)` requires the return type `Result[_, T]` (else
+`E202`), so typed failures are part of the signature.
 
 `@secret` parameters (and `env(...)` results) are taint-tracked:
 flowing into an `!IO/!Net/!FS/!Log` sink argument is `E210` unless
@@ -257,8 +272,24 @@ division-by-zero becomes an individual obligation under a 2s solver
 timeout: `unsat` proves it, `sat` yields `E230` with the filtered
 counterexample model (params and `<param>_len`), `unknown` yields
 `E232` — never a silent pass. Constructs outside the modelled subset
-(loop bodies, user calls, struct fields) count as `unsupported` and
-downgrade the fn status instead of being dropped.
+(loop bodies, struct fields) count as `unsupported` and downgrade
+the fn status instead of being dropped. User calls are handled by
+compositional opaque summaries: the callee's `req` clauses become
+caller obligations (proved before its `ens` is assumed), the result
+is a fresh variable constrained by the return-type invariants
+(refined ranges honored in both modes) and by the modelled `ens`
+clauses with `old(param)` rewritten to the caller's pre-call
+argument, branch-local assumptions are guard-wrapped on merge, and
+only mutable (collection) arguments are havoced — so messy callees
+(loop bodies, `extern`s) stay summarised while their callers remain
+provable. On `E232` (SMT unknown) the prover falls back to Tier-1
+prop-fuzzing (256 executed req-valid cases): a shrunk counterexample
+refutes (`E230`), a clean run is reported as `unproved_fuzz_ok`
+(still `E232`, with a `fuzz:{cases,skipped,passed}` payload) —
+never `proved`, so fuzzing can never elide runtime checks in cgen
+(only SMT `unsat` does); `@total` termination is diagnostic-only
+under fuzzing, and unmocked effects (`!FS`, `!Net`, ...) or
+unsupported parameter types degrade to a clean `fuzz_skipped`.
 
 `@equiv(ref)` on a fn declares it equivalent to `ref` (same module, or
 `mod::fn`); the checker requires the target to exist with matching
@@ -290,28 +321,55 @@ bindings; prop failures carry the shrunk minimal counterexample.
 One binary: `rift init|check|run|build|test|sandbox|fmt|map|slice|
 patch|record|replay|mcp|spec|eval|migrate|import-py|import-ts`.
 
+Two entry points ship with identical agent/human rendering:
+`python3 -m rift` (the full surface) and the single static native
+binary `rift` (`crates/rift-cli`, built by `scripts/build-rift.sh`;
+~6 MB, no interpreter startup — cold start ~2 ms). The native
+binary implements the full surface — including the `mcp` public
+`@tool` server, `tools`, `bindgen`, `migrate`, `import-py`/
+`import-ts`, and `build --zipapp|--lib` packaging — with
+byte-identical output (zero-Python parity; `E095` remains only for
+the threaded/wasm/trace mode conflicts).
+
 - `check [--prove] [--emit-smt] [--fix] [--dry-run]` — Tier-0 (+Tier-2
-  obligations). `--fix` applies only checker-guaranteed insertions
+  obligations). Plain `check` auto-daemonizes: the first invocation
+  spawns a detached `rift daemon` for the target (per-target AF_UNIX
+  socket under `$TMPDIR`; `RIFT_DAEMON_SOCK` overrides) and later
+  invocations answer over it (warm round-trip <1 ms; the daemon
+  idle-exits after 15 minutes — `RIFT_DAEMON_IDLE_SECS`, 0 disables).
+  `check --no-daemon` / `RIFT_NO_DAEMON=1` forces the in-process path.
+  `--fix` applies only checker-guaranteed insertions
   (`E201` effect tags) plus canonical fmt, writes, and re-checks;
   unfixable diagnostics still fail loudly.
-- `run|record|replay|sandbox [--fuel=N] [--mem=BYTES] [--allow=fs:PATH] [--allow=net:HOST] [--seed=N] [--native] [--threaded] [--link-obj=FILE]... [--link=LIB]...`
+- `run|record|replay|sandbox [--fuel=N] [--mem=BYTES] [--allow=fs:PATH] [--allow=net:HOST] [--seed=N] [--native] [--threaded] [--blame] [--link-obj=FILE]... [--link=LIB]...`
   `--threaded` lowers `par` to real pthreads (native only, implies
   `--native` on `run`); combined with `--wasm`, `--trace`, `record`,
   or `replay` it fails loudly with `E095` — threaded execution opts
   out of deterministic replay by design.
-- `test [file] [filter] [--iterations=N]` — `test`/`prop`/`verify`.
+- `test [file] [filter] [--iterations=N] [--blame]` — `test`/`prop`/`verify`.
+  `--blame` (also on `run|record|replay|sandbox`) attaches the causal
+  blame slice — the last 16 branch/store/call events with the
+  failing frame's symbol and source line — to failure records and
+  agent-mode trap JSON.
 - `equiv <old> <new> [--all] [--prove] [--fuel=N] [--iterations=N] [--seed=N]` — differential equivalence of two fns (or, with `--all`, every `@equiv` pair in the program): Tier-1 fuzz feeds identical req-valid inputs to fresh identical seeded machines and greedily shrinks any divergence (value, trap code, or captured output); `--prove` first tries the Tier-2 SMT proof and only believes a refutation that reproduces under the interpreter. Exit 0 = equivalent/proved, 1 = divergent/refuted, 2 = unresolved (unsupported / solver-missing) or error; `--agent` emits one JSON object.
 - `bindgen <header.h> [-o OUT]` — generate `extern fn` declarations
   from simple C prototypes (unsupported constructs → TODO comments).
-- `build [--release] [--wasm] [-o OUT] [--threaded] [--link-obj=FILE]... [--link=LIB]...`
-  — native binary (`--wasm`: WASI module). `--release` is an opt-in
+- `build [--release] [--wasm] [--emit-c] [-o OUT] [--threaded] [--link-obj=FILE]... [--link=LIB]...`
+  — native binary (`--wasm`: WASI module; `--emit-c`: write the
+  generated C source to `OUT.c` instead of compiling — byte-identical
+  across engines). `--release` is an opt-in
   production profile: `-O3`, no fuel/depth metering (`E901`/`E163`
   do not fire), tail-recursive scalar fns lowered to loops (TCO).
   Tier-2-proved `@verify`/`@total` fns additionally skip overflow /
   div-zero checks in native code (proofs make them unreachable);
   unproved release code keeps every arithmetic trap. `--link-obj`/
   `--link` wire native objects/libraries into `extern fn` calls
-  (native only).
+  (native only). Native compilation goes through the
+  content-addressed object cache shared by both engines: the
+  generated C compiles once per unique body to
+  `~/.rift/cache/native/<blake2b>.o` (`RIFT_CACHE_DIR` overrides the
+  base; `RIFT_NO_NATIVE_CACHE=1` disables) and later builds — across
+  projects and engines — only link.
 - `tools [--format=mcp|openai|anthropic|jsonschema]` — export `@tool`
   fns as MCP tools or OpenAI/Anthropic tool schemas.
 - `mutate [symbol] [target] [--max-mutants=N]` — AST mutation testing:
@@ -339,6 +397,8 @@ patch|record|replay|mcp|spec|eval|migrate|import-py|import-ts`.
 - `daemon <socket> [target]` — the same handlers served by a
   persistent warm process over a unix socket (newline JSON); per-call
   latency ~1ms with no interpreter respawn or reindexing.
+  `rift check` auto-spawns it per target (see `check`); it
+  idle-exits after 15 minutes by default (`RIFT_DAEMON_IDLE_SECS`).
 - `spec --compact` — the bundled 1-file agent spec.
 - `eval '<expr>'` — one-shot expression evaluation.
 - `import-py`/`import-ts` — subset transpilers (unsupported constructs
@@ -421,9 +481,10 @@ backend and asserts byte-identical stdout and trap lines.
    keys), `Result`, `try`, and closures (including `callval`,
    `map`/`filter` callbacks, and `Mutex.with_lock`).
    Cranelift/LLVM remain roadmap for the Rust port.
-2. **Tier-2 SMT** covers the modelled subset above; full functional
-   translation (loops with invariants, interprocedural summaries,
-   array contents beyond lengths) is roadmap.
+2. **Tier-2 SMT** covers the modelled subset above plus opaque
+   callee summaries (§6); full functional translation (loops with
+   invariants, deeper interprocedural summaries, array contents
+   beyond lengths) is roadmap.
 3. `@derive(...)` supports `Eq`, `Hash`, `Json`, `Cli` on struct
    types and `Eq`, `Hash`, `Json` on enums (see §3). `Sql` and
    other traits, `Cli` on enums, and `@derive` on aliases are
@@ -442,3 +503,7 @@ backend and asserts byte-identical stdout and trap lines.
    produces a self-contained interpreter executable (Python runtime
    bundled by the zipapp format) for instant distribution.
 8. **Equivalence checking** (`@equiv`, `rift equiv`, `rift_equiv`): Tier-1 fuzz is bounded (`--iterations`, default 200), so `equivalent` is strong evidence, not a proof — only `tier2="proved"` is a proof. Tier-2 covers the same modelled symexec subset as `@verify`: calls between the two fns, division, and other unmodelled constructs yield `unsupported` (with `--prove`, the verdict then falls back to fuzz). A Tier-2 `refuted` counterexample is believed only after it reproduces under the interpreter with both fns' `req`s satisfied.
+9. **Capability stdlib batteries** (`regex`, `proc`, `db`) are
+   roadmap: today `env`/`fs`/`net`/`http`/`clock`/`rand` exist as
+   effect-tagged builtins, and native libraries are reached via
+   `extern fn` + `rift build --link` (e.g. sqlite3).

@@ -198,7 +198,7 @@ class DevMcp:
             return {"ok": False, "id": "E091", "msg": str(e).strip("'")}
 
     def _spec_lock_block(self, args):
-        from .cli import (load_program, parse_source, _spec_lock_diags,
+        from .cli import (load_program, parse_source, parse_source_dialect, _spec_lock_diags,
                           _spec_header_hash, _read_spec_lock, _target_dir)
         target = self._target(args)
         symbol = args.get("symbol", "")
@@ -219,7 +219,7 @@ class DevMcp:
             loc = f"{f}:{d.span.line}:{d.span.col}"
             return {"ok": False, "diagnostics": [{"id": "E092", "msg": d.msg, "loc": loc}]}
         try:
-            fast = parse_source(replacement, item.module, item.file)
+            fast = parse_source_dialect(replacement, item.module, item.file)
         except Exception:
             return None
         locked = _read_spec_lock(dirpath)
@@ -237,6 +237,7 @@ class DevMcp:
                 return blocked
         from .cli import emit_diags
         from .lexer import LexError
+        from .dialect import parse_source_dialect
         from .parser import ParseError, parse_source
         from .types import prepare_program
         target = self._target(args)
@@ -284,7 +285,7 @@ class DevMcp:
         if verify:
             updated = store.files[item.abspath]
             try:
-                fast = parse_source(updated, item.module, item.file)
+                fast = parse_source_dialect(updated, item.module, item.file)
             except (LexError, ParseError) as e:
                 rollback()
                 return fail({"ok": False, "diagnostics": [
@@ -297,7 +298,7 @@ class DevMcp:
                 fixed_src, nfix = apply_safe_fixes(updated, vdiags)
                 if nfix:
                     try:
-                        ffast = parse_source(fixed_src, item.module, item.file)
+                        ffast = parse_source_dialect(fixed_src, item.module, item.file)
                         _fp, _fc = prepare_program({item.module: ffast})
                         fdiags = _fc.check_program()
                     except (LexError, ParseError) as e:
@@ -512,6 +513,7 @@ class DevMcp:
         # Whole-program build from in-memory store texts, mirroring
         # loader merge (imports/items extended per file in store
         # order). Returns (prog, checker, filemap, error_dict|None).
+        from .dialect import parse_source_dialect
         from .lexer import LexError
         from .parser import ParseError, parse_source
         from .types import prepare_program
@@ -526,7 +528,7 @@ class DevMcp:
             module, display = meta[ap]
             filemap.setdefault(module, display)
             try:
-                fast = parse_source(text, module, display)
+                fast = parse_source_dialect(text, module, display)
             except (LexError, ParseError) as e:
                 return None, None, filemap, {
                     "id": e.code, "msg": e.msg,
@@ -751,7 +753,8 @@ class DevMcp:
         ns = _types.SimpleNamespace(
             target=self._target(args), filter=args.get("filter"),
             fuel=None, iterations=200, agent=True, trace=None, mem=None,
-            seed=0, prog=None, allow=None, sandbox=False)
+            seed=0, prog=None, allow=None, sandbox=False,
+            blame=bool(args.get("blame")))
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
             rc = cmd_test(ns)

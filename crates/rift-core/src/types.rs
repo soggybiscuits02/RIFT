@@ -102,7 +102,11 @@ pub fn ty_str(t: &Ty) -> String {
         Ty::VecT(e, n) => format!("vec[{}, {}]", ty_str(e), n),
         Ty::Mutex(e, lvl) => format!("Mutex[{}, @lvl({})]", ty_str(e), lvl),
         Ty::Task(e, _) => format!("Task[{}]", ty_str(e)),
-        Ty::Fn(_, _) => "fn".to_string(),
+        Ty::Fn(params, ret) => format!(
+            "fn({}) -> {}",
+            params.iter().map(ty_str).collect::<Vec<_>>().join(", "),
+            ty_str(ret)
+        ),
         Ty::Dict(k, v) => format!("Map[{}, {}]", ty_str(k), ty_str(v)),
         Ty::Set(e) => format!("Set[{}]", ty_str(e)),
         Ty::Result(t, e) => format!("Result[{}, {}]", ty_str(t), ty_str(e)),
@@ -246,6 +250,7 @@ pub struct FnSig {
     pub params: Vec<(String, Ty, String, bool)>, // (name, Ty, own, secret)
     pub ret: Ty,
     pub effects: BTreeSet<String>,
+    pub err_ty: Option<Ty>, // !Err(T) payload constraint (E202)
     pub ret_own: String,
     pub decl: Option<FnDef>,
 }
@@ -337,6 +342,8 @@ pub struct Checker {
     next_var: u32,
     subst: HashMap<u32, Ty>,
     pub proven_safe: HashSet<u32>,
+    pub pattern_kinds: HashMap<u32, String>,
+    pub fn_field_calls: HashSet<u32>,
     slot_modes: HashMap<String, HashMap<String, String>>,
     cur_sym: String,
     cur_ret: Ty,
@@ -360,6 +367,8 @@ impl Checker {
             next_var: 0,
             subst: HashMap::new(),
             proven_safe: HashSet::new(),
+            pattern_kinds: HashMap::new(),
+            fn_field_calls: HashSet::new(),
             slot_modes: HashMap::new(),
             cur_sym: String::new(),
             cur_ret: T_VOID,
@@ -388,6 +397,7 @@ impl Checker {
                     .collect(),
                 ret,
                 effects: effs.iter().map(|s| s.to_string()).collect(),
+                err_ty: None,
                 ret_own: "arc".to_string(),
                 decl: None,
             }
@@ -454,6 +464,21 @@ impl Checker {
         fix_ins: Option<String>,
         fix_at: Option<i64>,
     ) {
+        self.diag_cands(id, sym, span, msg, have, need, fix_ins, fix_at, Vec::new());
+    }
+
+    pub fn diag_cands(
+        &mut self,
+        id: &str,
+        sym: &str,
+        span: Span,
+        msg: String,
+        have: &str,
+        need: &str,
+        fix_ins: Option<String>,
+        fix_at: Option<i64>,
+        candidates: Vec<String>,
+    ) {
         self.diags.push(Diagnostic {
             id: id.to_string(),
             sym: sym.to_string(),
@@ -463,7 +488,97 @@ impl Checker {
             need: need.to_string(),
             fix_ins,
             fix_at,
+            candidates,
         });
+    }
+
+    /// Did-you-mean names for E104: defined fn short names, current
+    /// module first, deduped, capped.
+    fn fn_candidates(&self, module: Option<&str>) -> Vec<String> {
+        let cur = module
+            .map(|m| m.to_string())
+            .unwrap_or_else(|| self.cur_sym.split("::").next().unwrap_or("").to_string());
+        let mut qs: Vec<&String> = self.prog.fns.keys().collect();
+        qs.sort_by(|a, b| {
+            let ka = (a.split("::").next().unwrap_or("") != cur, a.as_str());
+            let kb = (b.split("::").next().unwrap_or("") != cur, b.as_str());
+            ka.cmp(&kb)
+        });
+        let mut names: Vec<String> = Vec::new();
+        for q in qs {
+            let (mod_name, short) = match q.rsplit_once("::") {
+                Some((m, s)) => (m, s),
+                None => (q.as_str(), q.as_str()),
+            };
+            if module.is_some() && Some(mod_name) != module {
+                continue;
+            }
+            if !names.iter().any(|n| n == short) {
+                names.push(short.to_string());
+            }
+            if names.len() >= 64 {
+                break;
+            }
+        }
+        names
+    }
+
+    fn dotted_candidates(&self, dotted: &str) -> Vec<String> {
+        if let Some((prefix, _)) = dotted.split_once('.') {
+            if self.prog.modules.iter().any(|(m, _)| m == prefix) {
+                return self.fn_candidates(Some(prefix));
+            }
+            let pat = format!("std::{}.", prefix);
+            let mut std: Vec<String> = self
+                .prog
+                .fns
+                .keys()
+                .filter(|q| q.starts_with(&pat))
+                .map(|q| {
+                    q.rsplit_once("::")
+                        .map(|(_, s)| s.to_string())
+                        .unwrap_or_else(|| q.clone())
+                })
+                .collect();
+            if !std.is_empty() {
+                std.sort();
+                std.dedup();
+                return std;
+            }
+        }
+        self.fn_candidates(None)
+    }
+
+    /// Valid method names on a closed user type (struct/enum).
+    fn method_candidates(&self, ot: &Ty) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for (q, sig) in &self.prog.fns {
+            if let Some(p0) = sig.params.first() {
+                if self.resolve(&p0.1) == *ot {
+                    out.push(q.rsplit("::").next().unwrap_or(q).to_string());
+                }
+            }
+        }
+        let tname = match ot {
+            Ty::Struct(n) => Some(n.clone()),
+            Ty::Enum(n, _) if n != "inline" => Some(n.clone()),
+            _ => None,
+        };
+        if let Some(tn) = &tname {
+            for (m, _) in DERIVE_METHOD_SUFFIX {
+                if DERIVE_STATIC_METHODS.contains(&m) {
+                    continue;
+                }
+                if self.derive_sig(tn, m).is_some()
+                    && !out.iter().any(|x| x == m)
+                {
+                    out.push(m.to_string());
+                }
+            }
+        }
+        out.sort();
+        out.dedup();
+        out
     }
 
     pub fn tyref_to_ty(&mut self, tr: Option<&TyRef>, mod_generic: Option<&HashMap<String, Ty>>) -> Ty {
@@ -526,13 +641,18 @@ impl Checker {
             } else {
                 let k = self.tyref_arg0(tr, mod_generic);
                 let v = self.tyref_arg1(tr, mod_generic);
+                let sp = tr.span;
+                self.check_key_ty(&k, sp);
                 Ty::Dict(Box::new(k), Box::new(v))
             }
         } else if name == "Set" {
             if tr.args.is_empty() {
                 Ty::Set(Box::new(T_ANY))
             } else {
-                Ty::Set(Box::new(self.tyref_arg0(tr, mod_generic)))
+                let k = self.tyref_arg0(tr, mod_generic);
+                let sp = tr.span;
+                self.check_key_ty(&k, sp);
+                Ty::Set(Box::new(k))
             }
         } else if name == "Result" {
             if tr.args.is_empty() {
@@ -541,6 +661,19 @@ impl Checker {
                 let t = self.tyref_arg0(tr, mod_generic);
                 let e = self.tyref_arg1(tr, mod_generic);
                 Ty::Result(Box::new(t), Box::new(e))
+            }
+        } else if name == "fn" {
+            let mut parts: Vec<Ty> = Vec::new();
+            for a in &tr.args {
+                if let TyArg::Ref(r) = a {
+                    parts.push(self.tyref_to_ty(Some(r), mod_generic));
+                }
+            }
+            if parts.is_empty() {
+                Ty::Fn(Vec::new(), Box::new(T_ANY))
+            } else {
+                let ret = parts.pop().unwrap();
+                Ty::Fn(parts, Box::new(ret))
             }
         } else if name == "vec" {
             let elem = if tr.args.is_empty() {
@@ -710,6 +843,28 @@ impl Checker {
         }
         if matches!(bb, Ty::Opt(_)) {
             return b;
+        }
+        if let (Ty::Fn(ap, ar), Ty::Fn(bp, br)) = (&ab, &bb) {
+            let (ap, ar, bp, br) = (ap.clone(), (**ar).clone(), bp.clone(), (**br).clone());
+            if ap.len() != bp.len() {
+                self.diag(
+                    "E101",
+                    sym,
+                    span,
+                    "type mismatch".to_string(),
+                    &ty_str(&a),
+                    &ty_str(&b),
+                    None,
+                    None,
+                );
+                return a;
+            }
+            let mut ps: Vec<Ty> = Vec::new();
+            for (x, y) in ap.into_iter().zip(bp.into_iter()) {
+                ps.push(self.unify(sym, x, y, span));
+            }
+            let r = self.unify(sym, ar, br, span);
+            return Ty::Fn(ps, Box::new(r));
         }
         if matches!((&ab, &bb), (Ty::VecT(..), Ty::VecT(..))) {
             return a;
@@ -1035,6 +1190,62 @@ impl Checker {
         None
     }
 
+    fn key_hashable(&self, t: &Ty) -> bool {
+        match self.resolve(t) {
+            Ty::Int(_, _) | Ty::Float(_) | Ty::Bool | Ty::Str | Ty::Bytes | Ty::Any | Ty::Var(_) => true,
+            Ty::Opt(inner) => self.key_hashable(&inner),
+            Ty::Refined(base, _, _, _) => self.key_hashable(&base),
+            Ty::Enum(name, variants) => {
+                let eff = if name == "inline" {
+                    let owners: Vec<&String> = self
+                        .prog
+                        .enums
+                        .iter()
+                        .filter(|(n, vs)| variants.contains(n) || vs.as_slice() == variants.as_slice())
+                        .map(|(n, _)| n)
+                        .collect();
+                    if owners.len() != 1 {
+                        return false;
+                    }
+                    owners[0].clone()
+                } else {
+                    name.clone()
+                };
+                self.derive_sig(&eff, "eq").is_some() && self.derive_sig(&eff, "hash").is_some()
+            }
+            Ty::Struct(name) => {
+                if self.derive_sig(&name, "eq").is_none() || self.derive_sig(&name, "hash").is_none() {
+                    return false;
+                }
+                match self.prog.struct_fields.iter().find(|(n, _)| n == &name) {
+                    Some((_n, fields)) => fields.iter().all(|(_fn, ft)| self.key_hashable(ft)),
+                    None => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
+    fn check_key_ty(&mut self, t: &Ty, span: Span) {
+        let rt = self.resolve(t);
+        if !self.key_hashable(&rt) {
+            let cur = self.cur_sym.clone();
+            self.diag(
+                "E188",
+                &cur,
+                span,
+                format!(
+                    "Map/Set key type {} is not hashable (struct/enum keys require @derive(Eq, Hash); list/dict/set keys are mutable)",
+                    ty_str(&rt)
+                ),
+                &ty_str(&rt),
+                "hashable key",
+                None,
+                None,
+            );
+        }
+    }
+
     fn derive_sig(&self, type_name: &str, method: &str) -> Option<FnSig> {
         let suffix = derive_suffix(method)?;
         let q = self.prog.fn_by_short.get(&format!("{}__{}", type_name, suffix))?;
@@ -1108,6 +1319,15 @@ impl Checker {
     pub fn check_program(&mut self) -> Vec<Diagnostic> {
         self.register_refined();
         let modules = self.prog.modules.clone();
+        for (mod_name, f) in &modules {
+            for it in &f.items {
+                if let Item::Fn(fd) = it {
+                    if fd.kind == "fn" {
+                        check_err_constraint(self, mod_name, fd);
+                    }
+                }
+            }
+        }
         for (mod_name, f) in &modules {
             for it in &f.items {
                 if let Item::Fn(fd) = it {
@@ -1934,7 +2154,7 @@ impl Checker {
                                 }
                             }
                             None => {
-                                self.diag(
+                                self.diag_cands(
                                     "E103",
                                     &cur,
                                     target.span,
@@ -1943,6 +2163,7 @@ impl Checker {
                                     "",
                                     None,
                                     None,
+                                    fields.iter().map(|(n, _)| n.clone()).collect(),
                                 );
                             }
                         }
@@ -2006,6 +2227,68 @@ impl Checker {
         self.merge_into(env, &fenv, &snap);
     }
 
+    fn pattern_resolution(
+        &mut self,
+        vname: &str,
+        span: Span,
+        sym: &str,
+        st_ty: &Ty,
+        is_opt: bool,
+    ) -> Option<(String, Option<Ty>)> {
+        let inner: Ty = if is_opt {
+            match st_ty {
+                Ty::Opt(i) => (**i).clone(),
+                other => other.clone(),
+            }
+        } else {
+            st_ty.clone()
+        };
+        if is_opt && vname == "Some" {
+            return Some(("opt_some".to_string(), Some(inner)));
+        }
+        if let Ty::Result(t, e) = &inner {
+            if vname == "Ok" {
+                return Some(("result_ok".to_string(), Some((**t).clone())));
+            }
+            if vname == "Err" {
+                return Some(("result_err".to_string(), Some((**e).clone())));
+            }
+        }
+        if let Ty::Enum(_, vs) = &inner {
+            if !vs.iter().any(|v| v == vname) {
+                self.diag(
+                    "E111",
+                    sym,
+                    span,
+                    format!("variant '{}' is not part of {}", vname, ty_str(&inner)),
+                    vname,
+                    &ty_str(&inner),
+                    None,
+                    None,
+                );
+            }
+            return Some(("enum".to_string(), None));
+        }
+        if matches!(inner, Ty::Any | Ty::Var(_)) {
+            return None;
+        }
+        self.diag(
+            "E111",
+            sym,
+            span,
+            format!(
+                "match pattern '{}' does not match subject type {}",
+                vname,
+                ty_str(st_ty)
+            ),
+            vname,
+            &ty_str(st_ty),
+            None,
+            None,
+        );
+        None
+    }
+
     pub fn check_match(
         &mut self,
         subj: Option<&Expr>,
@@ -2021,6 +2304,7 @@ impl Checker {
             None => ValInfo::of(T_ANY),
         };
         let st_ty = self.resolve(&subj_v.ty);
+        let is_opt = matches!(st_ty, Ty::Opt(_));
         let inner = match &st_ty {
             Ty::Opt(i) => (**i).clone(),
             other => other.clone(),
@@ -2039,7 +2323,87 @@ impl Checker {
             match pat.kind.as_str() {
                 "variant" => {
                     seen.insert(patval.clone());
-                    cenv.insert(patval.clone(), ValInfo::of(inner.clone()));
+                    let resolution =
+                        self.pattern_resolution(&patval, pat.span, sym, &st_ty, is_opt);
+                    match &resolution {
+                        Some((pkind, pty)) => {
+                            self.pattern_kinds.insert(pat.span.start, pkind.clone());
+                            if !pat.args.is_empty() {
+                                if matches!(
+                                    pkind.as_str(),
+                                    "result_ok" | "result_err" | "opt_some"
+                                ) {
+                                    if pat.args.len() != 1 {
+                                        self.diag(
+                                            "E111",
+                                            sym,
+                                            pat.span,
+                                            format!(
+                                                "variant '{}' takes exactly one payload pattern",
+                                                patval
+                                            ),
+                                            &pat.args.len().to_string(),
+                                            "1",
+                                            None,
+                                            None,
+                                        );
+                                    } else {
+                                        let sub = &pat.args[0];
+                                        let subname =
+                                            sub.value.as_str().unwrap_or("").to_string();
+                                        if sub.kind == "bind" {
+                                            cenv.insert(
+                                                subname,
+                                                ValInfo::of(
+                                                    pty.clone().unwrap_or(T_ANY),
+                                                ),
+                                            );
+                                        } else if sub.kind != "wild" {
+                                            self.diag(
+                                                "E111",
+                                                sym,
+                                                sub.span,
+                                                "payload pattern must be a binding or '_'".to_string(),
+                                                &sub.kind,
+                                                "bind or _",
+                                                None,
+                                                None,
+                                            );
+                                        }
+                                    }
+                                } else {
+                                    self.diag(
+                                        "E111",
+                                        sym,
+                                        pat.span,
+                                        format!("variant '{}' has no payload", patval),
+                                        &patval,
+                                        "payload-less variant",
+                                        None,
+                                        None,
+                                    );
+                                }
+                            } else {
+                                cenv.insert(patval.clone(), ValInfo::of(inner.clone()));
+                            }
+                        }
+                        None => {
+                            if !pat.args.is_empty() {
+                                self.diag(
+                                    "E111",
+                                    sym,
+                                    pat.span,
+                                    format!("variant '{}' has no payload", patval),
+                                    &patval,
+                                    "payload-less variant",
+                                    None,
+                                    None,
+                                );
+                            } else {
+                                cenv.insert(patval.clone(), ValInfo::of(inner.clone()));
+                            }
+                        }
+                    }
                 }
                 "bind" => {
                     cenv.insert(patval.clone(), ValInfo::of(inner.clone()));
@@ -2047,6 +2411,9 @@ impl Checker {
                 }
                 "wild" => {
                     has_wild = true;
+                }
+                "none" => {
+                    seen.insert("None".to_string());
                 }
                 _ => {}
             }
@@ -2079,31 +2446,50 @@ impl Checker {
                 self.unify(sym, cval.ty.clone(), result.clone(), pat.span);
             }
         }
-        if let Some(variants) = &variants {
+        let need_list: Option<Vec<String>> = if is_opt {
+            if let Some(vs) = &variants {
+                let mut nl = vs.clone();
+                nl.push("None".to_string());
+                Some(nl)
+            } else if matches!(inner, Ty::Result(_, _)) {
+                Some(vec![
+                    "Ok".to_string(),
+                    "Err".to_string(),
+                    "None".to_string(),
+                ])
+            } else {
+                Some(vec!["Some".to_string(), "None".to_string()])
+            }
+        } else if matches!(st_ty, Ty::Result(_, _)) {
+            Some(vec!["Ok".to_string(), "Err".to_string()])
+        } else {
+            variants.clone()
+        };
+        if let Some(need_list) = &need_list {
             if !has_wild {
-                let missing: Vec<String> = variants
+                let missing: Vec<String> = need_list
                     .iter()
-                    .filter(|v| !seen.contains(*v))
+                    .filter(|v| {
+                        !(seen.contains(*v)
+                            || (is_opt && seen.contains("Some") && v.as_str() != "None"))
+                    })
                     .cloned()
                     .collect();
                 if !missing.is_empty() {
-                    let mut sorted_seen: Vec<String> = seen.iter().cloned().collect();
-                    sorted_seen.sort();
-                    let have = if sorted_seen.is_empty() {
+                    let mut sorted_have: Vec<String> = seen.iter().cloned().collect();
+                    sorted_have.sort();
+                    let have = if sorted_have.is_empty() {
                         "none".to_string()
                     } else {
-                        sorted_seen.join(", ")
+                        sorted_have.join(", ")
                     };
                     self.diag(
                         "E110",
                         sym,
                         span,
-                        format!(
-                            "non-exhaustive match: missing {}",
-                            missing.join(", ")
-                        ),
+                        format!("non-exhaustive match: missing {}", missing.join(", ")),
                         &have,
-                        &variants.join(", "),
+                        &need_list.join(", "),
                         None,
                         None,
                     );
@@ -2725,17 +3111,26 @@ impl Checker {
                     }
                 }
                 let modname = cur.split("::").next().unwrap_or("").to_string();
-                let mut fnames: Vec<String> = self
-                    .prog
-                    .fns
-                    .keys()
-                    .filter(|q| q.starts_with(&format!("{}::", modname)))
-                    .cloned()
+                let mut cand_names: Vec<String> = cands
+                    .iter()
+                    .map(|c| c.split(':').next().unwrap_or("").to_string())
                     .collect();
-                fnames.sort();
+                let mut fnames: Vec<String> = self.prog.fns.keys().cloned().collect();
+                fnames.sort_by(|a, b| {
+                    let ka = (a.split("::").next().unwrap_or("") != modname, a.clone());
+                    let kb = (b.split("::").next().unwrap_or("") != modname, b.clone());
+                    ka.cmp(&kb)
+                });
                 for q in &fnames {
                     if cands.len() >= 24 {
                         break;
+                    }
+                    let eff_ok = match self.prog.fns.get(q) {
+                        Some(sig) => sig.effects.iter().all(|e| allowed.contains(e)),
+                        None => true,
+                    };
+                    if !eff_ok {
+                        continue;
                     }
                     let ok = match &expected {
                         None => true,
@@ -2752,9 +3147,10 @@ impl Checker {
                     };
                     if ok {
                         cands.push(q.clone());
+                        cand_names.push(q.clone());
                     }
                 }
-                self.diag(
+                self.diag_cands(
                     "E183",
                     &cur,
                     sp,
@@ -2767,6 +3163,7 @@ impl Checker {
                     &exp_s,
                     None,
                     None,
+                    cand_names,
                 );
                 ValInfo::of(T_ANY)
             }
@@ -2816,6 +3213,14 @@ impl Checker {
                 }
                 if name == "res" {
                     return ValInfo::of(self.fresh());
+                }
+                if let Some(q) = self.prog.fn_by_short.get(&name).cloned() {
+                    if let Some(sig) = self.prog.fns.get(&q).cloned() {
+                        let ptys: Vec<Ty> =
+                            sig.params.iter().map(|p| self.resolve(&p.1)).collect();
+                        let ret = self.resolve(&sig.ret);
+                        return ValInfo::of(Ty::Fn(ptys, Box::new(ret)));
+                    }
                 }
                 self.diag(
                     "E102",
@@ -2929,8 +3334,10 @@ impl Checker {
                         }
                     }
                 }
+                let rkt: Ty = self.resolve(&kt);
+                self.check_key_ty(&rkt, expr.span);
                 ValInfo::of_taint(
-                    Ty::Dict(Box::new(self.resolve(&kt)), Box::new(self.resolve(&vt))),
+                    Ty::Dict(Box::new(rkt), Box::new(self.resolve(&vt))),
                     "arc",
                     &taint,
                 )
@@ -2947,7 +3354,9 @@ impl Checker {
                         }
                     }
                 }
-                ValInfo::of_taint(Ty::Set(Box::new(self.resolve(&et))), "arc", &taint)
+                let ret_: Ty = self.resolve(&et);
+                self.check_key_ty(&ret_, expr.span);
+                ValInfo::of_taint(Ty::Set(Box::new(ret_)), "arc", &taint)
             }
             "try" => match &expr.a {
                 Some(inner) => {
@@ -3005,7 +3414,7 @@ impl Checker {
                                     return ValInfo::of_taint(fty, "arc", &base.taint);
                                 }
                                 None => {
-                                    self.diag(
+                                    self.diag_cands(
                                         "E103",
                                         &cur,
                                         sp,
@@ -3014,6 +3423,7 @@ impl Checker {
                                         "known field",
                                         None,
                                         None,
+                                        fields.iter().map(|(n, _)| n.clone()).collect(),
                                     );
                                     return ValInfo::of_taint(T_ANY, "arc", &base.taint);
                                 }
@@ -3472,7 +3882,7 @@ impl Checker {
                 }
                 return ValInfo::of(Ty::Struct(name));
             }
-            self.diag(
+            self.diag_cands(
                 "E104",
                 &cur,
                 sp,
@@ -3481,6 +3891,7 @@ impl Checker {
                 "defined fn",
                 None,
                 None,
+                self.fn_candidates(None),
             );
             for a in expr.expr_items() {
                 self.check_expr(a, env, allowed, true);
@@ -3568,7 +3979,7 @@ impl Checker {
         let sig = match sig {
             Some(s) => s,
             None => {
-                self.diag(
+                self.diag_cands(
                     "E104",
                     &cur,
                     sp,
@@ -3577,6 +3988,7 @@ impl Checker {
                     "defined fn",
                     None,
                     None,
+                    self.dotted_candidates(dotted),
                 );
                 for a in expr.expr_items() {
                     self.check_expr(a, env, allowed, true);
@@ -3755,9 +4167,17 @@ impl Checker {
             let (kt, vt) = ((**kt).clone(), (**vt).clone());
             match method.as_str() {
                 "get" => {
-                    for a in expr.expr_items() {
+                    let items = expr.expr_items();
+                    for (i, a) in items.iter().enumerate() {
                         let av = self.check_expr(a, env, allowed, true);
-                        self.unify(&cur, av.ty, kt.clone(), a.span);
+                        if i == 0 {
+                            self.unify(&cur, av.ty.clone(), kt.clone(), a.span);
+                        } else if i == 1 {
+                            self.unify(&cur, av.ty.clone(), vt.clone(), a.span);
+                        }
+                    }
+                    if items.len() > 1 {
+                        return ValInfo::of_taint(vt.clone(), "arc", &taint);
                     }
                     return ValInfo::of_taint(Ty::Opt(Box::new(vt)), "arc", &taint);
                 }
@@ -3819,6 +4239,13 @@ impl Checker {
                         self.unify(&cur, av.ty, et.clone(), a.span);
                     }
                     return ValInfo::of_taint(T_BOOL, "arc", &taint);
+                }
+                "add" => {
+                    for a in expr.expr_items() {
+                        let av = self.check_expr(a, env, allowed, true);
+                        self.unify(&cur, av.ty, et.clone(), a.span);
+                    }
+                    return ValInfo::of_taint(T_VOID, "arc", &taint);
                 }
                 "keys" => {
                     for a in expr.expr_items() {
@@ -4105,6 +4532,48 @@ impl Checker {
                 ValInfo::of_taint(T_ANY, "arc", &taint)
             }
             _ => {
+                // calling a fn-typed struct field: b.f(args)
+                if let Ty::Struct(sname) = &ot {
+                    let ft = self
+                        .prog
+                        .struct_field_ty(sname)
+                        .and_then(|fields| {
+                            fields
+                                .iter()
+                                .find(|(n, _)| n == &method)
+                                .map(|(_, t)| t.clone())
+                        });
+                    if let Some(ft) = ft {
+                        if let Ty::Fn(params, ret) = self.resolve(&ft) {
+                            self.fn_field_calls.insert(sp.start);
+                            let (params, ret) = (params, (*ret).clone());
+                            for (i, a) in expr.expr_items().iter().enumerate() {
+                                let av = self.check_expr(a, env, allowed, true);
+                                if i < params.len() {
+                                    self.unify(&cur, av.ty.clone(), params[i].clone(), a.span);
+                                }
+                            }
+                            return ValInfo::of_taint(ret, "arc", &taint);
+                        }
+                    }
+                }
+                if matches!(ot, Ty::Struct(_))
+                    || matches!(&ot, Ty::Enum(n, _) if n != "inline")
+                {
+                    let cands = self.method_candidates(&ot);
+                    let hs = ty_str(&ot);
+                    self.diag_cands(
+                        "E104",
+                        &cur,
+                        sp,
+                        format!("'{}' has no method '{}'", hs, method),
+                        &hs,
+                        "known method",
+                        None,
+                        None,
+                        cands,
+                    );
+                }
                 for a in expr.expr_items() {
                     self.check_expr(a, env, allowed, true);
                 }
@@ -4196,6 +4665,10 @@ pub fn prepare_program(files: &mut Vec<(String, FileAst)>) -> Checker {
                     } else {
                         "arc"
                     };
+                    let err_ty = fd
+                        .err_ty
+                        .as_ref()
+                        .map(|et| checker.tyref_to_ty(Some(et), Some(&gmap)));
                     let qname = format!("{}::{}", mod_name, fd.name);
                     checker.prog.fns.insert(
                         qname.clone(),
@@ -4203,6 +4676,7 @@ pub fn prepare_program(files: &mut Vec<(String, FileAst)>) -> Checker {
                             params,
                             ret,
                             effects: fd.effects.iter().cloned().collect(),
+                            err_ty,
                             ret_own: ret_own.to_string(),
                             decl: Some(fd.clone()),
                         },
@@ -4213,6 +4687,50 @@ pub fn prepare_program(files: &mut Vec<(String, FileAst)>) -> Checker {
         }
     }
     checker
+}
+
+fn check_err_constraint(ck: &mut Checker, mod_name: &str, fd: &FnDef) {
+    // `!Err(T)` constrains the error payload of a Result return.
+    let et = match &fd.err_ty {
+        Some(e) => e,
+        None => return,
+    };
+    let sym = format!("{}::{}", mod_name, fd.name);
+    let declared = ck.tyref_to_ty(Some(et), None);
+    let ret = match ck.prog.fns.get(&sym) {
+        Some(s) => ck.resolve(&s.ret),
+        None => return,
+    };
+    match ret {
+        Ty::Result(_ok, err) => {
+            let err_t = ck.resolve(&err);
+            let d = ck.resolve(&declared);
+            if err_t != d {
+                ck.diag(
+                    "E202",
+                    &sym,
+                    fd.span,
+                    "!Err(T) payload differs from the Result error type".to_string(),
+                    &ty_str(&declared),
+                    &ty_str(&err_t),
+                    None,
+                    None,
+                );
+            }
+        }
+        other => {
+            ck.diag(
+                "E202",
+                &sym,
+                fd.span,
+                "!Err(T) requires a Result[T, E] return type".to_string(),
+                &ty_str(&other),
+                "Result[T, E]",
+                None,
+                None,
+            );
+        }
+    }
 }
 
 /// Convenience: prepare + check_program, returning all diagnostics

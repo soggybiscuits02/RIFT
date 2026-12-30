@@ -809,17 +809,35 @@ fn solve_query_z3_package(lib_path: &str, text: &str, timeout_ms: i64) -> (Strin
 // ------------------------------------------------------------ entry points
 
 /// `prove.solver_available`
+/// The dlopen'd libz3 FFI branch cannot run inside a
+/// `+crt-static` binary (the shipped `rift`): dlopen'ing a
+/// dynamically-linked libz3 into a static binary loads a second
+/// libc copy and corrupts the heap (process segfault, observed
+/// in the wild). Static builds therefore use the solver
+/// *binary* only (and report solver-missing without one —
+/// rc=3, never a segfault). Dynamic builds keep the FFI branch.
+const FFI_OK: bool = !cfg!(target_env = "musl") && !cfg!(target_feature = "crt-static");
+
 pub fn solver_available() -> bool {
     if find_binary().is_some() {
         return true;
     }
-    locate_libz3().is_some()
+    FFI_OK && locate_libz3().is_some()
 }
 
 /// `prove.solve_query`
 pub fn solve_query(text: &str, timeout_ms: i64) -> (String, Option<Model>) {
+    // Test/CI seam (mirrors Python `prove.solve_query`): force the
+    // SMT-unknown path so the Tier-1 fuzz fallback is exercisable
+    // end-to-end without a pathological query.
+    if std::env::var_os("RIFT_FORCE_SMT_UNKNOWN").is_some() {
+        return ("unknown".to_string(), None);
+    }
     if let Some(binary) = find_binary() {
         return solve_query_binary(&binary, text, timeout_ms);
+    }
+    if !FFI_OK {
+        return ("solver-missing".to_string(), None);
     }
     match locate_libz3() {
         Some(path) => {

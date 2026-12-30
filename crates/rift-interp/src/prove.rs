@@ -7,13 +7,29 @@
 //! obligations). Body modelling is a straight-line symbolic
 //! execution over the AST; anything outside the translatable subset
 //! is counted as `unsupported` instead of being dropped silently.
+//!
+//! Compositional opaque calls (v0.4 #5): a call to any known callee
+//! is summarised — the callee's `req` clauses become caller
+//! obligations (proved BEFORE its `ens` is assumed), the result is
+//! a fresh variable constrained by the return-type invariants
+//! (refined ranges honored in both modes) and by the modelled
+//! `ens` clauses with `old(param)` rewritten to the caller's
+//! pre-call argument SMT, and only mutable (collection) arguments
+//! are havoced. Branch-local summary assumptions are kept in a
+//! path-local assert list and guarded on merge, so assumptions
+//! derived under one branch never leak into another context.
+//! E232 (SMT unknown) falls back to Tier-1 prop-fuzzing in
+//! `prove_program` (opt-in via a machine factory): a fuzz
+//! counterexample refutes (E230) while a clean fuzz run is
+//! `unproved_fuzz_ok` — never `proved`, so it can never elide
+//! checks in cgen (only SMT unsat does that).
 
 use std::collections::{HashMap, HashSet};
 
 use rift_core::ast::{Attr, CasePayload, Expr, ExprItem, ExprValue, FnDef, Param, Stmt, TyRef};
 use rift_core::fmt::format_expr;
 use rift_core::json::Json;
-use rift_core::types::Prog;
+use rift_core::types::{FnSig, Prog, Ty};
 
 use crate::contracts::{extract_old_args, old_key};
 use crate::smt;
@@ -47,6 +63,30 @@ fn ty_is_collection(ty: Option<&TyRef>) -> bool {
     }
 }
 
+/// Summary modelling class for a resolved checker `Ty`:
+/// `Int(signed)` | `Bool` | `Len` | `None` (unmodelled).
+fn classify_ty(ty: &Ty) -> Option<&'static str> {
+    match ty {
+        Ty::Int(..) => Some("int"),
+        Ty::Bool => Some("bool"),
+        Ty::Refined(base, ..) => match **base {
+            Ty::Int(..) => Some("int"),
+            Ty::Str => Some("len"),
+            _ => None,
+        },
+        Ty::List(_) | Ty::Str => Some("len"),
+        _ => None,
+    }
+}
+
+fn sig_ret_signed(ty: &Ty) -> bool {
+    match ty {
+        Ty::Int(s, _) => *s,
+        Ty::Refined(base, ..) => sig_ret_signed(base),
+        _ => false,
+    }
+}
+
 fn ty_signed(ty: Option<&TyRef>) -> bool {
     let n = ty_prim(ty);
     ["i64", "i32", "i16", "i8"].contains(&n)
@@ -62,6 +102,11 @@ type XResult<T> = Result<T, Unsupported>;
 /// (smt, is_bool, signed)
 type Scalar = (String, bool, bool);
 
+enum SummaryVal {
+    Len(String),
+    Scalar(Scalar),
+}
+
 #[derive(Clone, PartialEq, Debug)]
 enum RetScalar {
     Unknown,
@@ -70,8 +115,13 @@ enum RetScalar {
 
 /// (scalar | "unknown" | None, len_smt | None)
 type RetVal = (Option<RetScalar>, Option<String>);
-/// (cond_smt | None, res, res_len)
-type Pending = (Option<String>, Option<RetScalar>, Option<String>);
+/// (cond_smt | None, res, res_len, guarded_asserts)
+type Pending = (
+    Option<String>,
+    Option<RetScalar>,
+    Option<String>,
+    Vec<String>,
+);
 
 #[derive(Clone, Default)]
 struct State {
@@ -81,6 +131,10 @@ struct State {
     group_ver: HashMap<String, i64>,
     elem_memo: HashMap<(String, String, i64), String>,
     pending: Vec<Pending>,
+    /// Path-local assumptions (summary ens/type invariants derived
+    /// under this prefix); guarded on branch merge, snapshotted
+    /// into each obligation.
+    asserts: Vec<String>,
     ret: Option<RetVal>,
     poisoned: bool,
 }
@@ -97,6 +151,7 @@ struct ParamMeta {
 #[derive(Clone, Debug)]
 pub struct Obligation {
     pub kind: String,
+    pub asserts: Vec<String>,
     pub line: i64,
     pub msg: String,
     pub goal: String,
@@ -143,6 +198,8 @@ impl OblResult {
 #[allow(dead_code)]
 pub struct SymExec<'a> {
     decl: &'a FnDef,
+    prog: Option<&'a Prog>,
+    caller_qname: &'a str,
     bv: bool,
     total_mode: bool,
     declares: Vec<String>,
@@ -160,6 +217,7 @@ pub struct SymExec<'a> {
     res: Option<Scalar>,
     res_len: Option<String>,
     res_known: bool,
+    final_state: State,
 }
 
 fn item_expr(it: &ExprItem) -> Option<&Expr> {
@@ -174,9 +232,25 @@ fn first_arg(e: &Expr) -> Option<&Expr> {
 }
 
 impl<'a> SymExec<'a> {
+    pub fn final_state(&self) -> &State {
+        &self.final_state
+    }
+
     fn new(decl: &'a FnDef, bv: bool, total_mode: bool) -> Self {
+        Self::new_at(decl, bv, total_mode, None, "")
+    }
+
+    fn new_at(
+        decl: &'a FnDef,
+        bv: bool,
+        total_mode: bool,
+        prog: Option<&'a Prog>,
+        caller_qname: &'a str,
+    ) -> Self {
         SymExec {
             decl,
+            prog,
+            caller_qname,
             bv,
             total_mode,
             declares: Vec::new(),
@@ -194,7 +268,100 @@ impl<'a> SymExec<'a> {
             res: None,
             res_len: None,
             res_known: false,
+            final_state: State::default(),
         }
+    }
+
+    /// (qname, FnSig) for a plain `g(args)` or dotted `mod.g(args)`
+    /// call in the program, else None. Caller-module first, then a
+    /// unique short-name match.
+    fn resolve_callee(&self, expr: &Expr) -> Option<(String, &FnSig)> {
+        let prog = self.prog?;
+        let callee = expr.a.as_deref()?;
+        let mut cands: Vec<String> = Vec::new();
+        if callee.kind == "var" {
+            if let Some(v) = callee.value.as_str() {
+                let module = self.caller_qname.split("::").next().unwrap_or("");
+                if !module.is_empty() {
+                    cands.push(format!("{}::{}", module, v));
+                }
+                cands.push(v.to_string());
+            }
+        } else if callee.kind == "field" {
+            if let (Some(r), Some(fd)) = (callee.a.as_deref(), callee.value.as_str()) {
+                if r.kind == "var" {
+                    if let Some(rv) = r.value.as_str() {
+                        cands.push(format!("{}::{}", rv, fd));
+                        cands.push(format!("std::{}::{}", rv, fd));
+                    }
+                }
+            }
+        }
+        for q in &cands {
+            if let Some(sig) = prog.fns.get(q) {
+                return Some((q.clone(), sig));
+            }
+        }
+        if callee.kind == "var" {
+            if let Some(v) = callee.value.as_str() {
+                let hits: Vec<&String> = prog
+                    .fns
+                    .keys()
+                    .filter(|q| q.rsplit("::").next() == Some(v))
+                    .collect();
+                if hits.len() == 1 {
+                    let q = hits[0].clone();
+                    return Some((q.clone(), prog.fns.get(&q).unwrap()));
+                }
+            }
+        }
+        None
+    }
+
+    /// Type-invariant asserts for a fresh summary result of type
+    /// `ty` (refined ranges honored in both modes; narrow/wide
+    /// int ranges so fresh results are usable).
+    fn range_asserts(&self, ty: &Ty, smt: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let rng: Option<(i128, i128)> = match ty {
+            Ty::Refined(base, r, ..) if matches!(**base, Ty::Int(..)) => Some(*r),
+            Ty::Int(signed, bits) => {
+                let b = *bits as u32;
+                if b >= 64 {
+                    if *signed {
+                        Some((I64_MIN, I64_MAX))
+                    } else {
+                        Some((0, U64_MASK as i128))
+                    }
+                } else if *signed {
+                    Some((-(1i128 << (b - 1)), (1i128 << (b - 1)) - 1))
+                } else {
+                    Some((0, (1i128 << b) - 1))
+                }
+            }
+            _ => None,
+        };
+        if let Some((lo, hi)) = rng {
+            if self.bv {
+                if lo >= 0 {
+                    out.push(format!("(bvule {} {})", smt, lit(hi, true)));
+                    if lo > 0 {
+                        out.push(format!("(bvuge {} {})", smt, lit(lo, true)));
+                    }
+                } else {
+                    out.push(format!(
+                        "(and (bvsle {} {}) (bvsge {} {}))",
+                        smt,
+                        lit(hi, true),
+                        smt,
+                        lit(lo, true)
+                    ));
+                }
+            } else {
+                out.push(format!("(and (>= {} {}) (<= {} {}))", smt, lo, smt, hi));
+            }
+        }
+        out
     }
 
     fn meta_get(&self, name: &str) -> Option<&ParamMeta> {
@@ -390,6 +557,22 @@ impl<'a> SymExec<'a> {
                 );
                 Ok(format!("(ite (<= {} {}) 0 (- {} {}))", hi2, lo2, hi2, lo2))
             }
+            "call" => {
+                if self.prog.is_some() {
+                    if let Some((qname, sig)) = self.resolve_callee(expr) {
+                        if classify_ty(&sig.ret) == Some("len") {
+                            let sig = sig.clone();
+                            return match self._summary_call(
+                                expr, st, path, &qname, &sig, true,
+                            )? {
+                                SummaryVal::Len(l) => Ok(l),
+                                SummaryVal::Scalar(_) => Err(Unsupported),
+                            };
+                        }
+                    }
+                }
+                Err(Unsupported)
+            }
             _ => Err(Unsupported),
         }
     }
@@ -406,6 +589,28 @@ impl<'a> SymExec<'a> {
     ) {
         self.obligations.push(Obligation {
             kind: kind.to_string(),
+            asserts: Vec::new(),
+            line: expr.span.line as i64,
+            msg,
+            goal,
+            path: path.to_vec(),
+            fix,
+        });
+    }
+
+    fn _obligation_with(
+        &mut self,
+        kind: &str,
+        expr: &Expr,
+        goal: String,
+        path: &[String],
+        msg: String,
+        fix: Option<String>,
+        asserts: Vec<String>,
+    ) {
+        self.obligations.push(Obligation {
+            kind: kind.to_string(),
+            asserts,
             line: expr.span.line as i64,
             msg,
             goal,
@@ -423,6 +628,7 @@ impl<'a> SymExec<'a> {
         op: &str,
         signed: bool,
         path: &[String],
+        asserts: Vec<String>,
     ) {
         if !self._obl_on {
             return;
@@ -441,7 +647,7 @@ impl<'a> SymExec<'a> {
             );
             if op == "-" && !signed {
                 let goal = format!("(bvuge {} {})", a, b);
-                self._obligation(
+                self._obligation_with(
                     "overflow",
                     expr,
                     goal,
@@ -450,6 +656,7 @@ impl<'a> SymExec<'a> {
                     Some(
                         "guard against 64-bit underflow (see E152)".to_string(),
                     ),
+                    asserts,
                 );
                 return;
             }
@@ -465,13 +672,14 @@ impl<'a> SymExec<'a> {
                 format!("(= {} {})", hi, lit(0, true))
             };
             let fix = "guard against 64-bit overflow (see E152)".to_string();
-            self._obligation(
+            self._obligation_with(
                 "overflow",
                 expr,
                 goal,
                 path,
                 format!("arithmetic '{}' may overflow", op),
                 Some(fix),
+                asserts,
             );
             return;
         }
@@ -491,13 +699,14 @@ impl<'a> SymExec<'a> {
                 "guard against u64 overflow (see E152)".to_string(),
             )
         };
-        self._obligation(
+        self._obligation_with(
             "overflow",
             expr,
             goal,
             path,
             format!("arithmetic '{}' may overflow", op),
             Some(fix),
+            asserts,
         );
     }
 
@@ -567,13 +776,14 @@ impl<'a> SymExec<'a> {
                         }
                         if self.bv {
                             if signed && self._obl_on {
-                                self._obligation(
+                                self._obligation_with(
                                     "overflow",
                                     expr,
                                     format!("(not (= {} {}))", a, lit(I64_MIN, true)),
                                     path,
                                     "unary '-' may overflow i64 (INT_MIN)".to_string(),
                                     Some("guard: if a == INT_MIN the negation traps (E152)".to_string()),
+                                    st.asserts.clone(),
                                 );
                             }
                             Ok((format!("(bvneg {})", a), false, signed))
@@ -605,7 +815,7 @@ impl<'a> SymExec<'a> {
                     None => return Err(Unsupported),
                 };
                 let idx_txt = format_expr(b_expr, 0, 0);
-                self._obligation(
+                self._obligation_with(
                     "bounds",
                     expr,
                     format!("(and (>= {} 0) (< {} {}))", idx, idx, ln),
@@ -615,6 +825,7 @@ impl<'a> SymExec<'a> {
                         idx_txt, arr_name
                     ),
                     Some(format!("req {} < {}.len()", idx_txt, arr_name)),
+                    st.asserts.clone(),
                 );
                 let ver = st.group_ver.get(&gid).copied().unwrap_or(0);
                 let key = (gid.clone(), idx.clone(), ver);
@@ -694,18 +905,18 @@ impl<'a> SymExec<'a> {
                                 _ => "bvmul",
                             };
                             let res = format!("({} {} {})", m, a, b);
-                            self._record_overflow(expr, &res, &a, &b, &op, signed, path);
+                            self._record_overflow(expr, &res, &a, &b, &op, signed, path, st.asserts.clone());
                             Ok((res, false, signed))
                         } else {
                             let res = format!("({} {} {})", op, a, b);
-                            self._record_overflow(expr, &res, &a, &b, &op, signed, path);
+                            self._record_overflow(expr, &res, &a, &b, &op, signed, path, st.asserts.clone());
                             Ok((res, false, signed))
                         }
                     }
                     "/" | "%" => {
                         let zero = lit(0, self.bv);
                         if self._obl_on {
-                            self._obligation(
+                            self._obligation_with(
                                 "divzero",
                                 expr,
                                 format!("(not (= {} {}))", b, zero),
@@ -715,12 +926,13 @@ impl<'a> SymExec<'a> {
                                     "req the divisor of '{}' is non-zero",
                                     op
                                 )),
+                                st.asserts.clone(),
                             );
                         }
                         if self.bv {
                             if signed {
                                 if op == "/" && self._obl_on {
-                                    self._obligation(
+                                    self._obligation_with(
                                         "overflow",
                                         expr,
                                         format!(
@@ -734,6 +946,7 @@ impl<'a> SymExec<'a> {
                                         "signed division INT_MIN / -1 overflows"
                                             .to_string(),
                                         Some("guard INT_MIN / -1 (E152)".to_string()),
+                                        st.asserts.clone(),
                                     );
                                 }
                                 let m = if op == "/" { "bvsdiv" } else { "bvsrem" };
@@ -778,6 +991,252 @@ impl<'a> SymExec<'a> {
         }
     }
 
+
+    /// Compositional opaque summary (v0.4 #5): prove the callee's
+    /// `req` at the call site, bind a fresh result constrained by
+    /// its return type, assert its modelled `ens` (`old(param)` :=
+    /// the pre-call argument SMT), and havoc only mutable
+    /// collection arguments. All fallible translation happens
+    /// before any state mutation, so `Err` leaves `st` untouched.
+    fn _summary_call(
+        &mut self,
+        expr: &Expr,
+        st: &mut State,
+        path: &mut Vec<String>,
+        qname: &str,
+        sig: &FnSig,
+        want_len: bool,
+    ) -> XResult<SummaryVal> {
+        let ret_cls = match classify_ty(&sig.ret) {
+            Some(c) => c,
+            None => return Err(Unsupported),
+        };
+        if want_len != (ret_cls == "len") {
+            return Err(Unsupported);
+        }
+        let args: Vec<&Expr> = expr.expr_items();
+        if args.len() != sig.params.len() {
+            return Err(Unsupported);
+        }
+        let mut param_cls: Vec<&'static str> = Vec::new();
+        for (_pn, pty, _o, _sec) in &sig.params {
+            match classify_ty(pty) {
+                Some(c) => param_cls.push(c),
+                None => return Err(Unsupported),
+            }
+        }
+        if self.bv
+            && (ret_cls == "len" || param_cls.iter().any(|c| *c == "len"))
+        {
+            return Err(Unsupported);
+        }
+        // translate arguments in the caller state (pre-call values)
+        enum ArgVal {
+            Len(String),
+            Scalar(Scalar),
+        }
+        let mut bindings: Vec<ArgVal> = Vec::new();
+        // (caller var name, param index) for collection var args:
+        // havoced at apply time with the ens-side post-call symbol
+        let mut havoc_vars: Vec<(String, usize)> = Vec::new();
+        for (pc, argexpr) in param_cls.iter().zip(args.iter()) {
+            let v = match *pc {
+                "len" => ArgVal::Len(self.tx_len(argexpr, st, path)?),
+                "bool" => {
+                    let v = self.tx(argexpr, st, path)?;
+                    if !v.1 {
+                        return Err(Unsupported);
+                    }
+                    ArgVal::Scalar(v)
+                }
+                _ => {
+                    let v = self.tx(argexpr, st, path)?;
+                    if v.1 {
+                        return Err(Unsupported);
+                    }
+                    ArgVal::Scalar(v)
+                }
+            };
+            if *pc == "len" && argexpr.kind == "var" {
+                havoc_vars.push((
+                    argexpr.value.as_str().unwrap_or("").to_string(),
+                    bindings.len(),
+                ));
+            }
+            bindings.push(v);
+        }
+        let pnames: Vec<String> = match &sig.decl {
+            Some(d) if d.params.len() == args.len() => {
+                d.params.iter().map(|pp| pp.name.clone()).collect()
+            }
+            _ => sig.params.iter().map(|pp| pp.0.clone()).collect(),
+        };
+        // substitution environment: callee params := argument SMTs
+        let mut cst = State::default();
+        for (pname, val) in pnames.iter().zip(bindings.iter()) {
+            match val {
+                ArgVal::Len(l) => {
+                    let gid = self.new_group(&mut cst, l.clone());
+                    cst.group_of.insert(pname.clone(), gid);
+                }
+                ArgVal::Scalar(sc) => {
+                    cst.scalar.insert(pname.clone(), sc.clone());
+                }
+            }
+        }
+        // One fresh post-call length symbol per collection param.
+        // ens translation must see post-call xs.len() as THIS (the
+        // callee may have mutated xs) while old(xs) still binds to
+        // the pre-call argument SMT above; at apply time the same
+        // symbol becomes the caller's havoced group length for var
+        // arguments, so ens facts about post-call xs.len() connect.
+        // (Binding ens xs.len() to the pre-call length instead would
+        // turn a true ens like xs.len() == old(xs).len() + 1 into a
+        // false assumption and prove anything.)
+        let mut new_asserts: Vec<String> = Vec::new();
+        let mut havoc_lens: Vec<Option<String>> = Vec::new();
+        for val in bindings.iter() {
+            match val {
+                ArgVal::Len(_) => {
+                    let h = self.fresh("havoclen", None);
+                    new_asserts.push(format!("(>= {} 0)", h));
+                    havoc_lens.push(Some(h));
+                }
+                ArgVal::Scalar(_) => havoc_lens.push(None),
+            }
+        }
+        // callee req clauses -> call-site obligations (translated
+        // now, recorded at apply time; unmodelled req -> type-only
+        // summary)
+        let mut req_goals: Vec<(Expr, String)> = Vec::new();
+        let mut req_ok = true;
+        if let Some(d) = &sig.decl {
+            if !d.reqs.is_empty() {
+                let saved = self._obl_on;
+                self._obl_on = false;
+                let mut empty_path: Vec<String> = Vec::new();
+                for r in &d.reqs {
+                    match self.tx(r, &mut cst, &mut empty_path) {
+                        Ok((v, isb, _)) if isb => req_goals.push((r.clone(), v)),
+                        _ => {
+                            req_ok = false;
+                            req_goals.clear();
+                            break;
+                        }
+                    }
+                }
+                self._obl_on = saved;
+            }
+        }
+        // fresh result + return-type invariants
+        let mut res_scalar: Option<Scalar> = None;
+        let mut res_len: Option<String> = None;
+        if ret_cls == "len" {
+            let rl = self.fresh("reslen", None);
+            new_asserts.push(format!("(>= {} 0)", rl));
+            if let Ty::Refined(base, _r, min_len, _nm) = &sig.ret {
+                if matches!(**base, Ty::Str) && *min_len > 0 {
+                    new_asserts.push(format!("(>= {} {})", rl, min_len));
+                }
+            }
+            res_len = Some(rl);
+        } else if ret_cls == "bool" {
+            let f = self.fresh("res", Some("Bool"));
+            res_scalar = Some((f, true, false));
+        } else {
+            let rs = self.fresh("res", None);
+            new_asserts.extend(self.range_asserts(&sig.ret, &rs));
+            res_scalar = Some((rs, false, ret_cls == "int" && sig_ret_signed(&sig.ret)));
+        }
+        // modelled ens clauses -> path-local assumptions (each
+        // clause skipped cleanly when unmodelled: fewer assumes is
+        // always sound)
+        if let Some(d) = &sig.decl {
+            if req_ok && !d.enss.is_empty() {
+                let mut est = cst.clone();
+                for (pname, h) in pnames.iter().zip(havoc_lens.iter()) {
+                    if let Some(h) = h {
+                        if let Some(gid) = est.group_of.get(pname).cloned() {
+                            est.group_len.insert(gid, h.clone());
+                        }
+                    }
+                }
+                if let Some(sc) = &res_scalar {
+                    est.scalar.insert("res".to_string(), sc.clone());
+                }
+                if let Some(rl) = &res_len {
+                    let gid = self.new_group(&mut est, rl.clone());
+                    est.group_of.insert("res".to_string(), gid);
+                }
+                let mut swapped = self.old_map.clone();
+                for (pname, val) in pnames.iter().zip(bindings.iter()) {
+                    let key = crate::contracts::old_var_key(pname);
+                    match val {
+                        ArgVal::Len(l) => {
+                            swapped.insert(key, ("len".to_string(), l.clone()));
+                        }
+                        ArgVal::Scalar(sc) if !sc.1 => {
+                            swapped.insert(key, ("scalar".to_string(), sc.0.clone()));
+                        }
+                        _ => {}
+                    }
+                }
+                let saved_map = std::mem::replace(&mut self.old_map, swapped);
+                let saved = self._obl_on;
+                self._obl_on = false;
+                let mut empty_path: Vec<String> = Vec::new();
+                for e in &d.enss {
+                    if let Ok((v, isb, _)) = self.tx(e, &mut est, &mut empty_path) {
+                        if isb {
+                            new_asserts.push(v);
+                        }
+                    }
+                }
+                self._obl_on = saved;
+                self.old_map = saved_map;
+            }
+        }
+        // ---- apply effects (nothing fallible past here) ----
+        if req_ok {
+            for (r, goal) in &req_goals {
+                self._obligation_with(
+                    "req",
+                    expr,
+                    goal.clone(),
+                    path,
+                    format!(
+                        "call to {} may violate its req: {}",
+                        qname,
+                        expr_text(r)
+                    ),
+                    Some(format!(
+                        "add a req ruling out the counterexample, or fix the argument (see {})",
+                        qname
+                    )),
+                    st.asserts.clone(),
+                );
+            }
+        }
+        st.asserts.extend(new_asserts);
+        // havoc only mutable/aliased (collection) var arguments,
+        // reusing the ens-side post-call symbols; immutable scalar
+        // arguments keep their caller facts
+        for (vname, idx) in &havoc_vars {
+            if let Some(gid) = st.group_of.get(vname).cloned() {
+                if let Some(Some(h)) = havoc_lens.get(*idx) {
+                    st.group_len.insert(gid.clone(), h.clone());
+                }
+                let v = st.group_ver.get(&gid).copied().unwrap_or(0);
+                st.group_ver.insert(gid, v + 1);
+            }
+        }
+        Ok(match (&res_len, &res_scalar) {
+            (Some(l), _) => SummaryVal::Len(l.clone()),
+            (_, Some(sc)) => SummaryVal::Scalar(sc.clone()),
+            _ => return Err(Unsupported),
+        })
+    }
+
     fn _tx_call(
         &mut self,
         expr: &Expr,
@@ -786,60 +1245,69 @@ impl<'a> SymExec<'a> {
     ) -> XResult<Scalar> {
         let callee = expr.a.as_deref();
         let is_field = matches!(callee, Some(c) if c.kind == "field");
-        if !is_field {
-            if self.total_mode {
-                if let Some(c) = callee {
-                    if c.kind == "var" {
-                        for a in expr.expr_items() {
-                            self.tx(a, st, path)?;
-                        }
-                        let f = self.fresh("call", None);
-                        return Ok((f, false, false));
-                    }
+        if is_field {
+            let callee = callee.unwrap();
+            let method = callee.value.as_str().unwrap_or("").to_string();
+            let recv = callee.a.as_deref();
+            if method == "len" {
+                let r = recv.ok_or(Unsupported)?;
+                let l = self.tx_len(r, st, path)?;
+                return Ok((l, false, false));
+            }
+            if method == "pop"
+                && matches!(recv, Some(r) if r.kind == "var")
+            {
+                let name = recv.unwrap().value.as_str().unwrap_or("").to_string();
+                let gid = match st.group_of.get(&name) {
+                    Some(g) => g.clone(),
+                    None => return Err(Unsupported),
+                };
+                for arg in expr.expr_items() {
+                    self.tx(arg, st, path)?;
                 }
+                let ln = match st.group_len.get(&gid) {
+                    Some(l) => l.clone(),
+                    None => return Err(Unsupported),
+                };
+                if self.bv {
+                    return Err(Unsupported);
+                }
+                st.group_len
+                    .insert(gid.clone(), format!("(ite (> {} 0) (- {} 1) 0)", ln, ln));
+                let v = st.group_ver.get(&gid).copied().unwrap_or(0);
+                st.group_ver.insert(gid, v + 1);
+                let f = self.fresh("pop", None);
+                return Ok((f, false, false));
             }
-            return Err(Unsupported);
-        }
-        let callee = callee.unwrap();
-        let method = callee.value.as_str().unwrap_or("").to_string();
-        let recv = callee.a.as_deref();
-        if method == "len" {
-            let r = recv.ok_or(Unsupported)?;
-            let l = self.tx_len(r, st, path)?;
-            return Ok((l, false, false));
-        }
-        if method == "pop"
-            && matches!(recv, Some(r) if r.kind == "var")
-        {
-            let name = recv.unwrap().value.as_str().unwrap_or("").to_string();
-            let gid = match st.group_of.get(&name) {
-                Some(g) => g.clone(),
-                None => return Err(Unsupported),
-            };
-            for arg in expr.expr_items() {
-                self.tx(arg, st, path)?;
-            }
-            let ln = match st.group_len.get(&gid) {
-                Some(l) => l.clone(),
-                None => return Err(Unsupported),
-            };
-            if self.bv {
+            if method == "push"
+                && matches!(recv, Some(r) if r.kind == "var")
+            {
+                let name = recv.unwrap().value.as_str().unwrap_or("").to_string();
+                let args: Vec<&Expr> = expr.expr_items();
+                self._do_push(&name, &args, st, path)?;
                 return Err(Unsupported);
             }
-            st.group_len
-                .insert(gid.clone(), format!("(ite (> {} 0) (- {} 1) 0)", ln, ln));
-            let v = st.group_ver.get(&gid).copied().unwrap_or(0);
-            st.group_ver.insert(gid, v + 1);
-            let f = self.fresh("pop", None);
-            return Ok((f, false, false));
+            // other dotted shapes fall through to module summaries
         }
-        if method == "push"
-            && matches!(recv, Some(r) if r.kind == "var")
-        {
-            let name = recv.unwrap().value.as_str().unwrap_or("").to_string();
-            let args: Vec<&Expr> = expr.expr_items();
-            self._do_push(&name, &args, st, path)?;
-            return Err(Unsupported);
+        if self.prog.is_some() {
+            if let Some((qname, sig)) = self.resolve_callee(expr) {
+                let sig = sig.clone();
+                return match self._summary_call(expr, st, path, &qname, &sig, false)? {
+                    SummaryVal::Scalar(sc) => Ok(sc),
+                    SummaryVal::Len(_) => Err(Unsupported),
+                };
+            }
+        }
+        if self.total_mode {
+            if let Some(c) = callee {
+                if c.kind == "var" {
+                    for a in expr.expr_items() {
+                        self.tx(a, st, path)?;
+                    }
+                    let f = self.fresh("call", None);
+                    return Ok((f, false, false));
+                }
+            }
         }
         Err(Unsupported)
     }
@@ -908,6 +1376,22 @@ impl<'a> SymExec<'a> {
                     st.scalar.insert(name.to_string(), (smt, false, false));
                     st.group_of.remove(name);
                     return Ok(());
+                }
+            }
+        }
+        if expr.kind == "call" && self.prog.is_some() {
+            if let Some((qname, sig)) = self.resolve_callee(expr) {
+                if classify_ty(&sig.ret) == Some("len") {
+                    let sig = sig.clone();
+                    match self._summary_call(expr, st, path, &qname, &sig, true)? {
+                        SummaryVal::Len(ln) => {
+                            let gid = self.new_group(st, ln);
+                            st.group_of.insert(name.to_string(), gid);
+                            st.scalar.remove(name);
+                            return Ok(());
+                        }
+                        SummaryVal::Scalar(_) => return Err(Unsupported),
+                    }
                 }
             }
         }
@@ -1047,6 +1531,22 @@ impl<'a> SymExec<'a> {
                 if let Some(e) = e_opt {
                     let is_push = e.kind == "call"
                         && matches!(e.a.as_deref(), Some(c) if c.kind == "field" && c.value.as_str() == Some("push") && matches!(c.a.as_deref(), Some(r) if r.kind == "var"));
+                    if self.prog.is_some()
+                        && e.kind == "call"
+                        && !matches!(e.a.as_deref(), Some(c) if c.kind == "field" && c.value.as_str() == Some("push"))
+                    {
+                        if let Some((qname, sig)) = self.resolve_callee(e) {
+                            let sig = sig.clone();
+                            let want_len = classify_ty(&sig.ret) == Some("len");
+                            if self
+                                ._summary_call(e, st, path, &qname, &sig, want_len)
+                                .is_err()
+                            {
+                                self.unsupported += 1;
+                            }
+                            return false;
+                        }
+                    }
                     if is_push {
                         let callee = e.a.as_deref().unwrap();
                         let recv = callee.a.as_deref().unwrap();
@@ -1071,7 +1571,7 @@ impl<'a> SymExec<'a> {
                         return Err(Unsupported);
                     }
                     let txt = format_expr(e, 0, 0);
-                    self._obligation(
+                    self._obligation_with(
                         "assert",
                         e,
                         cond,
@@ -1081,6 +1581,7 @@ impl<'a> SymExec<'a> {
                             "prove this assert with a req, or fix the condition"
                                 .to_string(),
                         ),
+                        st.asserts.clone(),
                     );
                     Ok(())
                 })();
@@ -1113,6 +1614,7 @@ impl<'a> SymExec<'a> {
                 return false;
             }
         };
+        let base_asserts: Vec<String> = st.asserts.clone();
         let mut then_st = st.clone();
         let mut else_st = st.clone();
         then_st.ret = None;
@@ -1139,26 +1641,64 @@ impl<'a> SymExec<'a> {
             st.ret = Some(
                 self._merge_ret_vals(&cond, &then_ret.unwrap(), &else_ret.unwrap()),
             );
+            // ens context needs both branches' (guarded) assumptions
+            let base_set: HashSet<&String> = base_asserts.iter().collect();
+            for a in &then_st.asserts {
+                if !base_set.contains(a) {
+                    st.asserts.push(format!("(=> {} {})", cond, a));
+                }
+            }
+            let not_cond = format!("(not {})", cond);
+            for a in &else_st.asserts {
+                if !base_set.contains(a) {
+                    st.asserts.push(format!("(=> {} {})", not_cond, a));
+                }
+            }
             return true;
         }
         if t_flow && then_ret.is_some() {
             let (trv, trl) = then_ret.clone().unwrap();
-            st.pending.push((Some(cond.clone()), trv, trl));
+            let base_set: HashSet<&String> = base_asserts.iter().collect();
+            let ga: Vec<String> = then_st
+                .asserts
+                .iter()
+                .map(|a| {
+                    if base_set.contains(a) {
+                        a.clone()
+                    } else {
+                        format!("(=> {} {})", cond, a)
+                    }
+                })
+                .collect();
+            st.pending.push((Some(cond.clone()), trv, trl, ga));
             wrap_pending(&mut else_st, &format!("(not {})", cond));
             path.push(format!("(not {})", cond));
-            self._adopt(st, &else_st);
+            self._adopt(st, &else_st, Some(&format!("(not {})", cond)), &base_asserts);
             return false;
         }
         if e_flow && else_ret.is_some() {
             let (erv, erl) = else_ret.clone().unwrap();
-            st.pending.push((Some(format!("(not {})", cond)), erv, erl));
+            let not_cond = format!("(not {})", cond);
+            let base_set: HashSet<&String> = base_asserts.iter().collect();
+            let ga: Vec<String> = else_st
+                .asserts
+                .iter()
+                .map(|a| {
+                    if base_set.contains(a) {
+                        a.clone()
+                    } else {
+                        format!("(=> {} {})", not_cond, a)
+                    }
+                })
+                .collect();
+            st.pending.push((Some(not_cond.clone()), erv, erl, ga));
             wrap_pending(&mut then_st, &cond);
             path.push(cond.clone());
-            self._adopt(st, &then_st);
+            self._adopt(st, &then_st, Some(&cond), &base_asserts);
             return false;
         }
-        let merged = self._merge_states(&cond, &then_st, &else_st);
-        self._adopt(st, &merged);
+        let merged = self._merge_states(&cond, &then_st, &else_st, &base_asserts);
+        self._adopt(st, &merged, None, &base_asserts);
         false
     }
 
@@ -1199,7 +1739,13 @@ impl<'a> SymExec<'a> {
         (Some(RetScalar::Unknown), None)
     }
 
-    fn _adopt(&self, dst: &mut State, src: &State) {
+    fn _adopt(
+        &self,
+        dst: &mut State,
+        src: &State,
+        guard: Option<&str>,
+        base: &[String],
+    ) {
         dst.scalar = src.scalar.clone();
         dst.group_of = src.group_of.clone();
         dst.group_len = src.group_len.clone();
@@ -1208,13 +1754,58 @@ impl<'a> SymExec<'a> {
         let mut p = dst.pending.clone();
         p.extend(src.pending.iter().cloned());
         dst.pending = p;
+        match guard {
+            None => dst.asserts = src.asserts.clone(),
+            Some(g) => {
+                // Post-if code runs only under `guard`: wrap
+                // branch-local assumptions so they stay sound.
+                let base_set: HashSet<&String> = base.iter().collect();
+                dst.asserts = src
+                    .asserts
+                    .iter()
+                    .map(|a| {
+                        if base_set.contains(a) {
+                            a.clone()
+                        } else {
+                            format!("(=> {} {})", g, a)
+                        }
+                    })
+                    .collect();
+            }
+        }
         if src.poisoned {
             dst.poisoned = true;
         }
     }
 
-    fn _merge_states(&self, cond: &str, t: &State, e: &State) -> State {
+    fn _merge_states(
+        &self,
+        cond: &str,
+        t: &State,
+        e: &State,
+        base: &[String],
+    ) -> State {
         let mut merged = t.clone();
+        // asserts: pre-branch facts stay bare; facts derived on
+        // both sides stay bare; branch-local facts get their guard.
+        {
+            let base_set: HashSet<&String> = base.iter().collect();
+            let mut merged_asserts: Vec<String> = Vec::new();
+            for a in &t.asserts {
+                if base_set.contains(a) || e.asserts.contains(a) {
+                    merged_asserts.push(a.clone());
+                } else {
+                    merged_asserts.push(format!("(=> {} {})", cond, a));
+                }
+            }
+            for a in &e.asserts {
+                if base_set.contains(a) || t.asserts.contains(a) {
+                    continue;
+                }
+                merged_asserts.push(format!("(=> (not {}) {})", cond, a));
+            }
+            merged.asserts = merged_asserts;
+        }
         let mut names: Vec<String> = t.scalar.keys().cloned().collect();
         for k in e.scalar.keys() {
             if !names.contains(k) {
@@ -1283,21 +1874,21 @@ impl<'a> SymExec<'a> {
             }
         }
         let mut pend: Vec<Pending> = Vec::new();
-        for (c, rv, rl) in &t.pending {
+        for (c, rv, rl, ra) in &t.pending {
             let nc = match c {
                 Some(c) if !c.is_empty() => Some(format!("(and {} {})", cond, c)),
                 _ => Some(cond.to_string()),
             };
-            pend.push((nc, rv.clone(), rl.clone()));
+            pend.push((nc, rv.clone(), rl.clone(), ra.clone()));
         }
-        for (c, rv, rl) in &e.pending {
+        for (c, rv, rl, ra) in &e.pending {
             let nc = match c {
                 Some(c) if !c.is_empty() => {
                     Some(format!("(and (not {}) {})", cond, c))
                 }
                 _ => Some(format!("(not {})", cond)),
             };
-            pend.push((nc, rv.clone(), rl.clone()));
+            pend.push((nc, rv.clone(), rl.clone(), ra.clone()));
         }
         merged.pending = pend;
         if t.poisoned || e.poisoned {
@@ -1309,12 +1900,12 @@ impl<'a> SymExec<'a> {
 
 fn wrap_pending(st: &mut State, wrapper: &str) {
     let mut out: Vec<Pending> = Vec::with_capacity(st.pending.len());
-    for (c, rv, rl) in st.pending.drain(..) {
+    for (c, rv, rl, ra) in st.pending.drain(..) {
         let nc = match &c {
             Some(c) if !c.is_empty() => Some(format!("(and {} {})", wrapper, c)),
             _ => Some(wrapper.to_string()),
         };
-        out.push((nc, rv, rl));
+        out.push((nc, rv, rl, ra));
     }
     st.pending = out;
 }
@@ -1340,8 +1931,14 @@ fn set_res(sx: &mut SymExec, ret: &RetVal) {
 }
 
 /// Build obligations for one fn. Returns the populated SymExec.
-pub fn run_symexec(decl: &FnDef, bv: bool, total_mode: bool) -> SymExec<'_> {
-    let mut sx = SymExec::new(decl, bv, total_mode);
+pub fn run_symexec<'a>(
+    decl: &'a FnDef,
+    bv: bool,
+    total_mode: bool,
+    prog: Option<&'a Prog>,
+    caller_qname: &'a str,
+) -> SymExec<'a> {
+    let mut sx = SymExec::new_at(decl, bv, total_mode, prog, caller_qname);
     let mut st = State::default();
     for p in decl.params.clone() {
         sx.declare_param(&p);
@@ -1438,15 +2035,15 @@ pub fn run_symexec(decl: &FnDef, bv: bool, total_mode: bool) -> SymExec<'_> {
     let mut candidates: Vec<Pending> = st.pending.clone();
     let final_ret = ret.clone();
     if let Some(fr) = &final_ret {
-        candidates.push((None, fr.0.clone(), fr.1.clone()));
+        candidates.push((None, fr.0.clone(), fr.1.clone(), Vec::new()));
     } else if !flow {
-        candidates.push((None, Some(RetScalar::Unknown), None));
+        candidates.push((None, Some(RetScalar::Unknown), None, Vec::new()));
     }
     if final_ret.is_some() && st.pending.is_empty() {
         set_res(&mut sx, &final_ret.unwrap());
     } else if !candidates.is_empty() {
         let mut cur: Option<RetVal> = None;
-        for (cond, rv, rl) in candidates.into_iter().rev() {
+        for (cond, rv, rl, _ra) in candidates.into_iter().rev() {
             if matches!(rv, Some(RetScalar::Unknown)) {
                 cur = Some((Some(RetScalar::Unknown), None));
                 continue;
@@ -1500,6 +2097,15 @@ pub fn run_symexec(decl: &FnDef, bv: bool, total_mode: bool) -> SymExec<'_> {
     // ens obligations (need body results; skip when req modelling failed)
     if !decl.enss.is_empty() && !sx.req_failed {
         let mut est = st.clone();
+        // branch-returned paths contribute their guarded assumptions
+        // (pending snapshots) alongside the final state's asserts
+        for (_c, _rv, _rl, ra) in &st.pending {
+            for a in ra {
+                if !est.asserts.contains(a) {
+                    est.asserts.push(a.clone());
+                }
+            }
+        }
         if sx.res_known {
             if let Some(res) = &sx.res {
                 est.scalar.insert("res".to_string(), res.clone());
@@ -1515,7 +2121,8 @@ pub fn run_symexec(decl: &FnDef, bv: bool, total_mode: bool) -> SymExec<'_> {
             let mut pth: Vec<String> = Vec::new();
             match sx.tx(&e, &mut est, &mut pth) {
                 Ok((goal, isb, _)) if isb => {
-                    sx._obligation(
+                    let snap = est.asserts.clone();
+                    sx._obligation_with(
                         "ens",
                         &e,
                         goal,
@@ -1525,6 +2132,7 @@ pub fn run_symexec(decl: &FnDef, bv: bool, total_mode: bool) -> SymExec<'_> {
                             "add a req ruling out the counterexample, or fix the returned value"
                                 .to_string(),
                         ),
+                        snap,
                     );
                 }
                 _ => {
@@ -1533,6 +2141,7 @@ pub fn run_symexec(decl: &FnDef, bv: bool, total_mode: bool) -> SymExec<'_> {
             }
         }
     }
+    sx.final_state = st;
     sx
 }
 
@@ -1596,6 +2205,9 @@ fn script_text(sx: &SymExec) -> String {
         for a in &ob.path {
             lines.push(format!("(assert {})", a));
         }
+        for a in &ob.asserts {
+            lines.push(format!("(assert {})", a));
+        }
         lines.push(format!("(assert (not {}))", ob.goal));
         lines.push("(check-sat)".to_string());
         lines.push("(pop)".to_string());
@@ -1611,6 +2223,7 @@ fn solve_obligations(sx: &SymExec, bv: bool) -> Vec<OblResult> {
     for ob in &sx.obligations {
         let mut context = base.clone();
         context.extend(ob.path.iter().cloned());
+        context.extend(ob.asserts.iter().cloned());
         let text = query_text(sx, &context, &format!("(not {})", ob.goal));
         let (status, model) = smt::solve_query(&text, smt::TIMEOUT_MS);
         let mut entry = OblResult {
@@ -1680,7 +2293,7 @@ pub fn emit_for_fn(prog: &Prog, qname: &str) -> EmitForFn {
         Some(a) => a.args.iter().any(|x| x == "bv"),
         None => false,
     };
-    let sx = run_symexec(decl, bv, false);
+    let sx = run_symexec(decl, bv, false, Some(prog), qname);
     EmitForFn {
         symbol: qname.to_string(),
         error: None,
@@ -2498,6 +3111,10 @@ pub struct ProveEntry {
     pub mode: String,
     pub total: String,
     pub term_obligations: usize,
+    /// Tier-1 fuzz fallback payload (E232 -> `prove_program_fuzz`);
+    /// `None` on the elision path. Never proof-carrying: the status
+    /// is `unproved_fuzz_ok` at best, so cgen keeps its checks.
+    pub fuzz: Option<Json>,
 }
 
 pub struct EquivOutcome {
@@ -2684,8 +3301,8 @@ pub fn prove_equiv(prog: &Prog, old_q: &str, new_q: &str, bv: bool) -> EquivOutc
     for s in nd.body.iter_mut() {
         rename_vars_stmt(s, &mapping);
     }
-    let sxo = run_symexec(&old_decl, bv, false);
-    let sxn = run_symexec(&nd, bv, false);
+    let sxo = run_symexec(&old_decl, bv, false, Some(prog), old_q);
+    let sxn = run_symexec(&nd, bv, false, Some(prog), new_q);
     out.unsupported = sxo.unsupported + sxn.unsupported;
     let (reso, resn) = match (&sxo.res, &sxn.res) {
         (Some(a), Some(b)) if sxo.res_known && sxn.res_known => (a.clone(), b.clone()),
@@ -2721,15 +3338,20 @@ pub fn prove_equiv(prog: &Prog, old_q: &str, new_q: &str, bv: bool) -> EquivOutc
             }
         }
     }
+    let n_final: Vec<String> = sxn.final_state().asserts.clone();
     let mut n_texts: Vec<String> = Vec::new();
     n_texts.extend(n_declares_raw.iter().cloned());
     n_texts.extend(sxn.entry_asserts.iter().cloned());
+    n_texts.extend(n_final.iter().cloned());
     n_texts.extend(sxn.req_asserts.iter().cloned());
     n_texts = uniquify_smt_names(&n_texts, &old_names, &shared);
     let n_declares = &n_texts[..n_declares_raw.len()];
     let n_entry =
         &n_texts[n_declares_raw.len()..n_declares_raw.len() + sxn.entry_asserts.len()];
-    let n_req = &n_texts[n_declares_raw.len() + sxn.entry_asserts.len()..];
+    let n_final_u =
+        &n_texts[n_declares_raw.len() + sxn.entry_asserts.len()
+            ..n_declares_raw.len() + sxn.entry_asserts.len() + n_final.len()];
+    let n_req = &n_texts[n_declares_raw.len() + sxn.entry_asserts.len() + n_final.len()..];
     let n_res = uniquify_smt_names(&[resn.0.clone()], &old_names, &shared)[0].clone();
     let mut lines: Vec<String> = vec![
         format!("(set-option :timeout {})", smt::TIMEOUT_MS),
@@ -2741,7 +3363,9 @@ pub fn prove_equiv(prog: &Prog, old_q: &str, new_q: &str, bv: bool) -> EquivOutc
         .entry_asserts
         .iter()
         .chain(sxo.req_asserts.iter())
+        .chain(sxo.final_state().asserts.iter())
         .chain(n_entry.iter())
+        .chain(n_final_u.iter())
         .chain(n_req.iter())
     {
         lines.push(format!("(assert {})", a));
@@ -2770,6 +3394,279 @@ pub fn proven_results(prog: &Prog) -> Vec<ProveEntry> {
         return Vec::new();
     }
     prove_program(prog, true)
+}
+
+
+// ------------------------------------------------------- E232 fuzz fallback
+/// Executed-case budget for the Tier-1 fallback (mirrors Python).
+pub const FUZZ_FALLBACK_ITERATIONS: i64 = 256;
+
+fn fuzz_gen(ty: &Ty, rng: &mut crate::rng::PyRandom, prog: &Prog) -> crate::val::Value {
+    // gen_value with wide ints recentered around 0 a third of the
+    // time (mirrors Python `_fuzz_gen` / equiv's `equiv_gen`):
+    // gen_value's window is anchored at the type's lo bound, so
+    // reqs like `x >= 0` on i64 would never be exercised.
+    match ty {
+        Ty::Int(_, _) => {
+            if rng.random() < 0.35 {
+                let (lo, hi) = crate::fuzz::bounds(ty);
+                return crate::val::Value::Int(rng.randint(-100, 100).clamp(lo, hi));
+            }
+        }
+        Ty::Refined(base, ..) if matches!(**base, Ty::Int(..)) => {
+            if rng.random() < 0.35 {
+                let (lo, hi) = crate::fuzz::bounds(ty);
+                let (nlo, nhi) = (lo.max(-100), hi.min(100));
+                if nlo <= nhi {
+                    return crate::val::Value::Int(rng.randint(nlo, nhi));
+                }
+            }
+        }
+        _ => {}
+    }
+    crate::fuzz::gen_value(ty, rng, prog, 0)
+}
+
+struct FuzzRun {
+    ok: bool,
+    executed: i64,
+    skipped: i64,
+    values: Option<Vec<crate::val::Value>>,
+    error: Option<String>,
+}
+
+fn fuzz_run<'a>(
+    prog: &Prog,
+    qname: &str,
+    decl: &FnDef,
+    param_tys: &[Ty],
+    make_machine: &dyn Fn(i64) -> crate::machine::Machine<'a>,
+) -> FuzzRun {
+    // run_prop-shaped loop targeting FUZZ_FALLBACK_ITERATIONS
+    // *executed* (req-satisfying) cases within an attempt budget.
+    let mut rng = crate::rng::PyRandom::new(0);
+    let mut machine = make_machine(0);
+    let mut executed: i64 = 0;
+    let mut skipped: i64 = 0;
+    let mut attempts: i64 = 0;
+    while executed < FUZZ_FALLBACK_ITERATIONS && attempts < 8192 {
+        attempts += 1;
+        let mut args: Vec<crate::val::Value> = Vec::new();
+        for i in 0..decl.params.len() {
+            let ty = param_tys.get(i).cloned().unwrap_or(Ty::Any);
+            args.push(fuzz_gen(&ty, &mut rng, prog));
+        }
+        let env: Vec<(String, crate::val::Value)> = decl
+            .params
+            .iter()
+            .zip(args.iter())
+            .map(|(pr, v)| (pr.name.clone(), v.clone()))
+            .collect();
+        if !crate::fuzz::reqs_hold(decl, &env, qname) {
+            skipped += 1;
+            continue;
+        }
+        executed += 1;
+        match machine.call_checked(qname, args.clone()) {
+            Ok(_) => {}
+            Err(trap) => {
+                if trap.code == "E171" && trap.detail_kind_is_req() {
+                    executed -= 1;
+                    skipped += 1;
+                    continue;
+                }
+                if matches!(trap.code.as_str(), "E901" | "E902" | "E163" | "E903") {
+                    // Resource/capability trap (fuel, memory, call
+                    // depth): an execution-model artifact, never a
+                    // contract counterexample — count as skipped
+                    // and keep sampling (e.g. deep-but-terminating
+                    // @total recursion).
+                    executed -= 1;
+                    skipped += 1;
+                    continue;
+                }
+                let counter = crate::fuzz::shrink(
+                    make_machine, prog, qname, decl, param_tys, args, &trap,
+                );
+                return FuzzRun {
+                    ok: false,
+                    executed,
+                    skipped,
+                    values: Some(counter),
+                    error: Some(format!("{}: {}", trap.code, trap.msg)),
+                };
+            }
+        }
+    }
+    FuzzRun {
+        ok: executed > 0,
+        executed,
+        skipped,
+        values: None,
+        error: None,
+    }
+}
+
+fn fuzz_safety_fallback<'a>(
+    prog: &Prog,
+    qname: &str,
+    decl: &FnDef,
+    make_machine: &dyn Fn(i64) -> crate::machine::Machine<'a>,
+) -> (Json, Option<Json>, Option<String>) {
+    // Tier-1 prop-fuzz fallback after SMT unknown (E232): a found
+    // counterexample is a real refutation; a clean run is only
+    // ever "unproved_fuzz_ok" (never "proved", so it can never
+    // elide checks in cgen — only SMT unsat does that). @total
+    // termination is untouched. Returns (payload,
+    // counterexample_json_or_None, error).
+    let mut bad: Vec<&String> = decl.effects.iter().filter(|e| *e != "IO").collect();
+    bad.sort();
+    if !bad.is_empty() {
+        let reason = format!(
+            "unmocked effects: {}",
+            bad.iter().map(|e| e.as_str()).collect::<Vec<_>>().join(", ")
+        );
+        return (
+            Json::Object(vec![
+                ("skipped".to_string(), Json::Bool(true)),
+                ("reason".to_string(), Json::Str(reason)),
+            ]),
+            None,
+            None,
+        );
+    }
+    let sig_params: Vec<&Ty> = prog
+        .fns
+        .get(qname)
+        .map(|sig| sig.params.iter().map(|pp| &pp.1).collect())
+        .unwrap_or_default();
+    fn supported(ty: &Ty) -> bool {
+        matches!(
+            ty,
+            Ty::Int(..)
+                | Ty::Refined(..)
+                | Ty::Bool
+                | Ty::Str
+                | Ty::Bytes
+                | Ty::List(_)
+                | Ty::Dict(..)
+                | Ty::Set(_)
+                | Ty::Result(..)
+                | Ty::Opt(_)
+                | Ty::Enum(..)
+                | Ty::Struct(_)
+                | Ty::VecT(..)
+                | Ty::Float(_)
+        )
+    }
+    if sig_params.iter().any(|t| !supported(t)) {
+        return (
+            Json::Object(vec![
+                ("skipped".to_string(), Json::Bool(true)),
+                (
+                    "reason".to_string(),
+                    Json::Str("unsupported param type for fuzzing".to_string()),
+                ),
+            ]),
+            None,
+            None,
+        );
+    }
+    let mut param_tys: Vec<Ty> = sig_params.iter().map(|t| (*t).clone()).collect();
+    while param_tys.len() < decl.params.len() {
+        param_tys.push(Ty::Any);
+    }
+    let res = fuzz_run(prog, qname, decl, &param_tys, make_machine);
+    let no_inputs = Json::Object(vec![
+        ("skipped".to_string(), Json::Bool(true)),
+        (
+            "reason".to_string(),
+            Json::Str("no req-satisfying inputs generated".to_string()),
+        ),
+        ("cases".to_string(), Json::Int(0)),
+    ]);
+    if res.ok {
+        if res.executed <= 0 {
+            return (no_inputs, None, None);
+        }
+        return (
+            Json::Object(vec![
+                ("cases".to_string(), Json::Int(res.executed as i128)),
+                ("skipped".to_string(), Json::Int(res.skipped as i128)),
+                ("passed".to_string(), Json::Bool(true)),
+            ]),
+            None,
+            None,
+        );
+    }
+    if res.executed <= 0 && res.values.is_none() {
+        return (no_inputs, None, None);
+    }
+    let mut cx_pairs: Vec<(String, Json)> = Vec::new();
+    if let Some(vals) = &res.values {
+        for (i, prm) in decl.params.iter().enumerate() {
+            if let Some(v) = vals.get(i) {
+                cx_pairs.push((prm.name.clone(), crate::val::to_json(v)));
+            }
+        }
+    }
+    (
+        Json::Object(vec![
+            ("cases".to_string(), Json::Int(res.executed as i128)),
+            ("skipped".to_string(), Json::Int(res.skipped as i128)),
+            ("passed".to_string(), Json::Bool(false)),
+        ]),
+        Some(Json::Object(cx_pairs)),
+        Some(res.error.unwrap_or_else(|| "fuzz counterexample".to_string())),
+    )
+}
+
+/// `prove_program` + Tier-1 fuzz fallback on `unknown` (E232)
+/// entries. Elision callers must use plain `prove_program` —
+/// fuzzing never proves anything.
+pub fn prove_program_fuzz<'a>(
+    prog: &'a Prog,
+    only_marked: bool,
+    make_machine: &dyn Fn(i64) -> crate::machine::Machine<'a>,
+) -> Vec<ProveEntry> {
+    let mut results = prove_program(prog, only_marked);
+    for entry in results.iter_mut() {
+        if entry.status != "unknown" {
+            continue;
+        }
+        let decl = match prog
+            .fns
+            .get(&entry.symbol)
+            .and_then(|s| s.decl.as_ref())
+        {
+            Some(d) => d,
+            None => continue,
+        };
+        let (payload, cx, err) = fuzz_safety_fallback(prog, &entry.symbol, decl, make_machine);
+        if let Some(cxj) = cx {
+            entry.status = "refuted".to_string();
+            entry.fuzz = Some(payload);
+            entry.detail.push(OblResult {
+                kind: "fuzz".to_string(),
+                line: 0,
+                msg: format!(
+                    "Tier-1 fuzz counterexample (after E232): {}",
+                    err.as_deref().unwrap_or("fuzz counterexample")
+                ),
+                status: "refuted".to_string(),
+                fix: None,
+                counterexample: Some(cxj),
+            });
+            entry.obligations = entry.detail.len();
+        } else {
+            let passed = matches!(&payload, Json::Object(pairs) if pairs.iter().any(|(k, v)| k == "passed" && *v == Json::Bool(true)));
+            entry.fuzz = Some(payload);
+            if passed {
+                entry.status = "unproved_fuzz_ok".to_string();
+            }
+        }
+    }
+    results
 }
 
 pub fn prove_program(prog: &Prog, only_marked: bool) -> Vec<ProveEntry> {
@@ -2826,6 +3723,7 @@ pub fn prove_program(prog: &Prog, only_marked: bool) -> Vec<ProveEntry> {
                 .as_ref()
                 .map(|t| t.obligations.len())
                 .unwrap_or(0),
+            fuzz: None,
         };
         if is_verify || is_total {
             let bv = is_verify
@@ -2833,7 +3731,7 @@ pub fn prove_program(prog: &Prog, only_marked: bool) -> Vec<ProveEntry> {
                     .get("verify")
                     .map(|a| a.args.iter().any(|x| x == "bv"))
                     .unwrap_or(false);
-            let sx = run_symexec(&decl, bv, is_total);
+            let sx = run_symexec(&decl, bv, is_total, Some(prog), &qname);
             entry.mode = if bv { "bv" } else { "int" }.to_string();
             entry.smt = script_text(&sx);
             if let Some(ti) = &term_info {

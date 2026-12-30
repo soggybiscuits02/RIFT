@@ -263,6 +263,175 @@ fn main() !IO:
             "3807400437052947028",
         ])
 
+    def test_struct_map_keys_agree_everywhere(self):
+        src = """\
+@derive(Eq, Hash)
+type Point:
+  x: i64
+  y: i64
+
+fn main() !IO:
+  mut m: Map[Point, i64] = {}
+  m.insert(Point(1, 2), 42)
+  m[Point(3, 4)] = 7
+  print(m.get(Point(1, 2), 0))
+  print(m[Point(3, 4)])
+  print(m.len())
+  print(m.contains(Point(1, 2)))
+  print(m.contains(Point(9, 9)))
+"""
+        self.assert_all_agree(src, ["42", "7", "2", "true", "false"])
+
+    def test_enum_set_keys_agree_everywhere(self):
+        src = """\
+@derive(Eq, Hash)
+enum Color:
+  Red
+  Green
+  Blue
+
+fn main() !IO:
+  mut s: Set[Color] = {Red, Green}
+  print(s.contains(Red))
+  print(s.contains(Color.Blue))
+  print(s.contains(Color.Red))
+  s.add(Blue)
+  print(s.len())
+  print(s.remove(Green))
+  print(s.contains(Green))
+"""
+        self.assert_all_agree(src, ["true", "false", "true", "3", "true", "false"])
+
+    def test_set_add_and_map_get_default_agree_everywhere(self):
+        src = """\
+fn main() !IO:
+  mut s: Set[i64] = {1, 2}
+  s.add(3)
+  s.add(2)
+  print(s.len())
+  print(s.contains(3))
+  let m: Map[str, i64] = {"a": 1}
+  print(m.get("a", 9))
+  print(m.get("zz", 9))
+  print(m.get("zz"))
+"""
+        self.assert_all_agree(src, ["3", "true", "1", "9", "None"])
+
+    def test_err_effect_and_typed_err_agree_everywhere(self):
+        src = """\
+type MyErr:
+  code: i64
+
+fn pos(x: i64) -> Result[i64, MyErr] !Err(MyErr):
+  if x >= 0:
+    ret Ok(x)
+  ret Err(MyErr(7))
+
+fn helper(x: i64) -> Result[i64, MyErr] !Err(MyErr):
+  let v = try pos(x)
+  ret Ok(v + 1)
+
+fn plain(x: i64) -> Result[i64, str] !Err:
+  if x >= 0:
+    ret Ok(x)
+  ret Err("neg")
+
+fn main() !IO,Err:
+  print(plain(-1))
+  print(plain(5))
+  match f_helper(-1):
+    Ok(v) -> print(v)
+    Err(e) -> print(e.code)
+"""
+        # swap placeholder name for the typed helper
+        src = src.replace("f_helper", "helper")
+        exp = ["{tag: Err, value: neg}", "{tag: Ok, value: 5}", "7"]
+        self.assert_all_agree(src, exp)
+
+    def test_fn_types_and_named_fn_values_agree_everywhere(self):
+        src = """\
+type Box:
+  f: fn(i64) -> i64
+  n: i64
+
+fn inc(v: i64) -> i64:
+  ret v + 1
+
+fn dbl(v: i64) -> i64:
+  ret v * 2
+
+fn apply(f: fn(i64) -> i64, x: i64) -> i64:
+  ret f(x)
+
+fn main() !IO:
+  print(apply(inc, 41))
+  print(apply(dbl, 21))
+  let b = Box(dbl, 21)
+  print(b.f(b.n))
+  let g: fn(i64) -> i64 = inc
+  print(g(10))
+"""
+        self.assert_all_agree(src, ["42", "42", "42", "11"])
+
+    def test_result_match_payload_agree_everywhere(self):
+        src = """\
+fn f(x: i64) -> Result[i64, str]:
+  if x >= 0:
+    ret Ok(x)
+  ret Err("neg")
+
+fn main() !IO:
+  match f(3):
+    Ok(v) -> print(v)
+    Err(e) -> print(e)
+  match f(-1):
+    Ok(v) -> print(v)
+    Err(e) -> print(e)
+  match f(9):
+    Ok(_) -> print("any-ok")
+    Err(_) -> print("any-err")
+  match f(4):
+    Ok -> print("bare-ok")
+    Err -> print("bare-err")
+"""
+        self.assert_all_agree(src, ["3", "neg", "any-ok", "bare-ok"])
+
+    def test_opt_match_payload_agree_everywhere(self):
+        src = """\
+fn maybe(flag: bool) -> u64?:
+  if flag:
+    ret Some(7)
+  ret None
+
+fn main() !IO:
+  match maybe(true):
+    Some(v) -> print(v)
+    None -> print("none")
+  match maybe(false):
+    Some(v) -> print(v)
+    None -> print("none")
+  match maybe(true):
+    Some -> print("bare-some")
+    None -> print("bare-none")
+"""
+        self.assert_all_agree(src, ["7", "none", "bare-some"])
+
+    def test_stmt_match_does_not_fall_through(self):
+        src = """\
+enum Color:
+  Red
+  Green
+
+fn main() !IO:
+  match Green:
+    Red -> print("red")
+    Green -> print("green")
+  match 5:
+    0 -> print("z")
+    _ -> print("m")
+"""
+        self.assert_all_agree(src, ["green", "m"])
+
     def test_result_try_agree_everywhere(self):
         src = """\
 use std/{fs, json}

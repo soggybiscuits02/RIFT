@@ -18,11 +18,12 @@ import zipfile
 
 from .fmt import format_file, format_item, format_source
 from .lexer import LexError
+from .dialect import normalize_for_fix, normalize_source, parse_source_dialect
 from .parser import ParseError, parse_source
 from .runtime import Ctx, RiftTrap
 from .store import ItemStore, cache_get, cache_put, content_hash
 
-CACHE_VERSION = "rir-v11"  # bump whenever RIR lowering or runtime semantics change
+CACHE_VERSION = "rir-v12"  # bump whenever RIR lowering or runtime semantics change
 
 try:
     import _bundle as _bundled_module
@@ -276,7 +277,7 @@ def load_program(target, lock_spec=False):
     for display, module, _ap, src in files:
         filemap.setdefault(module, display)
         try:
-            fast = parse_source(src, module, display)
+            fast = parse_source_dialect(src, module, display)
         except (LexError, ParseError) as e:
             raise LoadFailure([(display, e.code, e.span.line, e.span.col, e.msg)],
                               filemap)
@@ -364,7 +365,7 @@ def find_main(prog, prefer_module=None):
 
 
 def make_ctx(fuel=None, mem=None, sandbox=False, seed=0, fs_root=None,
-             allow_net=False, trace_mode=0, replay_log=None):
+             allow_net=False, trace_mode=0, replay_log=None, blame=False):
     if sandbox and fuel is None:
         fuel = 10_000_000
     if sandbox and mem is None:
@@ -373,7 +374,7 @@ def make_ctx(fuel=None, mem=None, sandbox=False, seed=0, fs_root=None,
                deterministic=sandbox, fs_root=fs_root,
                net_allowed=allow_net if sandbox else True,
                trace_mode=trace_mode,
-               replay_log=replay_log or [])
+               replay_log=replay_log or [], blame=blame)
 
 
 def run_main(prog, checker, files, target, args, ctx, agent):
@@ -525,15 +526,16 @@ def _cmd_check_fix(args, loaded, agent):
         for display, module, abspath, src in files:
             if abspath is None:
                 continue
-            fdiags = by_file.get(display, [])
-            new_src, n = apply_safe_fixes(src, fdiags)
+            src_fix = normalize_for_fix(src, module, display)
+            fdiags = by_file.get(display, []) if src_fix is src else []
+            new_src, n = apply_safe_fixes(src_fix, fdiags)
             formatted = n == 0
             if n == 0:
                 try:
-                    cand = format_source(src)
+                    cand = format_source(src_fix)
                 except Exception:
-                    cand = src
-                if cand != src:
+                    cand = src_fix
+                if cand != src_fix:
                     new_src, formatted = cand, True
             if new_src != src:
                 round_applied += n if n else 1
@@ -639,7 +641,16 @@ def _cmd_prove(args, loaded, agent):
     if diags:
         emit_diags(diags, filemap, agent)
         return 1
-    results = prove_program(prog, only_marked=True)
+    from .interp import Machine as _Machine
+    from .runtime import Ctx as _Ctx
+    _fns, _h, _k, _b = lower_cached(prog, checker, root, files)
+
+    def _make_machine(seed):
+        _ctx = _Ctx(fuel=10_000_000, seed=int(seed), deterministic=True,
+                    fs_root=os.getcwd(), net_allowed=False)
+        return _Machine(prog, _fns, _ctx, enforce_contracts=True)
+
+    results = prove_program(prog, only_marked=True, make_machine=_make_machine)
     if args.emit_smt:
         for r in results:
             print(f";; {r['symbol']} status={r['status']}")
@@ -681,10 +692,12 @@ def _cmd_prove(args, loaded, agent):
                     eprint(f"{r['symbol']}:{line}: E232 {diag['msg']}")
                 worst = 1
         if agent:
-            print(json.dumps({"symbol": r["symbol"], "status": r["status"],
-                              "obligations": r["obligations"],
-                              "unsupported": r["unsupported"]},
-                             separators=(",", ":")))
+            _line = {"symbol": r["symbol"], "status": r["status"],
+                     "obligations": r["obligations"],
+                     "unsupported": r["unsupported"]}
+            if r.get("fuzz") is not None:
+                _line["fuzz"] = r["fuzz"]
+            print(json.dumps(_line, separators=(",", ":")))
         else:
             print(f"{r['symbol']}: {r['status']} "
                   f"({r['obligations']} obligations, {r['unsupported']} unsupported)")
@@ -712,7 +725,8 @@ def _run_args_ctx(args, sandbox):
         fs_root = fs_root or os.getcwd()
     seed = getattr(args, "seed", 0) or 0
     return make_ctx(fuel=fuel, mem=mem, sandbox=sandbox, seed=seed,
-                    fs_root=fs_root, allow_net=allow_net)
+                    fs_root=fs_root, allow_net=allow_net,
+                    blame=bool(getattr(args, "blame", False)))
 
 
 def _e095(agent, msg):
@@ -881,7 +895,8 @@ def cmd_test(args):
 
     def make_machine(seed):
         ctx = Ctx(fuel=fuel, seed=int(seed), deterministic=True,
-                  fs_root=os.getcwd(), net_allowed=False)
+                  fs_root=os.getcwd(), net_allowed=False,
+                  blame=bool(getattr(args, "blame", False)))
         return Machine(prog, fns, ctx, enforce_contracts=True)
 
     total = passed = 0
@@ -913,9 +928,12 @@ def cmd_test(args):
                         failure = res.get("error", "prop failed")
                         extra = ("counterexample: "
                                  +", ".join(res.get("counterexample", [])))
-                        failures.append({"test": qname, "kind": "prop",
-                                         "pass": False, "msg": failure,
-                                         "counterexample": res.get("counterexample", [])})
+                        _pf = {"test": qname, "kind": "prop",
+                               "pass": False, "msg": failure,
+                               "counterexample": res.get("counterexample", [])}
+                        if res.get("blame") is not None:
+                            _pf["blame"] = res["blame"]
+                        failures.append(_pf)
                 elif it.kind == "verify":
                     res = run_verify(make_machine, qname)
                     if not res["ok"]:
@@ -937,12 +955,17 @@ def cmd_test(args):
                                         {"eff": "@sched", "op": "switch",
                                          "task": _t, "result": _t}) + "\n")
                             extra += "; interleaving written to race.rlog (rift replay <prog> --trace race.rlog)"
+                        if res.get("blame") is not None:
+                            _entry["blame"] = res["blame"]
                         failures.append(_entry)
             except RiftTrap as t:
                 failure = f"{t.code}: {t.msg}"
-                failures.append({"test": qname, "kind": it.kind, "pass": False,
-                                 "id": t.code, "msg": t.msg,
-                                 "bindings": t.detail.get("bindings", {})})
+                _tf = {"test": qname, "kind": it.kind, "pass": False,
+                       "id": t.code, "msg": t.msg,
+                       "bindings": t.detail.get("bindings", {})}
+                if t.detail.get("blame") is not None:
+                    _tf["blame"] = t.detail["blame"]
+                failures.append(_tf)
             ms = (time.perf_counter() - ts) * 1000
             if failure is None:
                 passed += 1
@@ -1174,7 +1197,7 @@ def cmd_patch(args):
             item = store.resolve(args.symbol)
             updated = store.files[item.abspath]
             try:
-                fast = parse_source(updated, item.module, item.file)
+                fast = parse_source_dialect(updated, item.module, item.file)
             except (LexError, ParseError) as e:
                 if agent:
                     print(json.dumps({"id": e.code, "loc": f"{item.file}:{e.span.line}:{e.span.col}",
@@ -1297,6 +1320,12 @@ def cmd_build(args):
         else:
             eprint(f"error: {e}")
         return 1
+    if getattr(args, "emit_c", False):
+        c_out = out if out.endswith(".c") else out + ".c"
+        with open(c_out, "w", encoding="utf-8") as fh:
+            fh.write(csrc)
+        print(f"built {c_out} (C source via RIR -> C)")
+        return 0
     try:
         if getattr(args, "wasm", False):
             wasm_out = out if out.endswith(".wasm") else out + ".wasm"
@@ -1465,7 +1494,20 @@ def safe_fix_insertions(diags):
 
 def apply_safe_fixes(src, diags):
     """Apply safe insertions (descending offset) + canonical fmt.
-    Returns (new_source, insertions_applied)."""
+    Returns (new_source, insertions_applied). Dialect-accented
+    source (unparseable as-is) is normalized first and re-checked
+    so insertion offsets stay valid."""
+    try:
+        parse_source(src, "main", "fix.rf")
+    except Exception:
+        src = normalize_source(src, full=True)
+        try:
+            from .types import prepare_program as _pp
+            _fast = parse_source(src, "main", "fix.rf")
+            _prog, _chk = _pp({"main": _fast})
+            diags = _chk.check_program()
+        except Exception:
+            pass
     ins = safe_fix_insertions(diags)
     if not ins:
         return src, 0
@@ -1516,6 +1558,8 @@ def build_parser():
         sp.add_argument("--fuel"); sp.add_argument("--mem")
         sp.add_argument("--allow", action="append", default=[])
         sp.add_argument("--seed", type=int, default=0)
+        sp.add_argument("--blame", action="store_true",
+                        help="attach the causal blame slice (last 16 branch/store/call events) to failure reports")
         sp.set_defaults(fn=fn)
     sp = sub.add_parser("record", parents=[common])
     sp.add_argument("target", nargs="?"); sp.add_argument("--out", default="trace.rlog")
@@ -1532,11 +1576,15 @@ def build_parser():
     sp = sub.add_parser("test", parents=[common])
     sp.add_argument("target", nargs="?"); sp.add_argument("filter", nargs="?")
     sp.add_argument("--fuel"); sp.add_argument("--iterations", type=int, default=200)
+    sp.add_argument("--blame", action="store_true",
+                    help="attach the causal blame slice to failure records")
     sp.set_defaults(fn=cmd_test)
     sp = sub.add_parser("equiv", parents=[common]); sp.add_argument("target", nargs="?"); sp.add_argument("old", nargs="?"); sp.add_argument("new", nargs="?"); sp.add_argument("--all", action="store_true", help="verify every @equiv pair in the program"); sp.add_argument("--prove", action="store_true", help="Tier-2 Z3 proof first (fuzz fallback)"); sp.add_argument("--fuel"); sp.add_argument("--iterations", type=int, default=200); sp.add_argument("--seed", type=int, default=0); sp.set_defaults(fn=cmd_equiv)
     sp = sub.add_parser("build", parents=[common])
     sp.add_argument("target", nargs="?"); sp.add_argument("-o", "--out")
     sp.add_argument("--release", action="store_true", help="release profile: -O3, no fuel/depth metering; Tier-2-proved fns also skip overflow/div checks"); sp.add_argument("--wasm", action="store_true")
+    sp.add_argument("--emit-c", action="store_true",
+                    help="write the generated C source (out.c) instead of compiling")
     sp.add_argument("--zipapp", action="store_true")
     sp.add_argument("--lib", action="store_true")
     sp.add_argument("--threaded", action="store_true",

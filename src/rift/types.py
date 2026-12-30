@@ -32,6 +32,7 @@ class Diagnostic:
     need: str = ""
     fix_ins: str = None
     fix_at: int = None
+    candidates: list = None
 
     def to_agent(self, file: str) -> str:
         d = {"id": self.id, "loc": f"{file}:{self.span.line}:{self.span.col}",
@@ -40,6 +41,8 @@ class Diagnostic:
             d["fix"] = {"line": self.span.line, "col": self.span.col,
                         "offset": self.fix_at if self.fix_at is not None else self.span.start,
                         "ins": self.fix_ins}
+        if self.candidates:
+            d["candidates"] = self.candidates
         return json.dumps(d, separators=(",", ":"), ensure_ascii=False)
 
     def human(self, file: str) -> str:
@@ -91,7 +94,7 @@ def ty_str(t) -> str:
     if k == "task":
         return f"Task[{ty_str(t[1])}]"
     if k == "fn":
-        return "fn"
+        return f"fn({', '.join(ty_str(p) for p in t[1])}) -> {ty_str(t[2])}"
     if k == "dict":
         return f"Map[{ty_str(t[1])}, {ty_str(t[2])}]"
     if k == "set":
@@ -192,7 +195,8 @@ def iv_meet(a, b):
     return (lo, hi) if lo <= hi else None
 
 
-FnSig = namedtuple("FnSig", ["params", "ret", "effects", "ret_own", "decl"])
+FnSig = namedtuple("FnSig", ["params", "ret", "effects", "ret_own", "decl", "err_ty"],
+                   defaults=[None])
 # params: [(name, Ty, own, secret)]
 
 
@@ -239,6 +243,8 @@ class Checker:
         self.next_var = 0
         self.subst: dict = {}
         self.proven_safe: set = set()   # span.start of proven Index exprs
+        self.pattern_kinds: dict = {}   # span.start -> resolved variant-pattern kind (lowerer)
+        self.fn_field_calls: set = set()  # span.start of b.f(...) fn-field calls (lowerer)
         self.slot_modes: dict = {}      # "mod::fn" -> {slot: own}
         self.cur_sym = ""
         self.cur_ret = T_VOID
@@ -310,8 +316,55 @@ class Checker:
             return ("result", self.resolve(t[1]), self.resolve(t[2]))
         return t
 
-    def diag(self, id_, sym, span, msg, have="", need="", fix_ins=None, fix_at=None):
-        self.diags.append(Diagnostic(id_, sym, span, msg, have, need, fix_ins, fix_at))
+    def diag(self, id_, sym, span, msg, have="", need="", fix_ins=None, fix_at=None,
+             candidates=None):
+        self.diags.append(Diagnostic(id_, sym, span, msg, have, need, fix_ins, fix_at,
+                                     candidates))
+
+    def _fn_candidates(self, module=None):
+        """Did-you-mean names for E104: defined fn short names, current
+        module first, deduped, capped -- the exact callable set an
+        agent can pick from instead of re-hallucinating."""
+        cur = module or (self.cur_sym.split("::")[0] if "::" in self.cur_sym else None)
+        names = []
+        seen = set()
+        for q in sorted(self.prog.fns,
+                        key=lambda q: (q.split("::")[0] != cur, q)):
+            mod, _, short = q.rpartition("::")
+            if module is not None and mod != module:
+                continue
+            if short not in seen:
+                seen.add(short)
+                names.append(short)
+            if len(names) >= 64:
+                break
+        return names
+
+    def _dotted_candidates(self, dotted):
+        if "." in dotted:
+            prefix = dotted.split(".", 1)[0]
+            if prefix in self.prog.modules:
+                return self._fn_candidates(prefix)
+            std = sorted({q.rpartition("::")[2] for q in self.prog.fns
+                          if q.startswith(f"std::{prefix}.")})
+            if std:
+                return std
+        return self._fn_candidates()
+
+    def _method_candidates(self, ot):
+        """Valid method names on a closed user type (struct/enum):
+        user fns taking it as first param + instance derive methods."""
+        out = set()
+        for q, sig in self.prog.fns.items():
+            if sig.params and self.resolve(sig.params[0][1]) == ot:
+                out.add(q.rpartition("::")[2])
+        if ot[1] != "inline":
+            for method in DERIVE_METHOD_SUFFIX:
+                if method in DERIVE_STATIC_METHODS:
+                    continue
+                if self._derive_sig(ot[1], method) is not None:
+                    out.add(method)
+        return sorted(out)
 
     # ------------------------------------------------------------ types
     def tyref_to_ty(self, tr, mod_generic=None):
@@ -344,14 +397,23 @@ class Checker:
         elif name == "Map":
             kt = self.tyref_to_ty(tr.args[0], mod_generic) if len(tr.args) > 0 else T_ANY
             vt = self.tyref_to_ty(tr.args[1], mod_generic) if len(tr.args) > 1 else T_ANY
+            self._check_key_ty(kt, tr.span)
             base = ("dict", kt, vt)
         elif name == "Set":
             elem = self.tyref_to_ty(tr.args[0], mod_generic) if tr.args else T_ANY
+            self._check_key_ty(elem, tr.span)
             base = ("set", elem)
         elif name == "Result":
             rt = self.tyref_to_ty(tr.args[0], mod_generic) if len(tr.args) > 0 else T_ANY
             et = self.tyref_to_ty(tr.args[1], mod_generic) if len(tr.args) > 1 else T_ANY
             base = ("result", rt, et)
+        elif name == "fn":
+            parts = [self.tyref_to_ty(a, mod_generic) for a in tr.args
+                     if type(a).__name__ == "TyRef"]
+            if parts:
+                base = ("fn", tuple(parts[:-1]), parts[-1])
+            else:
+                base = ("fn", (), T_ANY)
         elif name == "vec":
             elem = self.tyref_to_ty(tr.args[0], mod_generic) if tr.args else T_F64
             n = tr.args[1] if len(tr.args) > 1 and isinstance(tr.args[1], int) else 8
@@ -441,6 +503,13 @@ class Checker:
         if ab[0] == "task" and bb[0] == "task":
             effs = tuple(sorted(set(ab[2]) | set(bb[2])))
             return ("task", self.unify(sym, ab[1], bb[1], span), effs)
+        if ab[0] == "fn" and bb[0] == "fn":
+            if len(ab[1]) != len(bb[1]):
+                self.diag("E101", sym, span, "type mismatch",
+                          have=ty_str(a), need=ty_str(b))
+                return a
+            ps = tuple(self.unify(sym, x, y, span) for x, y in zip(ab[1], bb[1]))
+            return ("fn", ps, self.unify(sym, ab[2], bb[2], span))
         if ab[0] == "struct" and bb[0] == "struct" and ab[1] == bb[1]:
             return a
         self.diag("E101", sym, span, "type mismatch",
@@ -499,8 +568,34 @@ class Checker:
                                 hi = min(hi, k)
                     self.prog.refined[it.name] = ("refined", base, (lo, hi), min_len, it.name)
 
+    def _check_err_constraint(self, mod, decl):
+        """`!Err(T)` constrains the error payload of a Result return."""
+        et = getattr(decl, "err_ty", None)
+        if et is None:
+            return
+        sym = f"{mod}::{decl.name}"
+        declared = self.tyref_to_ty(et)
+        sig = self.prog.fns.get(sym)
+        ret = self.resolve(sig.ret) if sig else None
+        if ret is None or ret[0] != "result":
+            self.diag("E202", sym, decl.span,
+                      "!Err(T) requires a Result[T, E] return type",
+                      have=("void" if ret is None else ty_str(ret)),
+                      need="Result[T, E]")
+            return
+        err_t = self.resolve(ret[2])
+        d = self.resolve(declared)
+        if err_t != d:
+            self.diag("E202", sym, decl.span,
+                      "!Err(T) payload differs from the Result error type",
+                      have=ty_str(declared), need=ty_str(err_t))
+
     def check_program(self):
         self._register_refined()
+        for mod, f in self.prog.modules.items():
+            for it in f.items:
+                if type(it).__name__ == "FnDef" and it.kind == "fn":
+                    self._check_err_constraint(mod, it)
         for mod, f in self.prog.modules.items():
             for it in f.items:
                 if type(it).__name__ == "FnDef" and it.kind == "fn":
@@ -927,7 +1022,8 @@ class Checker:
                                   have="~T", need="owned value")
                 else:
                     self.diag("E103", self.cur_sym, target.span,
-                              f"'{bt[1]}' has no field '{target.value}'")
+                              f"'{bt[1]}' has no field '{target.value}'",
+                              candidates=[f for f, _ in self.prog.struct_fields[bt[1]]])
         elif target.kind == "index":
             self.check_expr(target, env, allowed)  # bounds etc. (value discarded)
 
@@ -968,10 +1064,36 @@ class Checker:
         # loop var does not escape; assignments to outer vars survive (may-assign)
         self._merge_into(env, fenv, env)
 
+    def _pattern_resolution(self, pat, sym, st_ty, is_opt):
+        """Resolve a variant pattern against the subject type.
+        Returns (kind, payload_ty) with kind in {"enum", "result_ok",
+        "result_err", "opt_some"} (recorded in self.pattern_kinds for
+        the lowerer), or (None, None) for any/var subjects, which stay
+        permissive."""
+        inner = st_ty[1] if is_opt else st_ty
+        v = pat.value
+        if is_opt and v == "Some":
+            return ("opt_some", inner)
+        if inner[0] == "result" and v in ("Ok", "Err"):
+            return ("result_ok", inner[1]) if v == "Ok" else ("result_err", inner[2])
+        if inner[0] == "enum":
+            if v not in inner[2]:
+                self.diag("E111", sym, pat.span,
+                          f"variant '{v}' is not part of {ty_str(inner)}",
+                          have=v, need=ty_str(inner))
+            return ("enum", None)
+        if inner[0] in ("any", "var"):
+            return (None, None)
+        self.diag("E111", sym, pat.span,
+                  f"match pattern '{v}' does not match subject type {ty_str(st_ty)}",
+                  have=v, need=ty_str(st_ty))
+        return (None, None)
+
     def check_match(self, st, env, allowed, sym, want_value) -> ValInfo:
         subj = self.check_expr(st.expr, env, allowed) if st.expr is not None else ValInfo.of(T_ANY)
         st_ty = self.resolve(subj.ty)
-        inner = st_ty[1] if st_ty[0] == "opt" else st_ty
+        is_opt = st_ty[0] == "opt"
+        inner = st_ty[1] if is_opt else st_ty
         variants = inner[2] if inner[0] == "enum" else None
         seen_variants = set()
         has_wild = False
@@ -980,12 +1102,36 @@ class Checker:
             cenv = {n: i.clone() for n, i in env.items()}
             if pat.kind == "variant":
                 seen_variants.add(pat.value)
-                cenv[pat.value] = ValInfo.of(inner)
+                pkind, pty = self._pattern_resolution(pat, sym, st_ty, is_opt)
+                if pkind is not None:
+                    self.pattern_kinds[pat.span.start] = pkind
+                if pat.args:
+                    if pkind in ("result_ok", "result_err", "opt_some"):
+                        if len(pat.args) != 1:
+                            self.diag("E111", sym, pat.span,
+                                      f"variant '{pat.value}' takes exactly one payload pattern",
+                                      have=str(len(pat.args)), need="1")
+                        else:
+                            sub = pat.args[0]
+                            if sub.kind == "bind":
+                                cenv[sub.value] = ValInfo.of(pty)
+                            elif sub.kind != "wild":
+                                self.diag("E111", sym, sub.span,
+                                          "payload pattern must be a binding or '_'",
+                                          have=sub.kind, need="bind or _")
+                    else:
+                        self.diag("E111", sym, pat.span,
+                                  f"variant '{pat.value}' has no payload",
+                                  have=pat.value, need="payload-less variant")
+                else:
+                    cenv[pat.value] = ValInfo.of(inner)
             elif pat.kind == "bind":
                 cenv[pat.value] = ValInfo.of(inner)
                 has_wild = True
             elif pat.kind == "wild":
                 has_wild = True
+            elif pat.kind == "none":
+                seen_variants.add("None")
             if is_block:
                 self.check_block(payload, cenv, allowed, sym)
                 cval = ValInfo.of(T_VOID)
@@ -996,13 +1142,29 @@ class Checker:
                 cval = self.check_expr(payload, cenv, allowed)
             if want_value:
                 self.unify(sym, cval.ty, result, pat.span)
-        if variants and not has_wild:
-            missing = [v for v in variants if v not in seen_variants]
+        need_list = None
+        if is_opt:
+            if variants:
+                need_list = list(variants) + ["None"]
+            elif inner[0] == "result":
+                need_list = ["Ok", "Err", "None"]
+            else:
+                need_list = ["Some", "None"]
+        elif st_ty[0] == "result":
+            need_list = ["Ok", "Err"]
+        elif variants:
+            need_list = list(variants)
+        if need_list and not has_wild:
+            def covered(v):
+                if v in seen_variants:
+                    return True
+                return is_opt and "Some" in seen_variants and v != "None"
+            missing = [v for v in need_list if not covered(v)]
             if missing:
                 self.diag("E110", sym, st.span,
                           f"non-exhaustive match: missing {', '.join(missing)}",
                           have=", ".join(sorted(seen_variants)) or "none",
-                          need=", ".join(variants))
+                          need=", ".join(need_list))
         return ValInfo.of(self.resolve(result))
 
     # ------------------------------------------------------------ exprs
@@ -1043,6 +1205,47 @@ class Checker:
         if short in self.prog.fn_by_short:
             return self.prog.fns[self.prog.fn_by_short[short]]
         return None
+
+    def _key_hashable(self, t):
+        """Map/Set key admissibility: primitives, opt/refined thereof,
+        any/var, and struct/enum types deriving both Eq and Hash
+        (with hashable fields). Mutable containers never hash."""
+        t = self.resolve(t)
+        k = t[0]
+        if k in ("int", "float", "bool", "str", "bytes", "any", "var"):
+            return True
+        if k == "opt":
+            return self._key_hashable(t[1])
+        if k == "refined":
+            return self._key_hashable(t[1])
+        if k == "enum":
+            name = t[1]
+            if name == "inline":
+                # qualified access (Color.Red) types as inline(("Color",));
+                # resolve back to the declaring enum when unambiguous
+                owners = [n for n, vs in self.prog.enums.items()
+                          if n in t[2] or tuple(vs) == tuple(t[2])]
+                if len(owners) != 1:
+                    return False
+                name = owners[0]
+            return (self._derive_sig(name, "eq") is not None
+                    and self._derive_sig(name, "hash") is not None)
+        if k == "struct":
+            if (self._derive_sig(t[1], "eq") is None
+                    or self._derive_sig(t[1], "hash") is None):
+                return False
+            return all(self._key_hashable(ft)
+                       for _fn, ft in self.prog.struct_fields.get(t[1], []))
+        return False
+
+    def _check_key_ty(self, t, span):
+        rt = self.resolve(t)
+        if not self._key_hashable(rt):
+            self.diag("E188", self.cur_sym, span,
+                      f"Map/Set key type {ty_str(rt)} is not hashable "
+                      f"(struct/enum keys require @derive(Eq, Hash); "
+                      f"list/dict/set keys are mutable)",
+                      have=ty_str(rt), need="hashable key")
 
     def _derive_sig(self, type_name, method):
         """Signature of the @derive-generated function for a method, or None."""
@@ -1095,6 +1298,12 @@ class Checker:
                 return ValInfo.of(("enum", "inline", (expr.value,)))
             if expr.value == "res":
                 return ValInfo.of(self.fresh())
+            q = self.prog.fn_by_short.get(expr.value)
+            if q:
+                sig = self.prog.fns.get(q)
+                if sig:
+                    ptys = tuple(self.resolve(p[1]) for p in sig.params)
+                    return ValInfo.of(("fn", ptys, self.resolve(sig.ret)))
             self.diag("E102", self.cur_sym, sp, f"unknown identifier '{expr.value}'",
                       have="unbound", need="declared binding")
             return ValInfo.of(self.fresh())
@@ -1129,17 +1338,21 @@ class Checker:
                 if len(cands) >= 12:
                     break
             modname = self.cur_sym.split("::")[0]
-            for q in sorted(self.prog.fns):
+            cand_names = [c.split(":")[0] for c in cands]
+            fn_qs = sorted(self.prog.fns,
+                           key=lambda q: (q.split("::")[0] != modname, q))
+            for q in fn_qs:
                 if len(cands) >= 24:
                     break
-                if not q.startswith(modname + "::"):
-                    continue
                 sig = self.prog.fns[q]
+                if any(eff not in allowed for eff in sig.effects):
+                    continue
                 if expected is None or self.resolve(sig.ret) == T_ANY or self.resolve(expected) == T_ANY or self.resolve(sig.ret) == self.resolve(expected):
                     cands.append(q)
+                    cand_names.append(q)
             self.diag("E183", self.cur_sym, sp,
                       f"typed hole: expected {exp_s}, candidates: {', '.join(cands)}",
-                      have="???", need=exp_s)
+                      have="???", need=exp_s, candidates=cand_names)
             return ValInfo.of(T_ANY)
         if k == "list":
             elem = self.fresh()
@@ -1167,6 +1380,7 @@ class Checker:
                 self.unify(self.cur_sym, vvv.ty, vt, vv.span)
                 if "secret" in (kv.taint, vvv.taint):
                     taint = "secret"
+            self._check_key_ty(self.resolve(kt), sp)
             v = ValInfo.of(("dict", self.resolve(kt), self.resolve(vt)), taint=taint)
             return v
         if k == "field":
@@ -1180,7 +1394,8 @@ class Checker:
                     return out
                 self.diag("E103", self.cur_sym, sp,
                           f"'{bt[1]}' has no field '{expr.value}'",
-                          have=bt[1], need="known field")
+                          have=bt[1], need="known field",
+                          candidates=[f for f, _ in self.prog.struct_fields[bt[1]]])
                 return ValInfo.of(T_ANY, taint=base.taint)
             if bt[0] == "enum":
                 return ValInfo.of(bt, taint=base.taint)
@@ -1259,6 +1474,7 @@ class Checker:
                 self.unify(self.cur_sym, xv.ty, et, x.span)
                 if xv.taint == "secret":
                     taint = "secret"
+            self._check_key_ty(self.resolve(et), sp)
             return ValInfo.of(("set", self.resolve(et)), taint=taint)
         if k == "try":
             iv = self.check_expr(expr.a, env, allowed)
@@ -1418,7 +1634,8 @@ class Checker:
                         self.unify(self.cur_sym, av.ty, fields[i][1], span_of(a, sp))
                 return ValInfo.of(("struct", name))
             self.diag("E104", self.cur_sym, sp, f"unknown function '{name}'",
-                      have="none", need="defined fn")
+                      have="none", need="defined fn",
+                      candidates=self._fn_candidates())
             for a in expr.items:
                 self.check_expr(a, env, allowed)
             return ValInfo.of(self.fresh())
@@ -1459,7 +1676,8 @@ class Checker:
             return out
         if sig is None:
             self.diag("E104", self.cur_sym, sp, f"unknown function '{dotted}'",
-                      have="none", need="defined fn")
+                      have="none", need="defined fn",
+                      candidates=self._dotted_candidates(dotted))
             for a in expr.items:
                 self.check_expr(a, env, allowed)
             return ValInfo.of(self.fresh())
@@ -1565,9 +1783,14 @@ class Checker:
                                             receiver_taint=taint, skip_receiver=True)
         if ot[0] == "dict":
             if method == "get":
-                for a in expr.items:
+                for i, a in enumerate(expr.items):
                     av = self.check_expr(a, env, allowed)
-                    self.unify(self.cur_sym, av.ty, ot[1], a.span)
+                    if i == 0:
+                        self.unify(self.cur_sym, av.ty, ot[1], a.span)
+                    elif i == 1:
+                        self.unify(self.cur_sym, av.ty, ot[2], a.span)
+                if len(expr.items) > 1:
+                    return ValInfo.of(ot[2], taint=taint)
                 return ValInfo.of(("opt", ot[2]), taint=taint)
             if method == "keys":
                 for a in expr.items:
@@ -1601,6 +1824,11 @@ class Checker:
                     av = self.check_expr(a, env, allowed)
                     self.unify(self.cur_sym, av.ty, ot[1], a.span)
                 return ValInfo.of(T_BOOL, taint=taint)
+            if method == "add":
+                for a in expr.items:
+                    av = self.check_expr(a, env, allowed)
+                    self.unify(self.cur_sym, av.ty, ot[1], a.span)
+                return ValInfo.of(T_VOID, taint=taint)
             if method == "keys":
                 for a in expr.items:
                     self.check_expr(a, env, allowed)
@@ -1729,7 +1957,27 @@ class Checker:
             for a in expr.items:
                 self.check_expr(a, env, allowed)
             return ValInfo.of(T_ANY, taint=taint)
-        # unknown method: check args, return any (Tier-0 lenient for std growth)
+        # calling a fn-typed struct field: b.f(args)
+        if ot[0] == "struct":
+            fmap = dict(self.prog.struct_fields.get(ot[1], []))
+            if method in fmap:
+                ft = self.resolve(fmap[method])
+                if ft[0] == "fn":
+                    self.fn_field_calls.add(sp.start)
+                    for i, a in enumerate(expr.items):
+                        av = self.check_expr(a, env, allowed)
+                        if i < len(ft[1]):
+                            self.unify(self.cur_sym, av.ty, ft[1][i], a.span)
+                    return ValInfo.of(ft[2], taint=taint)
+        # unknown method: on closed user types (struct/enum) an
+        # unresolved method is a hallucination -- diagnose with the
+        # exact valid set. Other receiver kinds stay lenient
+        # (Tier-0 std growth: checker method tables lag the runtime).
+        if ot[0] == "struct" or (ot[0] == "enum" and ot[1] != "inline"):
+            self.diag("E104", self.cur_sym, sp,
+                      f"'{ty_str(ot)}' has no method '{method}'",
+                      have=ty_str(ot), need="known method",
+                      candidates=self._method_candidates(ot))
         for a in expr.items:
             self.check_expr(a, env, allowed)
         return ValInfo.of(T_ANY, taint=taint)
@@ -2070,7 +2318,8 @@ def prepare_program(files: dict):
                     params.append((p.name, ty, own, p.secret))
                 ret = checker.tyref_to_ty(it.ret, gmap) if it.ret else T_VOID
                 ret_own = "~" if it.ret and it.ret.own == "~" else "arc"
+                err_ty = checker.tyref_to_ty(it.err_ty, gmap) if getattr(it, "err_ty", None) else None
                 qname = f"{mod}::{it.name}"
-                prog.fns[qname] = FnSig(params, ret, set(it.effects), ret_own, it)
+                prog.fns[qname] = FnSig(params, ret, set(it.effects), ret_own, it, err_ty)
                 prog.fn_by_short[it.name] = qname
     return prog, checker

@@ -196,25 +196,32 @@ class Parser:
         if self.eat("Arrow"):
             ret = self.parse_type()
         effects = []
+        err_ty = None
         eff_end = self.peek().span.start
         if self.at("Bang"):
             self.next()
-            effects.append(self.expect("Ident", what="effect name").value)
-            eff_end = self.toks[self.pos - 1].span.end
-            while self.eat("Comma"):
-                effects.append(self.expect("Ident", what="effect name").value)
+            while True:
+                ename = self.expect("Ident", what="effect name").value
+                effects.append(ename)
                 eff_end = self.toks[self.pos - 1].span.end
+                if ename == "Err" and self.at("LParen"):
+                    self.next()
+                    err_ty = self.parse_type()
+                    self.expect("RParen")
+                    eff_end = self.toks[self.pos - 1].span.end
+                if not self.eat("Comma"):
+                    break
         if is_extern:
             # extern declaration: header only, newline-terminated, no body
             self.expect("Newline", what="newline after extern declaration")
             return FnDef(name=name, pub=pub, params=params, generics=generics,
-                         ret=ret, effects=effects, effect_span_end=eff_end,
+                         ret=ret, effects=effects, err_ty=err_ty, effect_span_end=eff_end,
                          reqs=[], enss=[], body=[], attrs=attrs,
                          span=sp, kind=kind, is_extern=True)
         self.expect("Colon", what="':' opening function body")
         body, reqs, enss = self.parse_fn_body()
         return FnDef(name=name, pub=pub, params=params, generics=generics,
-                     ret=ret, effects=effects, effect_span_end=eff_end,
+                     ret=ret, effects=effects, err_ty=err_ty, effect_span_end=eff_end,
                      reqs=reqs, enss=enss, body=body, attrs=attrs,
                      span=sp, kind=kind, is_async=is_async)
 
@@ -373,6 +380,18 @@ class Parser:
                     break
             self.expect("RBracket")
             ty = TyRef("enum", variants, own, False, sp)
+        elif self.at("KwFn"):
+            self.next()
+            self.expect("LParen")
+            params = []
+            while not self.at("RParen"):
+                params.append(self.parse_type())
+                if not self.eat("Comma"):
+                    break
+            self.expect("RParen")
+            self.expect("Arrow", what="'->' in fn type")
+            params.append(self.parse_type())
+            ty = TyRef("fn", params, own, False, sp)
         elif self.at("Ident") and self.peek().value == "vec" and self.peek(1).kind == "LBracket":
             self.next()
             self.next()
@@ -579,7 +598,18 @@ class Parser:
             if word == "None":
                 return Pattern("none", None, t.span)
             if word[:1].isupper():
-                return Pattern("variant", word, t.span)
+                args = []
+                if self.at("LParen"):
+                    self.next()
+                    if not self.at("RParen"):
+                        while True:
+                            args.append(self.parse_pattern())
+                            if self.at("Comma"):
+                                self.next()
+                                continue
+                            break
+                    self.expect("RParen", what="')' after pattern payload")
+                return Pattern("variant", word, t.span, args)
             return Pattern("bind", word, t.span)
         raise ParseError("E012", f"expected match pattern, found {t.kind}", t.span)
 

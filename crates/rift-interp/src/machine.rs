@@ -3,11 +3,12 @@
 //! Python uses generators (`yield from`) for scheduling points;
 //! this port uses an explicit frame stack with the same semantics:
 //! a frame steps until it yields, completes, or traps. Scheduler
-//! activity (`_sched_active`) is reproduced exactly, including the
-//! depth-accounting quirk (execute_gen increments, both
-//! execute_gen and _exec_gen decrement in their finally blocks for
-//! a net -1 per completed checked call, and -1 per poll/branch
-//! frame).
+//! activity (`_sched_active`) is reproduced exactly. Depth
+//! accounting is balanced (+1 in execute_gen's entry, -1 when the
+//! Exec frame pops — `owe`); an earlier Python double-decrement
+//! (net -1 per call) drifted the counter negative under repeated
+//! deep calls, disabling the E163 depth check — fixed in both
+//! engines so MAX_DEPTH fires at true nesting depth.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -449,7 +450,7 @@ impl<'a> Machine<'a> {
             stop_bids: Vec::new(),
             sizes: sizes_map(fn_rc),
             freed: Vec::new(),
-            owe: 2,
+            owe: 1,
             pending: None,
             child: None,
         })))
@@ -832,7 +833,7 @@ fn poll_step(m: &mut Machine, p: &mut PollFrame, children: &mut Vec<Frame>) -> T
             stop_bids: Vec::new(),
             sizes: sizes_map(&pfn),
             freed: Vec::new(),
-            owe: 1,
+            owe: 0,
             pending: None,
             child: None,
         }));
@@ -1354,11 +1355,7 @@ fn exec_inst(
                             _ => 0,
                         };
                         let key = e.reg(kid);
-                        if crate::val::is_hashable(&key) {
-                            dset(&mut pairs, key, e.reg(vid));
-                        } else {
-                            dset(&mut pairs, Value::Str(fmt_value(&key)), e.reg(vid));
-                        }
+                        dset(&mut pairs, crate::val::freeze_key(&key), e.reg(vid));
                     }
                 }
             }
@@ -1908,7 +1905,7 @@ fn make_sched_par(m: &Machine, e: &ExecFrame, inst: &Json) -> Frame {
             stop_bids: vec![stop],
             sizes: sizes_map(&e.fn_rc),
             freed: Vec::new(),
-            owe: 1,
+            owe: 0,
             pending: None,
             child: None,
         }))]);
@@ -1971,11 +1968,8 @@ fn index_set(arr: &Value, idx: &Value, val: Value) -> Result<(), String> {
             Ok(())
         }
         Value::Dict(_) => {
-            if !crate::val::is_hashable(idx) {
-                return Err(format!("unhashable type: '{}'", crate::val::py_type_name(idx)));
-            }
             if let Value::Dict(rc) = arr {
-                dset(&mut rc.borrow_mut(), idx.clone(), val);
+                dset(&mut rc.borrow_mut(), crate::val::freeze_key(idx), val);
             }
             Ok(())
         }
@@ -2144,10 +2138,11 @@ impl<'a> Machine<'a> {
 
     fn index_get(&self, arr: &Value, idx: &Value, elided: bool, sym: &str) -> TResult<Value> {
         if let Value::Dict(rc) = arr {
+            let fidx = crate::val::freeze_key(idx);
             let found = rc
                 .borrow()
                 .iter()
-                .find(|(k, _)| crate::val::py_eq(k, idx))
+                .find(|(k, _)| crate::val::py_eq(k, &fidx))
                 .map(|(_, v)| v.clone());
             return match found {
                 Some(v) => Ok(v),
@@ -2313,7 +2308,7 @@ impl<'a> Machine<'a> {
             }
             "insert" => {
                 if let Value::Dict(rc) = obj {
-                    let key = args.first().cloned().unwrap_or(Value::None);
+                    let key = crate::val::freeze_key(&args.first().cloned().unwrap_or(Value::None));
                     let val = if args.len() > 1 {
                         args[1].clone()
                     } else {
@@ -2326,9 +2321,19 @@ impl<'a> Machine<'a> {
                     Err(e153("insert on non-dict".to_string()))
                 }
             }
+            "add" => {
+                if let Value::Dict(rc) = obj {
+                    if let Some(a0) = args.first() {
+                        dset(&mut rc.borrow_mut(), crate::val::freeze_key(a0), Value::Bool(true));
+                    }
+                    Ok(Value::None)
+                } else {
+                    Err(e153("add on non-dict".to_string()))
+                }
+            }
             "remove" => {
                 if let Value::Dict(rc) = obj {
-                    let key = args.first().cloned().unwrap_or(Value::None);
+                    let key = crate::val::freeze_key(&args.first().cloned().unwrap_or(Value::None));
                     let mut b = rc.borrow_mut();
                     let before = b.len();
                     b.retain(|(k, _)| !crate::val::py_eq(k, &key));
@@ -2362,6 +2367,11 @@ impl<'a> Machine<'a> {
             "contains" => {
                 if args.is_empty() {
                     Ok(Value::Bool(false))
+                } else if let Value::Dict(rc) = obj {
+                    let fk = crate::val::freeze_key(&args[0]);
+                    Ok(Value::Bool(
+                        rc.borrow().iter().any(|(k, _)| crate::val::py_eq(k, &fk)),
+                    ))
                 } else {
                     py_contains(obj, &args[0])
                         .map(Value::Bool)
@@ -2371,7 +2381,16 @@ impl<'a> Machine<'a> {
             "keys" => {
                 if let Value::Dict(rc) = obj {
                     Ok(Value::list_new(
-                        rc.borrow().iter().map(|(k, _)| k.clone()).collect(),
+                        rc.borrow()
+                            .iter()
+                            .map(|(k, _)| {
+                                if crate::val::is_frozen_key(k) {
+                                    crate::val::thaw_key(k)
+                                } else {
+                                    k.clone()
+                                }
+                            })
+                            .collect(),
                     ))
                 } else {
                     Ok(Value::list_new(Vec::new()))
@@ -2393,10 +2412,10 @@ impl<'a> Machine<'a> {
                 if let Value::Dict(rc) = obj {
                     if args.is_empty() {
                         Ok(Value::None)
-                    } else if crate::val::is_hashable(&args[0]) {
-                        Ok(dget(&rc.borrow(), &args[0]).unwrap_or(Value::None))
                     } else {
-                        Ok(Value::None)
+                        let fk = crate::val::freeze_key(&args[0]);
+                        let dflt = args.get(1).cloned().unwrap_or(Value::None);
+                        Ok(dget(&rc.borrow(), &fk).unwrap_or(dflt))
                     }
                 } else {
                     Ok(Value::None)
