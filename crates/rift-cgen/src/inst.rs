@@ -387,22 +387,36 @@ impl<'a> CGen<'a> {
                     Some(Json::Str(s)) => s.as_str(),
                     _ => "FS",
                 };
-                let idx = match cap {
-                    "FS" => Some(0),
-                    "Net" => Some(1),
-                    "IO" => Some(2),
-                    _ => None,
-                };
-                match idx {
-                    Some(i) => l.push(format!(
-                        "    mock_push({}, v{});",
-                        i,
+                // v0.5: Proc/DB mocks live in the feature C
+                // sections (proc_mock_stack/db_mock_stack).
+                match cap {
+                    "Proc" => l.push(format!(
+                        "    proc_mock_push(v{});",
                         ii_opt(inst, "src").unwrap_or(0)
                     )),
-                    None => self.errors.push(format!(
-                        "{}.mock in {} (native subset: FS/Net/IO only)",
-                        cap, qname
+                    "DB" => l.push(format!(
+                        "    db_mock_push(v{});",
+                        ii_opt(inst, "src").unwrap_or(0)
                     )),
+                    _ => {
+                        let idx = match cap {
+                            "FS" => Some(0),
+                            "Net" => Some(1),
+                            "IO" => Some(2),
+                            _ => None,
+                        };
+                        match idx {
+                            Some(i) => l.push(format!(
+                                "    mock_push({}, v{});",
+                                i,
+                                ii_opt(inst, "src").unwrap_or(0)
+                            )),
+                            None => self.errors.push(format!(
+                                "{}.mock in {} (native subset: FS/Net/IO only)",
+                                cap, qname
+                            )),
+                        }
+                    }
                 }
             }
             "mockend" => {
@@ -410,14 +424,20 @@ impl<'a> CGen<'a> {
                     Some(Json::Str(s)) => s.as_str(),
                     _ => "FS",
                 };
-                let idx = match cap {
-                    "FS" => Some(0),
-                    "Net" => Some(1),
-                    "IO" => Some(2),
-                    _ => None,
-                };
-                if let Some(i) = idx {
-                    l.push(format!("    mock_pop({});", i));
+                match cap {
+                    "Proc" => l.push("    proc_mock_pop();".to_string()),
+                    "DB" => l.push("    db_mock_pop();".to_string()),
+                    _ => {
+                        let idx = match cap {
+                            "FS" => Some(0),
+                            "Net" => Some(1),
+                            "IO" => Some(2),
+                            _ => None,
+                        };
+                        if let Some(i) = idx {
+                            l.push(format!("    mock_pop({});", i));
+                        }
+                    }
                 }
             }
             "tasknew" => {
@@ -762,6 +782,62 @@ impl<'a> CGen<'a> {
                     dst, a0
                 )];
             }
+            // v0.5 std batteries (feature C sections emitted by
+            // gen.rs when used; fallible traps -> err_check).
+            "proc.run" => {
+                let a1 = args.get(1).cloned().unwrap_or_else(|| "mk_none()".to_string());
+                return vec![
+                    format!("    v{} = proc_run({}, {}, {});", dst, a0, a1, sym),
+                    format!("    {}", self.err_check(&format!("v{}", dst), prop, pres)),
+                ];
+            }
+            "regex.is_match" | "regex.find" | "regex.find_all" => {
+                let a1 = args.get(1).cloned().unwrap_or_else(|| "mk_none()".to_string());
+                let fname = match short {
+                    "regex.is_match" => "regex_is_match",
+                    "regex.find" => "regex_find",
+                    _ => "regex_find_all",
+                };
+                return vec![
+                    format!("    v{} = {}({}, {}, {});", dst, fname, a0, a1, sym),
+                    format!("    {}", self.err_check(&format!("v{}", dst), prop, pres)),
+                ];
+            }
+            "regex.replace" => {
+                let a1 = args.get(1).cloned().unwrap_or_else(|| "mk_none()".to_string());
+                let a2 = args.get(2).cloned().unwrap_or_else(|| "mk_none()".to_string());
+                return vec![
+                    format!("    v{} = regex_replace({}, {}, {}, {});", dst, a0, a1, a2, sym),
+                    format!("    {}", self.err_check(&format!("v{}", dst), prop, pres)),
+                ];
+            }
+            "db.open" => {
+                return vec![
+                    format!("    v{} = db_open({}, {});", dst, a0, sym),
+                    format!("    {}", self.err_check(&format!("v{}", dst), prop, pres)),
+                ];
+            }
+            "db.exec" | "db.query" => {
+                let a1 = args.get(1).cloned().unwrap_or_else(|| "mk_none()".to_string());
+                let a2 = args.get(2).cloned().unwrap_or_else(|| "mk_none()".to_string());
+                let fname = if short == "db.exec" { "db_exec" } else { "db_query" };
+                return vec![
+                    format!("    v{} = {}({}, {}, {}, {});", dst, fname, a0, a1, a2, sym),
+                    format!("    {}", self.err_check(&format!("v{}", dst), prop, pres)),
+                ];
+            }
+            "db.close" => {
+                return vec![
+                    format!("    v{} = db_close({}, {});", dst, a0, sym),
+                    format!("    {}", self.err_check(&format!("v{}", dst), prop, pres)),
+                ];
+            }
+            "__enum_tag" => {
+                return vec![format!(
+                    "    {{ Val *__tg = dict_get_str({}, \"tag\"); v{} = (__tg && __tg->tag == T_STR) ? mk_str(__tg->s) : (({} && {}->tag == T_ENUM) ? mk_str({}->s) : mk_none()); }}",
+                    a0, dst, a0, a0, a0
+                )];
+            }
             "json.decode" => {
                 let tname = match typeargs.first() {
                     Some(Json::Str(s)) => s.clone(),
@@ -810,6 +886,42 @@ impl<'a> CGen<'a> {
                 ),
                 format!("    {}", self.err_check(&format!("v{}", dst), prop, pres)),
             ];
+        }
+        // v0.5 payload-enum variant construction (`Int(5)` when Int
+        // is a variant of exactly one payload enum): build the
+        // {__type__, tag, value} dict interp produces.
+        if args.len() == 1 {
+            let mut found: Option<String> = None;
+            let mut ambiguous = false;
+            for en in &self.prog.payload_enums {
+                if let Some(vs) = self.prog.enums.get(en) {
+                    if vs.iter().any(|v| v == short) {
+                        if found.is_some() {
+                            ambiguous = true;
+                            break;
+                        }
+                        found = Some(en.clone());
+                    }
+                }
+            }
+            if !ambiguous {
+                if let Some(en) = found {
+                    return vec![
+                        format!("    v{} = mk_dict();", dst),
+                        format!(
+                            "    dict_set(v{}, mk_str(\"__type__\"), mk_str({}));",
+                            dst,
+                            c_str(&en)
+                        ),
+                        format!(
+                            "    dict_set(v{}, mk_str(\"tag\"), mk_str({}));",
+                            dst,
+                            c_str(short)
+                        ),
+                        format!("    dict_set(v{}, mk_str(\"value\"), {});", dst, a0),
+                    ];
+                }
+            }
         }
         self.errors.push(format!("call to '{}' in {}", callee, qname));
         vec![format!("    v{} = mk_none();", dst)]

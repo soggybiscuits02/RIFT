@@ -1,0 +1,249 @@
+
+/* ---- v0.5 std/db (feature-gated): SQLite via the system library,
+   linked at program build time (-lsqlite3, auto-appended by the
+   CLI from the @clib-style feature detection; never dlopen).
+   Declarations are local so no sqlite3.h is required. Handles are
+   small monotonic ids indexing a static table (closed = NULL). ---- */
+
+typedef struct sqlite3 sqlite3;
+typedef struct sqlite3_stmt sqlite3_stmt;
+int sqlite3_open_v2(const char *filename, sqlite3 **ppDb, int flags, const char *zVfs);
+int sqlite3_prepare_v2(sqlite3 *db, const char *zSql, int nByte, sqlite3_stmt **ppStmt, const char **pzTail);
+int sqlite3_bind_null(sqlite3_stmt *stmt, int idx);
+int sqlite3_bind_int64(sqlite3_stmt *stmt, int idx, long long v);
+int sqlite3_bind_double(sqlite3_stmt *stmt, int idx, double v);
+int sqlite3_bind_text(sqlite3_stmt *stmt, int idx, const char *text, int n, void (*dtor)(void *));
+int sqlite3_step(sqlite3_stmt *stmt);
+int sqlite3_column_count(sqlite3_stmt *stmt);
+int sqlite3_column_type(sqlite3_stmt *stmt, int i);
+long long sqlite3_column_int64(sqlite3_stmt *stmt, int i);
+double sqlite3_column_double(sqlite3_stmt *stmt, int i);
+const unsigned char *sqlite3_column_text(sqlite3_stmt *stmt, int i);
+int sqlite3_column_bytes(sqlite3_stmt *stmt, int i);
+int sqlite3_finalize(sqlite3_stmt *stmt);
+int sqlite3_close(sqlite3 *db);
+int sqlite3_changes(sqlite3 *db);
+const char *sqlite3_errmsg(sqlite3 *db);
+
+#define DB_OK 0
+#define DB_ROW 100
+#define DB_DONE 101
+#define DB_TRANSIENT ((void (*)(void *))(-1))
+
+static sqlite3 *db_table[4096];
+static long db_table_n = 0;
+
+static Val *db_mock_stack[16];
+static long db_mock_depth_v = 0;
+static void db_mock_push(Val *mv) { if (db_mock_depth_v < 16) db_mock_stack[db_mock_depth_v++] = mv; }
+static void db_mock_pop(void) { if (db_mock_depth_v > 0) db_mock_depth_v--; }
+
+static Val *mk_dbval(const char *tag, Val *payload) {
+    Val *d = mk_dict();
+    dict_set(d, mk_str("__type__"), mk_str("DbVal"));
+    dict_set(d, mk_str("tag"), mk_str(tag));
+    dict_set(d, mk_str("value"), payload);
+    return d;
+}
+
+static long db_new_handle(sqlite3 *db) {
+    if (db_table_n >= 4096) return -1;
+    db_table[db_table_n] = db;
+    return ++db_table_n; /* ids are 1-based, never reused */
+}
+
+static sqlite3 *db_get(long id) {
+    if (id < 1 || id > db_table_n) return NULL;
+    return db_table[id - 1];
+}
+
+static int db_bind_params(sqlite3_stmt *stmt, Val *params, const char *sym, Val **err_out) {
+    long i, np = (params && params->tag == T_LIST) ? params->len : 0;
+    for (i = 0; i < np; i++) {
+        Val *pv = params->elems[i];
+        int idx = (int)(i + 1);
+        int rc = DB_OK;
+        if (pv && pv->tag == T_ENUM && pv->s && !strcmp(pv->s, "Null")) {
+            rc = sqlite3_bind_null(stmt, idx);
+        } else if (pv && pv->tag == T_DICT) {
+            Val *tagv = dict_get_str(pv, "tag");
+            Val *pay = dict_get_str(pv, "value");
+            const char *tag = (tagv && tagv->tag == T_STR && tagv->s) ? tagv->s : "";
+            if (!strcmp(tag, "Int") && pay) {
+                rc = sqlite3_bind_int64(stmt, idx, (long long)(pay->tag == T_INT ? pay->i : 0));
+            } else if (!strcmp(tag, "Float") && pay) {
+                double dv = pay->tag == T_FLOAT ? pay->f : (pay->tag == T_INT ? (double)pay->i : 0.0);
+                rc = sqlite3_bind_double(stmt, idx, dv);
+            } else if (!strcmp(tag, "Text") && pay) {
+                const char *ts = (pay->tag == T_STR && pay->s) ? pay->s : "";
+                rc = sqlite3_bind_text(stmt, idx, ts, (int)strlen(ts), DB_TRANSIENT);
+            } else if (!strcmp(tag, "Null")) {
+                rc = sqlite3_bind_null(stmt, idx);
+            } else {
+                snprintf(trap_buf, sizeof(trap_buf), "!DB bad DbVal parameter");
+                *err_out = trap_fallible_ret("E904", trap_buf, sym);
+                return 0;
+            }
+        } else {
+            snprintf(trap_buf, sizeof(trap_buf), "!DB bad DbVal parameter");
+            *err_out = trap_fallible_ret("E904", trap_buf, sym);
+            return 0;
+        }
+        if (rc != DB_OK) {
+            snprintf(trap_buf, sizeof(trap_buf), "!DB bind %d failed (rc %d)", idx, rc);
+            *err_out = trap_fallible_ret("E904", trap_buf, sym);
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static Val *db_open(Val *pathv, const char *sym) {
+    const char *path = (pathv && pathv->tag == T_STR && pathv->s) ? pathv->s : "";
+    sqlite3 *db = NULL;
+    int rc;
+    long id;
+    (void)sym;
+    if (db_mock_depth_v > 0) {
+        id = db_new_handle(NULL);
+        return mk_int((int64_t)id);
+    }
+    rc = sqlite3_open_v2(path, &db, 0x2 | 0x4, NULL);
+    if (rc != DB_OK) {
+        const char *msg = db ? sqlite3_errmsg(db) : "out of memory";
+        snprintf(trap_buf, sizeof(trap_buf), "!DB open failed: %s", msg);
+        if (db) sqlite3_close(db);
+        return trap_fallible_ret("E904", trap_buf, sym);
+    }
+    id = db_new_handle(db);
+    if (id < 0) {
+        sqlite3_close(db);
+        return trap_fallible_ret("E904", "!DB open failed: too many handles", sym);
+    }
+    return mk_int((int64_t)id);
+}
+
+static Val *db_exec(Val *dbv, Val *sqlv, Val *paramsv, const char *sym) {
+    long id = (dbv && dbv->tag == T_INT) ? (long)dbv->i : -1;
+    const char *sql = (sqlv && sqlv->tag == T_STR && sqlv->s) ? sqlv->s : "";
+    sqlite3 *db;
+    const char *tail = sql;
+    long total = 0;
+    int first = 1;
+    if (db_mock_depth_v > 0) {
+        Val *hit = dict_get_str(db_mock_stack[db_mock_depth_v - 1], sql);
+        if (!hit) {
+            snprintf(trap_buf, sizeof(trap_buf), "mock !DB miss: no entry for '%s'", sql);
+            return trap_fallible_ret("E905", trap_buf, sym);
+        }
+        return (hit->tag == T_INT) ? hit : mk_int(0);
+    }
+    db = db_get(id);
+    if (!db) return trap_fallible_ret("E904", "!DB exec on closed/invalid handle", sym);
+    while (tail && *tail) {
+        sqlite3_stmt *stmt = NULL;
+        const char *next = NULL;
+        int rc = sqlite3_prepare_v2(db, tail, -1, &stmt, &next);
+        if (rc != DB_OK) {
+            snprintf(trap_buf, sizeof(trap_buf), "!DB exec failed: %s", sqlite3_errmsg(db));
+            return trap_fallible_ret("E904", trap_buf, sym);
+        }
+        if (!stmt) { tail = next; break; }
+        if (first) {
+            Val *err = NULL;
+            if (!db_bind_params(stmt, paramsv, sym, &err)) {
+                sqlite3_finalize(stmt);
+                return err;
+            }
+        }
+        first = 0;
+        for (;;) {
+            rc = sqlite3_step(stmt);
+            if (rc == DB_DONE) break;
+            if (rc == DB_ROW) continue;
+            snprintf(trap_buf, sizeof(trap_buf), "!DB exec failed: %s", sqlite3_errmsg(db));
+            sqlite3_finalize(stmt);
+            return trap_fallible_ret("E904", trap_buf, sym);
+        }
+        sqlite3_finalize(stmt);
+        total += sqlite3_changes(db);
+        if (next == tail) break;
+        tail = next;
+    }
+    (void)sym;
+    return mk_int((int64_t)total);
+}
+
+static Val *db_query(Val *dbv, Val *sqlv, Val *paramsv, const char *sym) {
+    long id = (dbv && dbv->tag == T_INT) ? (long)dbv->i : -1;
+    const char *sql = (sqlv && sqlv->tag == T_STR && sqlv->s) ? sqlv->s : "";
+    sqlite3 *db;
+    sqlite3_stmt *stmt = NULL;
+    Val *rows;
+    int rc;
+    if (db_mock_depth_v > 0) {
+        Val *hit = dict_get_str(db_mock_stack[db_mock_depth_v - 1], sql);
+        if (!hit) {
+            snprintf(trap_buf, sizeof(trap_buf), "mock !DB miss: no entry for '%s'", sql);
+            return trap_fallible_ret("E905", trap_buf, sym);
+        }
+        return hit;
+    }
+    db = db_get(id);
+    if (!db) return trap_fallible_ret("E904", "!DB query on closed/invalid handle", sym);
+    rc = sqlite3_prepare_v2(db, sql, -1, &stmt, NULL);
+    if (rc != DB_OK) {
+        snprintf(trap_buf, sizeof(trap_buf), "!DB query failed: %s", sqlite3_errmsg(db));
+        return trap_fallible_ret("E904", trap_buf, sym);
+    }
+    rows = mk_list(NULL, 0);
+    if (!stmt) return rows;
+    {
+        Val *err = NULL;
+        if (!db_bind_params(stmt, paramsv, sym, &err)) {
+            sqlite3_finalize(stmt);
+            return err;
+        }
+    }
+    for (;;) {
+        int nc, ci;
+        Val *row;
+        rc = sqlite3_step(stmt);
+        if (rc == DB_DONE) break;
+        if (rc != DB_ROW) {
+            snprintf(trap_buf, sizeof(trap_buf), "!DB query failed: %s", sqlite3_errmsg(db));
+            sqlite3_finalize(stmt);
+            return trap_fallible_ret("E904", trap_buf, sym);
+        }
+        nc = sqlite3_column_count(stmt);
+        row = mk_list(NULL, 0);
+        for (ci = 0; ci < nc; ci++) {
+            int t = sqlite3_column_type(stmt, ci);
+            Val *cv;
+            if (t == 1) cv = mk_dbval("Int", mk_int((int64_t)sqlite3_column_int64(stmt, ci)));
+            else if (t == 2) cv = mk_dbval("Float", mk_float(sqlite3_column_double(stmt, ci)));
+            else if (t == 3) {
+                const unsigned char *tx = sqlite3_column_text(stmt, ci);
+                int bl = sqlite3_column_bytes(stmt, ci);
+                cv = mk_dbval("Text", mk_strn(tx ? (const char *)tx : "", bl > 0 ? (size_t)bl : 0));
+            } else cv = mk_enum("Null");
+            list_push(row, cv);
+        }
+        list_push(rows, row);
+    }
+    sqlite3_finalize(stmt);
+    return rows;
+}
+
+static Val *db_close(Val *dbv, const char *sym) {
+    long id = (dbv && dbv->tag == T_INT) ? (long)dbv->i : -1;
+    sqlite3 *db = db_get(id);
+    if (db_mock_depth_v > 0) {
+        if (id >= 1 && id <= db_table_n) db_table[id - 1] = NULL;
+        return mk_none();
+    }
+    if (!db) return trap_fallible_ret("E904", "!DB close on closed/invalid handle", sym);
+    db_table[id - 1] = NULL;
+    sqlite3_close(db);
+    return mk_none();
+}

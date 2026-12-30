@@ -13,30 +13,36 @@ and the rules that keep the two engines from drifting apart.
 
 | Crate | Kind | Responsibility | Python counterpart |
 |---|---|---|---|
-| `rift-core` | lib | lexer, parser, AST, canonical `fmt`, Tier-0 checker, `@derive` lowering, dialect tolerance, content-addressed store, BLAKE2b-128 + JSON in-tree | `lexer.py`, `parser.py`, `ast_nodes.py`, `fmt.py`, `types.py`, `derive.py`, `dialect.py`, `store.py`, `ast_projection.py` |
+| `rift-core` | lib | lexer, parser, AST, canonical `fmt`, Tier-0 checker, `@derive` lowering, dialect tolerance, content-addressed store, BLAKE2b-128 + JSON in-tree, token-based rename planner (`refactor.rs`, v0.5) | `lexer.py`, `parser.py`, `ast_nodes.py`, `fmt.py`, `types.py`, `derive.py`, `dialect.py`, `store.py`, `ast_projection.py` |
 | `rift-rir` | lib | RIR lowering + Perceus dup/drop & fuel passes (byte-identical RIR JSON) | `rir.py` |
-| `rift-interp` | lib | RIR interpreter (Python-semantics values), contracts, Tier-1 fuzz/verify, Tier-2 SMT prover, `@equiv`, mutation testing, causal `--blame` ring; owns `CACHE_VERSION` | `interp.py`, `runtime.py`, `contracts.py`, `fuzz.py`, `prove.py`, `equiv.py`, `mutate.py` |
-| `rift-cgen` | lib | RIR → C11 emitter (byte-identical C, incl. `--emit-c`), scalar specialization, threaded `par`, FFI marshalling, gcc/zig-cc driver | `cgen.py` |
-| `rift-cli` | **bin `rift`** | the single static CLI binary: all 25 subcommands, MCP `@tool` server, `tools` export, `bindgen`, `migrate`, `import-py`/`import-ts`, `--zipapp` packaging | `cli.py`, `mcp.py`, `bindgen.py`, `migrate.py` |
+| `rift-interp` | lib | RIR interpreter (Python-semantics values), contracts, Tier-1 fuzz/verify, Tier-2 SMT prover, `@equiv`, mutation testing, causal `--blame` ring; owns `CACHE_VERSION`; v0.5 battery: PikeVM `regex_engine.rs`, SQLite FFI `db.rs` (+ `build.rs` link probe) | `interp.py`, `runtime.py`, `contracts.py`, `fuzz.py`, `prove.py`, `equiv.py`, `mutate.py` |
+| `rift-cgen` | lib | RIR → C11 emitter (byte-identical C, incl. `--emit-c`), scalar specialization, threaded `par`, FFI marshalling, gcc/zig-cc driver; v0.5 feature-gated battery C sections (`runtime_{proc,regex,db}_c.txt`, emitted only when used) | `cgen.py` |
+| `rift-cli` | **bin `rift`** | the single static CLI binary: all 25 shared subcommands + `refactor` (v0.5, 26 total), MCP `@tool` server, `tools` export, `bindgen`, `migrate`, `import-py`/`import-ts`, `--zipapp` packaging | `cli.py`, `mcp.py`, `bindgen.py`, `migrate.py` |
 | `riftd` | lib + **bin `riftd`** | warm daemon (unix socket) + `dev-mcp` MCP server incl. transactional `rift_tx` | `devmcp.py` (daemon parts) |
 
 Key files when you need them:
 
 - `rift-core/src/{span,lexer,ast,parser,fmt,diag,types,derive,
-  dialect,store,hash,json,loader,projection}.rs` — `types.rs` is
-  the Tier-0 checker (the parity-critical file);
+  dialect,store,hash,json,loader,projection,refactor}.rs` —
+  `types.rs` is the Tier-0 checker (the parity-critical file);
   `tests/corpus.rs` in the same crate checks the golden corpus.
 - `rift-interp/src/{machine,val,trap,runtime,contracts,fuzz,
-  testrun,equiv,mutate,prove,smt,rng,pyjson}.rs` — `machine.rs`
-  is the executor (incl. blame ring); `smt.rs` is the solver
-  transport (PATH binary, else dlopen of libz3).
+  testrun,equiv,mutate,prove,smt,rng,pyjson,regex_engine,db}.rs` —
+  `machine.rs` is the executor (incl. blame ring); `smt.rs` is the
+  solver transport (PATH binary, else dlopen of libz3);
+  `build.rs` probes for linkable sqlite3 (`-lsqlite3`, else a
+  linker-script `INPUT(...)` shim for the versioned soname; clean
+  stub cfg otherwise — never dlopen).
 - `rift-cgen/src/{gen,inst,scalar,par,ffi,runtime}.rs` plus the
   shared C runtime texts `runtime_c.txt` /
-  `runtime_thread_c.txt` (embedded verbatim).
+  `runtime_thread_c.txt` (embedded verbatim) and the v0.5
+  feature-gated `runtime_proc_c.txt` / `runtime_regex_c.txt` /
+  `runtime_db_c.txt`.
 - `rift-cli/src/{main,mcp,bindgen,migrate,zipapp}.rs` —
   `main.rs` holds `VERSION` and the auto-daemon client;
-  `spec_compact.txt` is the bundled `rift spec --compact` text
-  (mirror of `src/rift/spec_text.py` — keep them in sync).
+  `spec_compact.txt` is the Rust `rift spec` text (v0.5: the
+  Python spec body plus a Rust-only addendum; `src/rift/
+  spec_text.py` stays frozen at v0.4).
 - `riftd/src/{server,devmcp}.rs` — socket server + tool handlers.
 
 ## Build & test
@@ -72,14 +78,22 @@ cargo test -p rift-core                       # one crate
 
 1. **Python is the oracle.** A behavioral change lands in *both*
    engines in the same commit, with parity tests. One-sided drift
-   is a bug by definition (see `../AGENTS.md` §4).
+   is a bug by definition (see `../AGENTS.md` §4). **Exception
+   (v0.5):** the `std/{proc,regex,db}` battery, `!Proc`, payload-enum
+   construction for builtin `DbVal`, `rift refactor`, and the
+   `rift_refactor` tool are Rust-binary-only; `src/rift/` is frozen
+   at v0.4. Byte-identity still holds on every shared surface
+   (battery-free C included — battery C sections are feature-gated).
 2. **Byte spans everywhere; hash inputs are canonical bytes, never
    JSON.** Store hashes cover `fmt` output text; the AST
    projection is a diffing artifact only.
 3. **`CACHE_VERSION` bumps in lockstep** — `src/rift/cli.py` and
    `rift-interp/src/lib.rs` (currently `rir-v12`) — on any RIR
    shape or runtime-semantics change. After bumping, clear
-   `~/.rift/cache` when probing native builds by hand.
+   `~/.rift/cache` when probing native builds by hand. (v0.5 kept
+   `rir-v12` deliberately: the v0.4 RIR is a strict subset of the
+   new shape, and battery programs cannot be checked by the frozen
+   Python engine at all, so shared bundles stay valid.)
 4. **Generated C is byte-identical.** Check with
    `rift build --emit-c` on both engines + `cmp`, and compile the
    result.
@@ -90,16 +104,21 @@ cargo test -p rift-core                       # one crate
    `../RUST_PORT.md`): `import-py` on a missing file (Python
    traceback vs clean error); zipapp archive bytes (entries,
    bundle, and behavior identical); z3 counterexample *values*
-   for underdetermined models (statuses agree).
+   for underdetermined models (statuses agree); Rust-only v0.5
+   surfaces (battery names appear in Rust did-you-mean candidates,
+   `rift --version`/`spec`/dev-mcp tool list differ — 26
+   subcommands / 10 tools in Rust vs 25 / 9 in Python).
 
 ## Version bumps (checklist)
 
 All of these carry the release version — update together:
 
-- `crates/*/Cargo.toml` (`version = "0.4.0"` in each of the 6 crates)
+- `crates/*/Cargo.toml` (`version = "0.5.0"` in each of the 6 crates)
 - `crates/rift-cli/src/main.rs` (`const VERSION`)
-- `crates/rift-cli/src/mcp.rs` + `src/rift/mcp.py` (serverInfo)
-- `src/rift/__init__.py` (`__version__`)
+- `crates/rift-cli/src/mcp.rs` (serverInfo)
+- Python stays frozen at `0.4.0` (`src/rift/__init__.py`, `src/rift/mcp.py`)
+  until a deliberate unfreeze; `CACHE_VERSION` (`rir-v12`) is *not*
+  part of the version bump while the frozen engine shares bundles.
 
 ## Troubleshooting
 

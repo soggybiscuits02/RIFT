@@ -84,7 +84,12 @@ are nondeterministic in z3 itself — statuses agree, values may not.
 - **`cargo test --release`**: in-tree unit suites per crate.
 
 Every behavioral change lands in both engines with parity coverage
-in the same commit; a one-sided change is a parity bug.
+in the same commit; a one-sided change is a parity bug. The one
+deliberate exception is v0.5: the Rust binary gained the
+`std/{proc,regex,db}` battery, `!Proc`, `rift refactor`, and
+`rift_refactor` while the Python engine stayed frozen at v0.4
+(SPEC.md §11) — shared surfaces remain byte-identical, including
+generated C for battery-free programs (battery C is feature-gated).
 
 ## History (condensed)
 
@@ -99,7 +104,14 @@ remaining Python-only CLI surface (`mcp`, `tools`, `bindgen`,
 accepted divergence above). v0.4 (Options A+B): daemon-check
 fixes, payload patterns, fn types, `!Err(T)`, `--emit-c`, and the
 Python `--blame` ring slotted into the already-native machinery.
+v0.5 (Rust binary only, `0.5.0`): capability stdlib batteries —
+`std/regex` (PikeVM), `std/proc` (`!Proc` + `--allow proc` grants),
+`std/db` (parameterized SQLite, `DbVal` payload enum) — plus
+whole-program rename (`rift refactor`, dev-mcp `rift_refactor`).
+Python frozen at v0.4; `CACHE_VERSION` kept at `rir-v12` (the v0.4
+RIR is a strict subset of the v0.5 shape).
 
 Remaining roadmap (either engine, parity rules unchanged):
 Cranelift backend; full SMT (loop invariants, array contents,
-mutual `@total`); capability stdlib batteries (see SPEC.md §10).
+mutual `@total`); Python-engine batteries (needs an unfreeze
+decision — see SPEC.md §10/§11).

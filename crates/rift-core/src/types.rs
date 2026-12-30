@@ -15,7 +15,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 pub const ANY_I: (i128, i128) = (-1_000_000_000_000_000_000_000_000_000_000, 1_000_000_000_000_000_000_000_000_000_000);
 
 pub fn all_effects() -> BTreeSet<String> {
-    ["FS", "Net", "IO", "Log", "Clock", "Rand", "Unsafe", "Err", "Crypto", "Env"]
+    ["FS", "Net", "IO", "Log", "Clock", "Rand", "Unsafe", "Err", "Crypto", "Env", "Proc"]
         .iter()
         .map(|s| s.to_string())
         .collect()
@@ -265,6 +265,15 @@ impl FnSig {
 pub struct Prog {
     pub structs: HashMap<String, HashMap<String, Ty>>,
     pub struct_fields: Vec<(String, Vec<(String, Ty)>)>, // insertion-ordered
+    /// v0.5 builtin battery structs (ProcOut/Match), kept out of
+    /// `struct_fields` so cgen descriptor tables (and thus emitted
+    /// C for v0.4 programs) stay unchanged. `struct_field_ty`
+    /// consults this after user structs.
+    pub builtin_structs: Vec<(String, Vec<(String, Ty)>)>,
+    /// Enums whose variants may carry one payload (construction
+    /// `Int(5)` + payload patterns). v0.5: only builtin `DbVal`;
+    /// user enums keep v0.4 payload-less semantics (E104/E111).
+    pub payload_enums: HashSet<String>,
     pub enums: HashMap<String, Vec<String>>,
     pub refined: HashMap<String, Ty>,
     pub fns: HashMap<String, FnSig>,
@@ -278,6 +287,12 @@ impl Prog {
             .iter()
             .find(|(n, _)| n == name)
             .map(|(_, f)| f)
+            .or_else(|| {
+                self.builtin_structs
+                    .iter()
+                    .find(|(n, _)| n == name)
+                    .map(|(_, f)| f)
+            })
     }
 }
 
@@ -424,9 +439,108 @@ impl Checker {
             ("str", sig(&[T_ANY], T_STR, &[])),
             ("abort", sig(&[T_STR], T_VOID, &["Unsafe"])),
         ];
-        for (name, s) in b {
+        // v0.5 std batteries (Rust-only — Python src/rift is frozen
+        // at v0.4.0). Failures are fallible traps (E152 bad regex,
+        // E904 spawn/db), the codebase idiom for builtins (cf.
+        // json.decode / fs.read): `!Err` presult converts them to
+        // Err values inside Result-returning !Err(T) fns, so the
+        // sigs carry no Err effect (which would force E201/E202 on
+        // every caller).
+        fn dbval_ty() -> Ty {
+            Ty::Enum(
+                "DbVal".to_string(),
+                ["Null", "Int", "Float", "Text"]
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect(),
+            )
+        }
+        let v05: Vec<(&str, FnSig)> = vec![
+            (
+                "proc.run",
+                sig(
+                    &[T_STR, Ty::List(Box::new(T_STR))],
+                    Ty::Struct("ProcOut".to_string()),
+                    &["Proc"],
+                ),
+            ),
+            ("regex.is_match", sig(&[T_STR, T_STR], T_BOOL, &[])),
+            (
+                "regex.find",
+                sig(
+                    &[T_STR, T_STR],
+                    Ty::Opt(Box::new(Ty::Struct("Match".to_string()))),
+                    &[],
+                ),
+            ),
+            (
+                "regex.find_all",
+                sig(
+                    &[T_STR, T_STR],
+                    Ty::List(Box::new(Ty::Struct("Match".to_string()))),
+                    &[],
+                ),
+            ),
+            ("regex.replace", sig(&[T_STR, T_STR, T_STR], T_STR, &[])),
+            ("db.open", sig(&[T_STR], T_I64, &["FS"])),
+            (
+                "db.exec",
+                sig(
+                    &[T_I64, T_STR, Ty::List(Box::new(dbval_ty()))],
+                    T_U64,
+                    &["FS"],
+                ),
+            ),
+            (
+                "db.query",
+                sig(
+                    &[T_I64, T_STR, Ty::List(Box::new(dbval_ty()))],
+                    Ty::List(Box::new(Ty::List(Box::new(dbval_ty())))),
+                    &["FS"],
+                ),
+            ),
+            ("db.close", sig(&[T_I64], T_VOID, &["FS"])),
+        ];
+        for (name, s) in b.into_iter().chain(v05) {
             self.prog.fns.insert(format!("std::{}", name), s);
         }
+        // Battery types, registered like user types but kept in
+        // `builtin_structs` so v0.4 programs' emitted C (struct
+        // descriptor tables) is unchanged.
+        let reg_battery = |prog: &mut Prog, name: &str, fields: Vec<(&str, Ty)>| {
+            if prog.struct_field_ty(name).is_none() {
+                let converted: Vec<(String, Ty)> =
+                    fields.into_iter().map(|(n, t)| (n.to_string(), t)).collect();
+                prog.structs
+                    .insert(name.to_string(), converted.iter().cloned().collect());
+                prog.builtin_structs.push((name.to_string(), converted));
+            }
+        };
+        reg_battery(
+            &mut self.prog,
+            "ProcOut",
+            vec![("code", T_I64), ("stdout", T_STR), ("stderr", T_STR)],
+        );
+        reg_battery(
+            &mut self.prog,
+            "Match",
+            vec![
+                ("text", T_STR),
+                ("start", T_U64),
+                ("end", T_U64),
+                ("groups", Ty::List(Box::new(T_STR))),
+            ],
+        );
+        self.prog
+            .enums
+            .entry("DbVal".to_string())
+            .or_insert_with(|| {
+                ["Null", "Int", "Float", "Text"]
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect()
+            });
+        self.prog.payload_enums.insert("DbVal".to_string());
     }
 
     pub fn fresh(&mut self) -> Ty {
@@ -2327,11 +2441,24 @@ impl Checker {
                         self.pattern_resolution(&patval, pat.span, sym, &st_ty, is_opt);
                     match &resolution {
                         Some((pkind, pty)) => {
-                            self.pattern_kinds.insert(pat.span.start, pkind.clone());
+                            // v0.5: payload binds on payload-enum
+                            // variants (e.g. `Int(n)` on DbVal) record
+                            // the "enum_payload" kind; user-enum
+                            // patterns keep the v0.4 E111 behaviour.
+                            let pkind_eff = if pkind == "enum"
+                                && !pat.args.is_empty()
+                                && matches!(&inner, Ty::Enum(en, _) if self.prog.payload_enums.contains(en))
+                            {
+                                "enum_payload".to_string()
+                            } else {
+                                pkind.clone()
+                            };
+                            self.pattern_kinds
+                                .insert(pat.span.start, pkind_eff.clone());
                             if !pat.args.is_empty() {
                                 if matches!(
-                                    pkind.as_str(),
-                                    "result_ok" | "result_err" | "opt_some"
+                                    pkind_eff.as_str(),
+                                    "result_ok" | "result_err" | "opt_some" | "enum_payload"
                                 ) {
                                     if pat.args.len() != 1 {
                                         self.diag(
@@ -3840,6 +3967,33 @@ impl Checker {
                 };
                 return ValInfo::of_taint(ty, "arc", &av.taint);
             }
+            // v0.5: payload-variant construction for payload enums
+            // (today only builtin DbVal): `Int(5)` where `Int` is a
+            // variant of exactly one payload enum and no fn/env/src
+            // struct shadows it. User enums stay payload-less (E104).
+            if !self.prog.fn_by_short.contains_key(name.as_str())
+                && expr.expr_items().len() == 1
+            {
+                let mut cands: Vec<String> = Vec::new();
+                for en in &self.prog.payload_enums {
+                    if let Some(vs) = self.prog.enums.get(en) {
+                        if vs.iter().any(|v| v == &name) {
+                            cands.push(en.clone());
+                        }
+                    }
+                }
+                if cands.len() == 1 {
+                    let items = expr.expr_items();
+                    let av = self.check_expr(items[0], env, allowed, true);
+                    let en = cands.remove(0);
+                    let vs = self.prog.enums.get(&en).cloned().unwrap_or_default();
+                    return ValInfo::of_taint(
+                        Ty::Enum(en, vs),
+                        "arc",
+                        &av.taint.clone(),
+                    );
+                }
+            }
             if name == "Mutex" {
                 for a in expr.expr_items() {
                     self.check_expr(a, env, allowed, true);
@@ -4623,7 +4777,18 @@ pub fn prepare_program(files: &mut Vec<(String, FileAst)>) -> Checker {
             .prog
             .structs
             .insert(name.clone(), converted.iter().cloned().collect());
-        checker.prog.struct_fields.push((name, converted));
+        // Replace (not push) so a user type shadows a same-named
+        // builtin battery struct; for plain user types raw_fields
+        // already dedupes, so this is a no-op there.
+        match checker
+            .prog
+            .struct_fields
+            .iter_mut()
+            .find(|(n, _)| *n == name)
+        {
+            Some(slot) => slot.1 = converted,
+            None => checker.prog.struct_fields.push((name, converted)),
+        }
     }
     for (mod_name, f) in files.iter() {
         for it in &f.items {

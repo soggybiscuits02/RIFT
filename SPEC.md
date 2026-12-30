@@ -6,9 +6,13 @@ tiered verification, and a single-binary toolchain (`rift`).
 
 This document is the normative v0.4 spec for the implementations in
 `src/rift/` (Python reference) and `crates/` (Rust port) — both
-byte-identical on every surface (see RUST_PORT.md). Where the
+byte-identical on every shared surface (see RUST_PORT.md). Where the
 implementation is a deliberate subset, it says so under
-*limitations* (§10).
+*limitations* (§10). **v0.5** (Rust binary `0.5.0`; the Python engine
+stays frozen at v0.4) adds Rust-only surfaces — the
+`std/{proc,regex,db}` battery, the `!Proc` effect, whole-program
+rename refactor, and a tenth dev-mcp tool — specified in §11.
+Byte-identity continues to hold everywhere both engines exist.
 
 ## 1. Lexical structure
 
@@ -189,7 +193,8 @@ Reading an `own` binding moves it; a second read is `E141`. Passing an
 ## 5. Effects, capabilities, taint
 
 Every side effect is a declared capability on the signature:
-`!FS !Net !IO !Log !Clock !Rand !Unsafe !Err`. Pure functions have no
+`!FS !Net !IO !Log !Clock !Rand !Unsafe !Err !Proc` (`!Proc` is
+v0.5, Rust binary only — it gates `proc.run`, §11). Pure functions have no
 `!` clause. Calling a function whose effects are not declared (and not
 currently satisfied by a `with …mock` scope) is `E201`, with an agent
 fix that inserts the missing effect. `!Err` may pin the error
@@ -322,7 +327,8 @@ bindings; prop failures carry the shrunk minimal counterexample.
 
 One binary: `rift init|check|run|sandbox|record|replay|test|equiv|
 build|fmt|map|impact|slice|patch|tools|mutate|bindgen|mcp|dev-mcp|
-daemon|spec|eval|migrate|import-py|import-ts` (25 subcommands).
+daemon|spec|eval|migrate|import-py|import-ts` (25 subcommands; the
+v0.5 Rust binary adds `refactor` — 26).
 
 Two entry points ship with identical agent/human rendering:
 `python3 -m rift` (the full surface) and the single static native
@@ -386,6 +392,12 @@ the threaded/wasm/trace mode conflicts).
   [--expect-hash=H] [--from FILE|-] [--verify]` — symbol replacement,
   `E090` guard; `--verify` Tier-0-checks the patched program before
   writing (NDJSON diagnosis + exit 1, file untouched, on error).
+- `refactor rename <sym> <new-name> [target] [--dry-run]
+  [--no-verify]` — v0.5, Rust binary only: whole-program symbol
+  rename (decl + same-module refs + qualified refs + bare refs in
+  modules without their own same-named symbol), Tier-0 re-checked
+  from disk before keeping the rewrite; originals restored on any
+  diagnostic (§11).
 - `mcp [--schema]` — `@tool` pub functions as MCP tools over stdio.
 - `dev-mcp [target]` — MCP server exposing the coding loop itself:
   `rift_map` (scoped: `level="modules"` one count line per module,
@@ -395,7 +407,10 @@ the threaded/wasm/trace mode conflicts).
   `verify_mode="test"|"prove"` folds test/SMT verification into the
   patch call; `include_slice` attaches the symbol slice to failures),
   `rift_tx` (atomic multi-symbol transaction: every patch applied in memory, the WHOLE program Tier-0 checked together so signature changes + caller updates land or fail as one, files written only when verification passes — on any failure nothing is written and the store rolls back (`rolled_back:true`); `verify_mode="test"` runs the suites in memory before writing, `"prove"` Tier-2-checks patched symbols, `lock_spec` refuses locked-header changes with `E092`), `rift_equiv` (differential equivalence of two fns: Tier-1 fuzz plus optional Tier-2 `prove`; shrunk counterexamples with old/new outcomes), `rift_check`, `rift_test`, `rift_impact` (reverse call graph:
-  direct/transitive dependents + affected tests). Any MCP-capable
+  direct/transitive dependents + affected tests), and v0.5's
+  `rift_refactor` (Rust binary only: rename a fn/type/enum across
+  the whole program with `rift_tx`-style whole-program verification
+  and rollback; `verify_mode`/`dry_run` as in §11). Any MCP-capable
   agent harness gets map/slice context budgeting and verified edits
   without shelling out. `rift map`/`rift impact` CLI mirror the tools.
 - `daemon <socket> [target]` — the same handlers served by a
@@ -507,7 +522,66 @@ backend and asserts byte-identical stdout and trap lines.
    produces a self-contained interpreter executable (Python runtime
    bundled by the zipapp format) for instant distribution.
 8. **Equivalence checking** (`@equiv`, `rift equiv`, `rift_equiv`): Tier-1 fuzz is bounded (`--iterations`, default 200), so `equivalent` is strong evidence, not a proof — only `tier2="proved"` is a proof. Tier-2 covers the same modelled symexec subset as `@verify`: calls between the two fns, division, and other unmodelled constructs yield `unsupported` (with `--prove`, the verdict then falls back to fuzz). A Tier-2 `refuted` counterexample is believed only after it reproduces under the interpreter with both fns' `req`s satisfied.
-9. **Capability stdlib batteries** (`regex`, `proc`, `db`) are
-   roadmap: today `env`/`fs`/`net`/`http`/`clock`/`rand` exist as
-   effect-tagged builtins, and native libraries are reached via
-   `extern fn` + `rift build --link` (e.g. sqlite3).
+9. **Capability stdlib batteries** (`regex`, `proc`, `db`): shipped
+   in the v0.5 Rust binary (§11). The Python reference stays at the
+   v0.4 subset — `env`/`fs`/`net`/`http`/`clock`/`rand` as
+   effect-tagged builtins — and calls the battery `E104` unknown;
+   native libraries remain reachable via `extern fn` +
+   `rift build --link`. `std/db` is native-only (no WASI module;
+   `--wasm` builds using it fail `E300`).
+
+## 11. v0.5 addendum (Rust binary only)
+
+The Rust binary is `0.5.0`; `src/rift/` (Python) is frozen at v0.4
+and `CACHE_VERSION` stays `rir-v12` on both engines (the v0.4 RIR
+is a strict subset; battery programs emit feature-gated C sections
+and battery-free programs' C stays byte-identical to the Python
+emitter). Everything in §§1–10 applies unchanged except:
+
+- **`std/regex`** (pure; no effects): `is_match(pat, subj) -> bool`,
+  `find(pat, subj) -> Match?`, `find_all(pat, subj) -> [Match]`,
+  `replace(pat, subj, repl) -> str` — pattern-first argument order.
+  `Match { text: str, start: u64, end: u64, groups: [str] }` with
+  byte offsets and `groups[0]` = whole match (then captures;
+  non-participating = `""`). Replacement expands `$0`–`$9` and `$$`.
+  Engine is a PikeVM (leftmost-first, linear-time, ReDoS-safe);
+  `.` excludes `\n`. A bad pattern is a fallible `E152` trap
+  (convertible to a value inside `!Err(T)` functions).
+- **`std/proc`**: `run(cmd, args) !Proc -> ProcOut { code: i64,
+  stdout: str, stderr: str }`. Direct `execvp` — never a shell,
+  stdin is null. Real execution requires a grant:
+  `--allow proc` (any binary) or `--allow proc:git,ls` (allowlist
+  matched on the command as given or its basename); ungranted is a
+  fallible `E903`, spawn failure a fallible `E904`; a non-zero exit
+  code is data, not a trap. Native binaries bake the grant at
+  build time (`rift build --allow proc:...`); no grant = deny.
+  `with Proc.mock({ "<joined cmdline>": ProcOut(...) })...`
+  intercepts first (miss = `E905`).
+- **`std/db`** (system SQLite via build-time link probe; never
+  dlopen): `open(path) !FS -> i64`, `exec(h, sql, params) !FS ->
+  u64` (rows changed), `query(h, sql, params) !FS -> [[DbVal]]`,
+  `close(h) !FS -> ()`. `DbVal` is a payload enum — `Null |
+  Int(i64) | Float(f64) | Text(str)` — constructed `Int(5)` and
+  matched `Int(n)` (the first user-visible payload enum; user
+  enums remain payload-less, `E111`). Parameters bind by value
+  only (no SQL interpolation); `:memory:` paths bypass the fs
+  sandbox. DB failures are fallible `E904`; `@secret` params are
+  `E210` at `db.exec`/`db.query` unless `redact(...)`ed.
+  `with DB.mock({ sql: rows-or-count })...` keyed by SQL text.
+  `rift build` auto-appends `-lsqlite3` when `db.*` is used
+  (versioned-soname hosts retry `-l:libsqlite3.so.0`).
+- **Rename refactor**: `rift refactor rename <sym> <new-name>
+  [target] [--dry-run] [--no-verify]` and the dev-mcp tool
+  `rift_refactor {symbol, new_name, verify_mode, dry_run,
+  lock_spec, filter, target}` (the Rust binary's tenth tool; the
+  Python dev-mcp keeps nine). Scope: the declaration, same-module
+  bare references, qualified `mod::name` references anywhere, and
+  bare references in modules that do not define their own
+  same-named symbol — third-module bare refs only when the name is
+  defined in exactly one module (else short-name resolution is
+  ambiguous and they are left alone). Field accesses (`.name`)
+  are never rewritten. The dev-mcp tool verifies the whole program
+  in memory first (`check` default; `test`/`prove` like
+  `rift_tx`; `dry_run` plans + verifies without writing) and rolls
+  back writing nothing on failure; the CLI writes then re-checks
+  from disk and restores originals on any diagnostic.

@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/soggybiscuits02/RIFT/actions/workflows/ci.yml/badge.svg)](https://github.com/soggybiscuits02/RIFT/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![Version](https://img.shields.io/github/v/tag/soggybiscuits02/RIFT?label=version)](https://github.com/soggybiscuits02/RIFT/releases/tag/v0.4)
+[![Version](https://img.shields.io/github/v/tag/soggybiscuits02/RIFT?label=version)](https://github.com/soggybiscuits02/RIFT/releases/tag/v0.5)
 
 **A programming language built for AI coding agents** — tiny token footprint, instant machine-readable feedback, tiered verification, and a single binary that takes code from edit to sandboxed run to native executable. For developers and agent builders who want AI-written code that is cheap to steer and hard to break.
 
@@ -49,6 +49,7 @@ Full language definition: [SPEC.md](SPEC.md). Compiler design: [ARCHITECTURE.md]
 - **Tiered verification** — Tier-0: HM-lite inference, interval/length lattice, effects (`!IO`, `!FS`, `!Unsafe`, …), `@secret` taint, `own`/`~T` ownership, lock-order (`E150`) and `par`-disjointness (`E151`) proofs at zero solver cost. Tier-1: `prop` fuzzing with delta-shrinking, bounded `verify` exploration of `par` interleavings with shrunk schedules + `race.rlog` replay. Tier-2 (opt-in): SMT via `@verify` (QF_LIA lengths/slices), `@verify(bv)` (exact 64-bit overflow), `@total(dec x)` termination + panic-freedom, and `@equiv(ref)` value-equivalence to a reference fn — with compositional callee summaries and a fuzz fallback when the solver answers `unknown` (`E232`, never a silent pass). Failures return counterexamples (`E221`/`E230`).
 - **Contracts, effects, memory** — `req`/`ens`/`old()` enforced on every backend including threaded workers; explicit effect tags on every signature, with typed error channels (`!Err(T)` pins a `Result[_, T]` payload, E202); Perceus ARC by default, linear `own T`, second-class `~T` views — no lifetime annotations anywhere.
 - **Expressive core** — payload match patterns (`Ok(v)`, `Err(e)`, `Some(x)`; E110 exhaustiveness, E111 pattern/type fit), first-class functions (`fn(T...) -> R` annotations, named fns as values, callable fn-typed struct fields), `Map`/`Set` with hashable-key checking (E188), qualified enum variants (`Color.Red`), and dialect tolerance: Python-accented RIFT (`def`/`True`/`None`-style slips) loads and canonicalizes with warnings instead of hard errors.
+- **Std battery + rename refactor (v0.5, Rust binary)** — `std/regex` (PikeVM, leftmost-first, ReDoS-safe; `find`/`find_all` return `Match` structs with byte spans and capture groups), `std/proc` (`proc.run(cmd, args) !Proc -> ProcOut`, direct execvp with no shell, gated by `--allow proc[:binary,...]` grants — denied is `E903`, never implicit), and `std/db` (parameterized SQLite queries returning a `DbVal` payload enum `Null|Int|Float|Text`; `rift build` auto-links system sqlite3), each with `*.mock` scopes for hermetic tests. Renames are whole-program and verified: `rift refactor rename <sym> <new>` (and the dev-mcp `rift_refactor` tool) rewrites the declaration + all references, re-checks everything, and rolls back on any failure. The Python engine stays frozen at v0.4; the two toolchains remain byte-identical on every shared surface (SPEC.md §11).
 - **Fast backends, locked semantics** — register-IR interpreter, native codegen with unboxed scalar specialization, arena allocation, a content-addressed native build cache, `--emit-c` for byte-identical C source from either engine, and a `--release` profile (`-O3`, no fuel/depth metering, tail-call optimization, proof-guided check elision). Two complete toolchains ship: the Python reference (zero dependencies) and a static Rust binary (`scripts/build-rift.sh`, ~6 MB, no interpreter startup); `build --zipapp` packages the Python toolchain into a single self-contained executable. Parallelism: sequential-by-default deterministic `par` (`.rlog` record/replay), `--threaded` pthreads, `Mutex[T, @lvl(N)]`, and stackless `async`/`Task[T]` polling. Measured on `bench/fib.rf` (30 × fib(22), best-of-5 incl. startup, 2026-12-29 sandbox): interpreter 10184.4ms, native 5.7ms, native `--release` 1.0ms (process-start floor), WASI/Node 37.2ms — see [bench/RESULTS.md](bench/RESULTS.md).
 - **Integration batteries** — `@tool` functions export as MCP tools or OpenAI/Anthropic/JSON-Schema tools (`rift tools`); `rift dev-mcp` + warm `rift daemon` serve map/impact/slice/patch/check/test/mutate to any harness; fuel/memory/capability sandboxing; `record`/`replay`; `extern fn` FFI behind `!Unsafe` with `rift bindgen` from C headers; `@derive(Eq, Hash, Json, Cli)`; `import-py`/`import-ts` scaffolding; single-file shebang scripting. Agent eval (9 scripted tasks): warm daemon vs cold baseline — same passes, **3.84× fewer tokens, 1.9× fewer turns, 4.2× faster wall** ([bench/AGENT_EVAL.md](bench/AGENT_EVAL.md)).
 - **Explicit limits** — native/WASI subset fails loudly with `E300` instead of drifting; Tier-2 covers the modelled subset (loops and unmodelled constructs downgrade to `unsupported`); `@total` is direct-recursion only; `async` and branching contract expressions stay interpreter-enforced; `--release` drops fuel/depth traps by design. The full list is SPEC.md §10 — no silent degradation anywhere.
@@ -91,7 +92,7 @@ cd RIFT
 ./scripts/install-rust.sh    # pinned Rust 1.88.0 toolchain (skip if cargo exists)
 ./scripts/build-rift.sh      # static glibc binary -> target/release/rift
 cp target/release/rift ~/.local/bin/   # put it on PATH as `rift`
-rift --version               # rift 0.4.0
+rift --version               # rift 0.5.0
 ```
 
 **Option B — Python reference toolchain:**
@@ -301,6 +302,7 @@ Tools (server name `rift-dev-mcp`, protocol 2024-11-05):
 | `rift_test` | run `test`/`prop`/`verify` suites | `filter`, `blame: true` |
 | `rift_equiv` | differential equivalence of two fns | `prove: true` for Tier-2 first |
 | `rift_mutate` | surviving mutants of one symbol | `max_mutants` |
+| `rift_refactor` | whole-program rename (decl + refs), verified before writing, rollback on failure (Rust binary, v0.5) | `symbol`, `new_name`, `verify_mode`, `dry_run` |
 
 Results: `tools/call` returns the JSON payload as `content[0].text`
 (and `structuredContent` where applicable); `rift_map`/`rift_slice`

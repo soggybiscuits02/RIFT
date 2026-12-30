@@ -17,6 +17,7 @@ pub mod lexer;
 pub mod loader;
 pub mod parser;
 pub mod projection;
+pub mod refactor;
 pub mod span;
 pub mod store;
 pub mod types;

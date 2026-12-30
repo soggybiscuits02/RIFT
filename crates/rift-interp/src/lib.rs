@@ -8,12 +8,14 @@
 //! generator-based engine frame for frame.
 
 pub mod contracts;
+pub mod db;
 pub mod equiv;
 pub mod fuzz;
 pub mod machine;
 pub mod mutate;
 pub mod prove;
 pub mod pyjson;
+pub mod regex_engine;
 pub mod rng;
 pub mod runtime;
 pub mod smt;

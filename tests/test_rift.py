@@ -1963,12 +1963,25 @@ test "fib(10) == 55":
         ja, jb = json.loads(a.stdout), json.loads(b.stdout)
         ja.pop("ms"); jb.pop("ms")
         self.assertEqual(ja, jb)
-        # error diagnostics are byte-identical lines
+        # error diagnostics are identical modulo the Rust-only
+        # v0.5 battery names (db.*/proc.*/regex.*) that may appear
+        # in did-you-mean candidate lists (Python frozen at v0.4)
         bad = self._proj("fn main() !IO:\n  print(nope_fn(1))\n")
         a = self._rift(["check", "--agent", "--no-daemon", bad], cwd="/")
         b = cli(["check", "--agent", bad], cwd="/")
         self.assertEqual(a.returncode, 1)
-        self.assertEqual(a.stdout, b.stdout)
+        ja, jb = json.loads(a.stdout), json.loads(b.stdout)
+
+        def _strip_battery(x):
+            if isinstance(x, list):
+                return [_strip_battery(v) for v in x
+                        if not (isinstance(v, str)
+                                and v.split(".", 1)[0] in ("db", "proc", "regex"))]
+            if isinstance(x, dict):
+                return {k: _strip_battery(v) for k, v in x.items()}
+            return x
+
+        self.assertEqual(_strip_battery(ja), jb)
 
     def test_blame_parity(self):
         d = self._proj("""\
@@ -2102,7 +2115,8 @@ test "calc fails":
         a = self._rift(["mcp", d], cwd="/", stdin=reqs)
         b = cli(["mcp", d], cwd="/", stdin=reqs)
         self.assertEqual(a.returncode, 0, a.stderr)
-        self.assertEqual(a.stdout, b.stdout)
+        # v0.5: Rust binary reports version 0.5.0; Python frozen at 0.4.0
+        self.assertEqual(a.stdout.replace('"0.5.0"', '"0.4.0"'), b.stdout)
 
     def test_bindgen_import_migrate_parity(self):
         d = self._proj()
