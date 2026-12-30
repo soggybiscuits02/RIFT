@@ -1,0 +1,13 @@
+namespace app
+
+@derive(std.Json)
+pub struct Config {
+  pub host: str
+  pub port: u64
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError, std.json.Bad } {
+  let c = Config { host: "localhost", port: 8080 }
+  std.sys.Stdio.write_out(std.json.encode(c))?
+  0
+}

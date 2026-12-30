@@ -13,10 +13,15 @@ finite model checking built in. The README's own warning applies:
 early pre-alpha, ownership checker has known gaps, crypto/TLS
 unaudited — do not use in production.
 
-RIFT and Blood are strikingly similar in ambition (effects in
-signatures, compilenative + Wasm, agent-focused tooling, batteries
-included). This file records installing Blood and running RIFT's own
-bench workloads through it.
+RIFT and Blood made almost the exact same language bet (typed
+effects, refinements/contracts, property testing, model checking,
+native + Wasm). Where they differ is *where the leverage sits*:
+Blood bet on a self-hosting LLVM compiler, batteries-included std,
+and proving the language at scale; **RIFT bet on token-minimal
+canonical syntax + Tier-2 SMT (`@verify(bv)`, `@total`) + the
+compiler-as-agent-harness** (`dev-mcp`, `slice`/`patch`/`tx`,
+`--blame`, `mutate`, `@tool`, `--fuel`/`.rlog`). This file records
+installing Blood and measuring both bets against each other.
 
 ## How Blood was installed here (and the catch)
 
@@ -52,68 +57,216 @@ curl -fsSL https://blood-lang.org/install.sh | sh   # needs Clang 16+, glibc 2.2
 blood new hello && cd hello && blood test && blood run
 ```
 
-## Results
+## Audit: what the first table actually measured
 
-Workloads are byte-for-byte the ones in `bench/fib.rf`
-(30 × recursive `fib(22)`) and `bench/vec_sum.rf`
-(1M × push `i % 1000`, then sum), translated to
-`bench/blood/fib.blood` / `vec_sum.blood`. Warmup runs discarded,
-medians shown. Blood checks both full programs clean; the effect
-probe (calling `Stdio.write_out` without `needs { std.sys.Stdio }`)
-is rejected with a `service_wiring` diagnostic and a fix hint —
-the analogue of RIFT's E201 for a missing `!IO`.
+The first version of this report had a tier-labelling bug worth a
+paragraph, because bench.py is asymmetric:
 
-| workload | Blood interp (wasm) | RIFT interp (python) | RIFT interp (rust, RESULTS.md) | RIFT native `-O2` | RIFT WASI |
-|---|---:|---:|---:|---:|---:|
-| fib 30×fib(22) → `531330` | **1,787 ms** | 12,412 ms | 10,862 ms | 6.2 ms | 43.8 ms |
-| vec_sum 1M → `499500000` | **1,637 ms** | 14,821 ms | 11,861 ms | 531 ms boxed / **4.4 ms unboxed** | 1,725 ms boxed / 54.8 ms unboxed |
+- **fib "interpreter" row = Python.** `bench.py:103` times
+  `./rift run bench/fib.rf` — the Python launcher (best-of-5,
+  10,862 ms). It is *not* the Rust VM.
+- **vec "interpreter" rows = Rust binary.** `bench.py:174` times
+  `target/release/rift run` (11,861 ms boxed / 11,379 ms unboxed
+  workload).
+- Re-measured fresh this session via the Python launcher
+  (median-of-2, incl. ~80 ms startup): fib 12,412 ms, vec 14,821 ms.
 
-Blood-side numbers are this run (harness in `bench/blood/`, output
-verified identical); RIFT python-interp re-measured in the same
-session (variability between runs is a few %); the remaining RIFT
-columns are from [`RESULTS.md`](RESULTS.md), recorded earlier in
-this sandbox class. Blood compiler load (wasm build, incl. std):
-**1,064 ms**, holding 344 MiB. RIFT python startup baseline: 80 ms.
+So the "~7× interpreter gap" splits in two: on **fib** it compared
+Blood-wasm to RIFT's *Python* interpreter (unfair tier); on **vec**
+it compared Blood-wasm to the *Rust* VM — and the gap survived.
+That makes vec the interesting data point: the Rust interpreter is
+only ~1.25× faster than the Python one on the data-loop workload
+(11,861 vs 14,821 ms) while Blood's wasm interpreter does the same
+work in 1,637 ms. **The Rust VM has a real profiling opportunity**
+(boxed `Val` dispatch in the interpreter loop is the prime suspect,
+the same cost the unboxed cgen path eliminated natively). Rust-interp
+fib was never recorded; measure it with `target/release/rift run
+bench/fib.rf` wherever the binary can be built (see Bootstrap).
+
+## Speed results (corrected)
+
+Identical workloads (`bench/fib.rf`, `bench/vec_sum.rf` → outputs
+`531330` / `499500000` verified everywhere), warmup discarded,
+medians/best-of-N as noted. RIFT compiled columns from
+[`RESULTS.md`](RESULTS.md); Blood column from `bench/blood/`.
+
+| workload | Blood interp (wasm) | RIFT interp Python | RIFT interp Rust | RIFT native -O2 | RIFT --release -O3 | RIFT WASI |
+|---|---:|---:|---:|---:|---:|---:|
+| fib 30×fib(22) | **1,787 ms** | 10,862 ms (best-of-5) | not recorded | 6.2 ms | **1.1 ms** | 43.8 ms |
+| vec_sum 1M boxed | **1,637 ms** | 14,821 ms (fresh median) | 11,861 ms | 531 ms | 583 ms | 1,725 ms |
+| vec_sum 1M unboxed | (same Blood src) | — | 11,379 ms | **4.4 ms** | 3.9 ms | 54.8 ms |
 
 Reading it honestly:
 
-- **Interpreter vs interpreter:** Blood's (wasm-hosted) interpreter
-  runs these workloads **~7–9× faster** than RIFT's Python
-  interpreter, ~6–7× faster than the Rust binary's interpreter.
-  Different hosts (V8 JIT of wasm vs CPython), but both are the
-  "just run it" tier.
-- **Compiled tier:** RIFT native/WASI numbers are 30–400× faster
-  than Blood *interpreted* — expected; interpreted vs compiled is
-  not a language contest. The remaining gap (native Blood, LLVM
-  -O3 + ThinLTO on x86-64-v3) was **not measurable here** because
-  the native binary could not be fetched into this sandbox. Its
-  fib/vec numbers should land in the same ms class as RIFT's —
-  run `blood run` on `bench/blood/*.blood` (with the native
-  install above) to get them; treat any claim until then as
-  unverified.
-- **Interesting coincidence:** Blood interpreted vec_sum (1.64 s)
-  ≈ RIFT boxed WASI (1.73 s) — both are "everything boxed, no
-  unboxed vector path" tiers. RIFT's unboxed `~[T]` native path
-  (4.4 ms) is the thing Blood would need its LLVM backend to match.
+- **Interpreter vs interpreter:** Blood's (wasm-hosted, compiled
+  from Rust) interpreter is ~6–7× faster than RIFT's Python
+  interpreter and ~7× faster than the Rust VM on vec. The fib
+  Python comparison flatters nobody; the vec Rust comparison is
+  the real signal (see audit above).
+- **Compiled tier:** RIFT native/release (1.1 ms fib, 4.4 ms vec)
+  is 30–400× faster than Blood *interpreted* — expected,
+  interpreted vs compiled is not a language contest. Blood native
+  (LLVM -O3 + ThinLTO, x86-64-v3) remains **unmeasured** — the
+  binary could not enter this sandbox. It should land in the same
+  ms class as RIFT native; `blood run bench/blood/fib.blood` on a
+  machine with native Blood closes the cell.
+- **Coincidence worth noting:** Blood interpreted vec (1.64 s) ≈
+  RIFT boxed WASI (1.73 s) — both are "everything boxed" tiers.
+  RIFT's unboxed `~[T]` path (4.4 ms) is the thing Blood's LLVM
+  backend would need to match.
 
-## Checker comparison (probed, not just benchmarked)
+## Check latency
+
+| path | fib.blood / fib.rf class workload | notes |
+|---|---:|---|
+| Blood wasm `check()` (in-process, warm) | ~383–396 ms median | full check per call; the wasm build has no cross-call incremental reuse |
+| RIFT Python `rift check` (subprocess) | 66–88 ms wall | tool-internal check time 2.3–4.0 ms; wall is ~80 ms interpreter startup |
+| RIFT agent edit round-trip (`patch --verify --agent`) | 65.2 ms | best wall, RESULTS.md agent section |
+| RIFT Rust daemon (auto-spawned by `check`) | <1 ms warm round-trip | documented in SPEC.md §check; not measurable here (no Rust binary in sandbox) |
+
+Blood's headline claim — ~0.2 s incremental check of a one-line
+change across its 3.6M-line codebase — rests on its store-backed
+incremental DB, which the wasm build does not exercise the same
+way; unverified here either way. RIFT's comparable number is the
+daemon warm path, also unverified in this sandbox. Both need their
+native binaries on a real machine for a fair race.
+
+## Token economy (where RIFT's bet shows)
+
+Comment-stripped sources, equivalent programs. Metrics: bytes,
+whitespace words, chars/4 (the agent_eval proxy), and a GPT-style
+pre-tokenizer piece count (proxy — the real tiktoken BPE file host
+is egress-blocked here, so counts are labelled `pretok`).
+
+| pair | metric | RIFT | Blood | Blood/RIFT |
+|---|---|---:|---:|---:|
+| fib | bytes / pretok | 152 / 63 | 256 / 100 | 1.68× / 1.59× |
+| vec_sum | bytes / pretok | 138 / 52 | 320 / 121 | 2.32× / 2.33× |
+| derive+effect¹ | bytes / pretok | 182 / 62 | 278 / 88 | 1.53× / 1.42× |
+
+¹ `bench/blood/derive.rf` vs `derive.blood`: same struct, JSON
+encode + CLI round-trip + effectful `main`. Both check clean and
+run (`{"host":"localhost","port":8080}`).
+
+Blood spends its tokens on explicitness that pays off elsewhere
+(`pub`, braces, full service paths like `std.sys.Stdio.write_out`,
+`needs {...} fails {...}` annotations). RIFT's canonical syntax is
+1.4–2.3× cheaper to emit and to read back per edit — the whole
+point of the token-minimal bet, and the reason `spec --compact`
+(8.2 KB) plus slice-scoped contexts can carry a whole edit loop.
+
+## Tier-2: static proof vs runtime trap (probed, verbatim)
+
+**RIFT** (`./rift check --prove`, python engine + z3):
+
+```text
+@verify(bv) fn neg(x: i64) -> i64: req x <= 0; ens res >= 0; ret 0 - x
+  → E230 ens unproven: res >= 0 counterexample={'x': -9223372036854775808}
+
+@verify(bv) fn dv(a: i64, b: i64) -> i64: req b != 0; ret a / b
+  → E230 signed division INT_MIN / -1 overflows counterexample={'a': -9223372036854775808, 'b': -1}
+
+@total(dec n) fn countdown(n: u64) -> u64: ... countdown(n + 1)
+  → E221 @total: recursive call must strictly decrease dec n … counterexample={'n': 1}
+@total(dec n) fn countdown(...) { countdown(n - 1) }  → proved
+```
+
+Honest limit found while probing: adding
+`req x != -9223372036854775807 - 1` does *not* discharge the
+negation overflow obligation in this build — it reports
+`E232 smt unknown/timeout: arithmetic '-' may overflow` and
+`unproved_fuzz_ok`. The refutations (the safety-critical direction)
+work; one strengthening direction is still weak.
+
+**Blood** (wasm checker + evaluator, same shapes):
+
+```text
+fn ident(x: i64) -> i64 ensures { r => r > 0 } { x }
+  → check ok=true;  ident(-5) at runtime: failed "ensures_violation"
+
+fn dv(a: i64, b: i64) -> i64 { a / b }
+  → check ok=true;  dv(10, 0): failed "division_by_zero"
+                    dv(INT64_MIN, -1): failed "integer_overflow"
+```
+
+Blood's contracts are runtime-checked (its refinement types cover
+things like bounded char types, but `ensures{...}` and division
+safety are traps, not proofs). RIFT's Tier-2 refutes INT64_MIN
+negation/division and non-termination *statically*, with
+counterexamples, before the program ever runs. This is the sharpest
+technical difference between the two languages today.
+
+## Agent surface (the compiler-as-harness bet)
+
+RIFT (verified in-tree): 25 CLI verbs incl. `slice`, `patch`,
+`mutate`, `equiv`, `sandbox`, `record`/`replay`, `spec`, `daemon`,
+`dev-mcp`; **10 dev-mcp tools** (`rift_slice`, `rift_patch`,
+`rift_tx`, `rift_map`, `rift_check`, `rift_test`, `rift_impact`,
+`rift_refactor`, `rift_mutate`, `rift_equiv`); transactional edits
+with rollback; `--blame` failure attribution; mutation testing;
+`@tool` MCP export of RIFT functions; `--fuel`/`--mem` sandboxing
+with `.rlog` deterministic replay; auto-fixable diagnostics.
+
+Blood v0.0.28 CLI (per `skills/blood/SKILL.md` verb table):
+`new`, `guide`, `show`, `load`, `check`, `lint [--fix]`, `rewrite`,
+`map`, `test` (with `--fuzz`/`--shrink-probes`/`--replay` — real
+kinship to RIFT's replay), `build`, `run`, `bench`, `profile`,
+`pkg`, `cache`, `toolchain`, `update`, `lsp`. It has structure
+browsing (`map`/`show`) and test replay, but **no** slice/patch/tx
+edit transactions, no blame attribution, no mutation operator, no
+`@tool`-style MCP export, no fuel/mem sandbox limits, no session
+`.rlog`. Its agent story is the bundled skill file + LSP; RIFT's is
+the compiler itself speaking NDJSON/tools. This is Blood's clearest
+gap *for the agent use-case specifically* — unsurprising, given
+Anomaly sells agents separately (OpenCode) rather than embedding
+the harness in the language.
+
+## Bootstrap & stability
 
 | | Blood v0.0.28 | RIFT 0.5.1 |
 |---|---|---|
-| Effects in signatures | `needs { std.sys.Stdio } fails { std.sys.IoError }`, resolved at compile time; `provide` swaps implementations in tests | `!IO` effect sets, service/handle typing |
-| Undeclared service | rejected at check (`service_wiring` + hint) | E201, with machine-applicable auto-fix |
-| Contracts | `requires`/`ensures` + refinement types; property tests shrink failures | `req`/`ens` with Tier-0 static proofs where provable, runtime traps otherwise |
-| Memory | compile-time ownership, no GC, no lifetime params (checker gaps admitted) | no heap objects escape analysis needed; unboxed `~[T]` native path |
+| From-source build | needs a **seed binary** (previous release tarball, SHA-pinned in `.github/release/seed.json`); no independent bootstrap | `cargo build --release` — but needs a Rust toolchain fetched from rustup hosts (egress-blocked *here*, fine on a normal machine) |
+| External deps | self-contained repo (batteries in-tree) | **zero crates.io dependencies** (path deps only across the 6 workspace crates); one optional system lib (`libsqlite3` for `std/db`, clean E903 stub if absent) |
+| Correctness evidence | 3.6M lines of own code, CI gates, admitted checker gaps | 239 Python differential/parity tests + 30 Rust tests green at merge; interpreter/native/WASI outputs asserted byte-equal |
+| Stability | pre-alpha, breaking changes per release, `blood rewrite` migrations | v0.4 Python frozen; Rust binary additive-only surfaces so far |
+
+## Next measurements (need a machine with both toolchains)
+
+```sh
+# native Blood vs RIFT --release (fills the compiled-tier cell)
+curl -fsSL https://blood-lang.org/install.sh | sh
+cargo build --release            # in a RIFT checkout
+blood run bench/blood/fib.blood  # LLVM -O3
+target/release/rift run bench/fib.rf   # Rust interp (the missing fib number)
+target/release/rift build --release bench/vec_sum.rf -o /tmp/vec_rel && /tmp/vec_rel
+
+# Track 3: LLM eval (bench/llm_eval.py)
+python3 bench/llm_eval.py --self-test        # 35/35 expected once the Rust binary exists
+export ANTHROPIC_API_KEY=...                  # or OPENAI_API_KEY
+python3 bench/llm_eval.py --live --provider anthropic --model <model> \
+    --track rift-devmcp,python,rust --tasks gen-sumlist --keep \
+    --out bench/llm_eval_results.json        # 1-task sanity first; --keep preserves raw turns/workdirs
+```
+
+(`--self-test` cannot run in this sandbox: it correctly refuses to
+start without `target/release/rift`. It passed 35/35 in a sandbox
+that had the binary. A `blood` llm_eval track would need native
+Blood — the wasm REPL lacks the file/tool semantics the other
+tracks exercise.)
 
 ## Verdict
 
-Blood is the closest thing to a sibling project RIFT has: same
-bet (typed effects, verification, agent-first tooling, native ==
+Blood is the closest thing to a sibling project RIFT has: same bet
+(typed effects, verification, agent-first tooling, native ==
 Wasm) placed by a much larger team with a self-hosting LLVM
-compiler. Its interpreter is fast; its native backend couldn't be
-tested from this sandbox (egress-blocked release asset — the one
-concrete friction point found). RIFT's verified strengths in this
-comparison: compiled native/WASI speed on vector code (unboxed
-path) and zero-dependency startup. If you install Blood natively
-(commands above), `blood run bench/blood/fib.blood` and
-`vec_sum.blood` close the one unmeasured cell in the table.
+compiler. Measured here: its interpreter is fast (and exposes a
+real optimisation opportunity in RIFT's Rust VM); its contracts
+trap at runtime where RIFT's Tier-2 refutes statically; it spends
+1.4–2.3× RIFT's tokens per equivalent program; and its toolchain
+has no agent edit-surface and no from-source bootstrap. RIFT's
+verified strengths in this comparison: compiled native/WASI speed
+on vector code (unboxed path), Tier-2 SMT proofs with
+counterexamples, token-minimal syntax, and the compiler-as-harness
+agent surface. The one cell neither side can fill from this
+sandbox — native Blood vs RIFT `--release` — needs a machine where
+both release artifacts are reachable; commands above.
