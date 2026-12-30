@@ -7,7 +7,9 @@ Usage:
 
 Methodology (same for every backend):
   - wall-clock time of the whole process (compile excluded; binaries built once)
-  - interpreter: `./rift run bench/fib.rf` (process start + parse + check + lower + run)
+  - interpreters: Python (`./rift run`, the launcher) and Rust
+    (`target/release/rift run`, when built) — always labelled per row,
+    never mixed (process start + parse + check + lower + run)
   - native:      gcc-built binary from `rift build`
   - release:     `rift build --release` (-O3, no fuel/depth metering)
   - wasi:        Node WASI preview1 host (includes Node process start)
@@ -104,7 +106,12 @@ def main():
         native_ms, out_n = time_runs([native], reps)
         rel_ms, out_r = time_runs([native_rel], reps)
         rows = [
-            ("interpreter (`rift run`)", interp_ms, out),
+            ("interpreter (Python `rift run`)", interp_ms, out),
+        ]
+        if have_rust:
+            rust_interp_ms, out_rust = time_runs([rust_bin, "run", FIB], reps)
+            rows.append(("interpreter (Rust `rift run`)", rust_interp_ms, out_rust))
+        rows += [
             ("native (RIR -> C -> gcc -O2)", native_ms, out_n),
             ("native release (`rift build --release`, -O3, no metering)", rel_ms, out_r),
         ]
@@ -124,6 +131,9 @@ def main():
               "| backend | time (ms) | output |", "|---|---:|---|"]
         for name, ms, o in rows:
             md.append(f"| {name} | {ms:.1f} | `{o}` |")
+        if not have_rust:
+            md += ["Rust-backend rows omitted: no `target/release/rift` in this",
+                   "checkout (build with `cargo build --release`).", ""]
         md += ["",
                f"Overflow program traps identically on the interpreter: `{trap}`",
                "(cross-backend tests assert the native/WASI trap lines match byte-for-byte).", ""]
@@ -170,13 +180,16 @@ def main():
             md.append("")
             md.extend(workload)
             rows = []
-            ims, o = time_runs([rust_bin, "run", srcf], 3)
-            rows.append(("interpreter (Rust `rift run`)", ims, o))
-            nms, o = time_runs([nat], 5)
-            rows.append(("native (RIR -> C -> gcc -O2)", nms, o))
-            rms, o = time_runs([rel], 5)
-            rows.append(("native release (`rift build --release`, -O3)", rms, o))
-            wp = wsm + ".wasm" if _has_zig() else None
+            pims, o = time_runs([os.path.join(ROOT, "rift"), "run", srcf], 3)
+            rows.append(("interpreter (Python `rift run`)", pims, o))
+            if have_rust:
+                ims, o = time_runs([rust_bin, "run", srcf], 3)
+                rows.append(("interpreter (Rust `rift run`)", ims, o))
+                nms, o = time_runs([nat], 5)
+                rows.append(("native (RIR -> C -> gcc -O2)", nms, o))
+                rms, o = time_runs([rel], 5)
+                rows.append(("native release (`rift build --release`, -O3)", rms, o))
+            wp = wsm + ".wasm" if _has_zig() and os.path.exists(wsm + ".wasm") else None
             if wp:
                 wms, o = time_runs(
                     ["node", "--experimental-wasi-unstable-preview1", RUNNER, wp], 3)
@@ -187,7 +200,7 @@ def main():
                 md.append(f"| {name} | {ms:.1f} | `{o}` |")
             md.append("")
 
-        if not quick and have_rust:
+        if not quick:
             vec_section(
                 "## Data-loop benchmark (v0.5.1): `bench/vec_sum.rf`",
                 ["Workload: build a 1,000,000-element `[i64]` (`i % 1000`) in `main`,",

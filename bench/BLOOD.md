@@ -82,6 +82,16 @@ work in 1,637 ms. **The Rust VM has a real profiling opportunity**
 the same cost the unboxed cgen path eliminated natively). Rust-interp
 fib was never recorded; measure it with `target/release/rift run
 bench/fib.rf` wherever the binary can be built (see Bootstrap).
+Update: this PR lands the first VM fixes — dense `Vec<Option<Value>>`
+register file (was `RefCell<HashMap<i64, Value>>` per operand), dense
+`Vec<Option<i64>>` alloc sizes, and a per-frame block cache (was
+re-cloning the target block's whole instruction list on every loop
+backedge). `Value` itself stays a ~40-byte enum (its `Int(i128)`
+payload is load-bearing for u64-range parity; Rc-boxing `Str`/`Bytes`
+is the follow-up if clone cost shows up in the profile). The Rust
+changes are parse-checked (tree-sitter) but **not yet cargo-verified**
+— no Rust toolchain is reachable from this sandbox; `cargo test
+--release` + the vec interp row are the acceptance test.
 
 ## Speed results (corrected)
 
@@ -171,12 +181,22 @@ point of the token-minimal bet, and the reason `spec --compact`
 @total(dec n) fn countdown(...) { countdown(n - 1) }  → proved
 ```
 
-Honest limit found while probing: adding
-`req x != -9223372036854775807 - 1` does *not* discharge the
-negation overflow obligation in this build — it reports
-`E232 smt unknown/timeout: arithmetic '-' may overflow` and
-`unproved_fuzz_ok`. The refutations (the safety-critical direction)
-work; one strengthening direction is still weak.
+~~Honest limit found while probing:~~ adding
+`req x != -9223372036854775807 - 1` used to report
+`E232 smt unknown/timeout` (`unproved_fuzz_ok`) instead of proving.
+Root cause (found via `--emit-smt`): the signed bv overflow goal
+compared a 64-bit `extract` against a 128-bit `sign_extend` —
+ill-sorted SMT-LIB that parse-fails, and the harness maps parse
+failure to `unknown`. *Every* signed bv `+`/`-`/`*` overflow
+obligation was silently E232. Fixed in this PR (prove.py +
+prove.rs): signed add/sub now use native 64-bit sign predicates,
+unsigned add uses `(bvuge (bvadd a b) a)`, signed `*` compares
+full 128-bit products. `neg` with the INT64_MIN exclusion now
+reports **proved**; without it, both the ens and the overflow
+obligation refute with counterexample `x = -9223372036854775808`
+(verified: the interpreter traps E152 on exactly that input).
+Residual limit: hard signed-mul overflow queries can still hit
+the 2 s timeout → E232 (inherent to 128-bit BV multiplication).
 
 **Blood** (wasm checker + evaluator, same shapes):
 
