@@ -17,7 +17,9 @@ the Python reference (`src/rift/`):
 - `riftd` — daemon socket server + `dev-mcp` (incl. `rift_tx`)
 
 Zero external crates: BLAKE2b-128 and JSON are implemented in-tree,
-byte-identical to the Python oracle. Build with
+byte-identical to the Python oracle. (Crate-by-crate layout,
+build/test commands, and parity working rules:
+[`crates/port.md`](crates/port.md).) Build with
 `./scripts/build-rift.sh` (pinned Rust 1.88.0 via
 `scripts/install-rust.sh`); the result is a static glibc binary
 (~6 MB, cold start ~2 ms).
