@@ -99,13 +99,21 @@ enum Pending {
 struct ExecFrame {
     fn_rc: Rc<RirFn>,
     sym: String,
-    regs: Rc<RefCell<HashMap<i64, Value>>>,
+    // Dense register file: RIR temp ids are >= 0 and assigned densely
+    // (fresh_val starts at 0), so an indexed Vec<Option<Value>> replaces
+    // the hashed map — the hot loop pays a bounds check, not SipHash +
+    // RefCell<HashMap> per operand. Unset slots read as Value::None,
+    // matching the old get(...).unwrap_or(Value::None).
+    regs: Rc<RefCell<Vec<Option<Value>>>>,
     slots: Rc<RefCell<Vec<(Value, Value)>>>,
     bid: i64,
     ip: usize,
     cur: Option<(i64, Rc<RirBlock>)>,
+    // Per-frame cache of cloned blocks by id: without it every loop
+    // backedge re-cloned the target block's whole instruction list.
+    blk_cache: Vec<(i64, Rc<RirBlock>)>,
     stop_bids: Vec<i64>,
-    sizes: HashMap<i64, i64>,
+    sizes: Vec<Option<i64>>,
     freed: Vec<i64>,
     owe: i64,
     pending: Option<Pending>,
@@ -445,11 +453,12 @@ impl<'a> Machine<'a> {
         Ok(Frame::Exec(Box::new(ExecFrame {
             fn_rc: fn_rc.clone(),
             sym,
-            regs: Rc::new(RefCell::new(HashMap::new())),
+            regs: Rc::new(RefCell::new(Vec::new())),
             slots: Rc::new(RefCell::new(slots)),
             bid: fn_rc.entry,
             ip: 0,
             cur: None,
+            blk_cache: Vec::new(),
             stop_bids: Vec::new(),
             sizes: sizes_map(fn_rc),
             freed: Vec::new(),
@@ -570,12 +579,23 @@ impl<'a> Machine<'a> {
     }
 }
 
-fn sizes_map(fn_rc: &RirFn) -> HashMap<i64, i64> {
-    fn_rc
-        .val_sizes
-        .iter()
-        .filter_map(|(k, v)| k.parse::<i64>().ok().map(|id| (id, *v)))
-        .collect()
+fn sizes_map(fn_rc: &RirFn) -> Vec<Option<i64>> {
+    // Dense by temp id (ids come from fresh_val: 0, 1, 2, ...), so a
+    // Vec indexed by id replaces the per-frame HashMap. None slots
+    // preserve the old "no entry" behaviour at the drop site.
+    let mut out: Vec<Option<i64>> = Vec::new();
+    for (k, v) in &fn_rc.val_sizes {
+        if let Ok(id) = k.parse::<i64>() {
+            if id >= 0 {
+                let idx = id as usize;
+                if idx >= out.len() {
+                    out.resize(idx + 1, None);
+                }
+                out[idx] = Some(*v);
+            }
+        }
+    }
+    out
 }
 
 // ------------------------------------------------------------------ driver
@@ -828,11 +848,12 @@ fn poll_step(m: &mut Machine, p: &mut PollFrame, children: &mut Vec<Frame>) -> T
         let frame = Frame::Exec(Box::new(ExecFrame {
             fn_rc: pfn.clone(),
             sym: pfn.symbol.clone(),
-            regs: Rc::new(RefCell::new(HashMap::new())),
+            regs: Rc::new(RefCell::new(Vec::new())),
             slots: slots_rc,
             bid: pfn.entry,
             ip: 0,
             cur: None,
+            blk_cache: Vec::new(),
             stop_bids: Vec::new(),
             sizes: sizes_map(&pfn),
             freed: Vec::new(),
@@ -1085,7 +1106,14 @@ fn sched_desc(inst: &Json) -> String {
 
 impl ExecFrame {
     fn reg(&self, id: i64) -> Value {
-        self.regs.borrow().get(&id).cloned().unwrap_or(Value::None)
+        if id < 0 {
+            return Value::None;
+        }
+        self.regs
+            .borrow()
+            .get(id as usize)
+            .and_then(|slot| slot.clone())
+            .unwrap_or(Value::None)
     }
 
     fn opt_reg(&self, inst: &Json, key: &str) -> Value {
@@ -1096,7 +1124,18 @@ impl ExecFrame {
     }
 
     fn set_reg(&self, id: i64, v: Value) {
-        self.regs.borrow_mut().insert(id, v);
+        if id < 0 {
+            // RIR temp ids are >= 0 (fresh_val starts at 0); a negative
+            // id only ever existed as a HashMap artifact. Drop the
+            // write; reg() reads it back as None, as before.
+            return;
+        }
+        let mut regs = self.regs.borrow_mut();
+        let idx = id as usize;
+        if idx >= regs.len() {
+            regs.resize_with(idx + 1, || None);
+        }
+        regs[idx] = Some(v);
     }
 
     fn slot_get(&self, name: &str) -> Value {
@@ -1195,17 +1234,25 @@ fn exec_step(m: &mut Machine, e: &mut ExecFrame, children: &mut Vec<Frame>) -> T
         }
         let need_load = !matches!(&e.cur, Some((bid, _)) if *bid == e.bid);
         if need_load {
-            match e.fn_rc.block(e.bid) {
-                Some(b) => {
-                    let rc = Rc::new(b.clone());
-                    e.cur = Some((e.bid, rc));
-                }
-                None => {
-                    return Err(RiftTrap::new(
-                        "E199",
-                        format!("missing block {}", e.bid),
-                        &e.sym.clone(),
-                    ))
+            // Blocks are immutable once lowered; cache the Rc per block
+            // id so loop backedges don't re-clone the block's whole
+            // instruction list on every iteration.
+            if let Some((_, rc)) = e.blk_cache.iter().find(|(bid, _)| *bid == e.bid) {
+                e.cur = Some((e.bid, rc.clone()));
+            } else {
+                match e.fn_rc.block(e.bid) {
+                    Some(b) => {
+                        let rc = Rc::new(b.clone());
+                        e.blk_cache.push((e.bid, rc.clone()));
+                        e.cur = Some((e.bid, rc));
+                    }
+                    None => {
+                        return Err(RiftTrap::new(
+                            "E199",
+                            format!("missing block {}", e.bid),
+                            &e.sym.clone(),
+                        ))
+                    }
                 }
             }
         }
@@ -1330,10 +1377,13 @@ fn exec_inst(
         "drop" => {
             if let Some(Json::Int(v)) = inst.get("val") {
                 let v = *v as i64;
-                if let Some(sz) = e.sizes.get(&v) {
+                if let Some(sz) = usize::try_from(v)
+                    .ok()
+                    .and_then(|i| e.sizes.get(i).copied())
+                    .flatten()
+                {
                     if !e.freed.contains(&v) {
                         e.freed.push(v);
-                        let sz = *sz;
                         m.ctx.free_mem(sz as i128);
                     }
                 }
@@ -1905,6 +1955,7 @@ fn make_sched_par(m: &Machine, e: &ExecFrame, inst: &Json) -> Frame {
             bid: *entry,
             ip: 0,
             cur: None,
+            blk_cache: Vec::new(),
             stop_bids: vec![stop],
             sizes: sizes_map(&e.fn_rc),
             freed: Vec::new(),
