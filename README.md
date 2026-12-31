@@ -45,18 +45,18 @@ Full language definition: [SPEC.md](SPEC.md). Compiler design: [ARCHITECTURE.md]
 
 ## Agent-loop receipts — speed · size · RAM
 
-The edit→check→test→verify cycle, measured end-to-end over 25 sanity-verified cycles (protocol + raw JSON: [bench/AGENT_LOOP.md](bench/AGENT_LOOP.md)):
+The edit→check→test→verify cycle, measured end-to-end on one CI runner in one run, sanity-verified (protocol + raw JSON: [bench/AGENT_LOOP.md](bench/AGENT_LOOP.md)):
 
 | Lane | one cycle | 100 cycles |
 |---|---|---|
-| RIFT warm (daemon-amortized) / binary+daemon direct | **8.2 ms / 6–9 ms** | **~0.9 s** |
-| Blood wasm check-only | 214 ms | ~23 s |
+| **RIFT binary + auto-daemon** | **10.9 ms** (2 checks + 2 test runs) | **~1.1 s** |
+| Blood wasm check-only (same run) | 226 ms (checks only) | ~23 s |
 
-Check alone: 0.9 ms warm vs ~107 ms warm-incremental. RAM: 24 MB warm peak (Python engine) vs 517 MiB Blood wasm post-load; 171 MB vs 661 MiB at a 50k-line check. Footprint: 1.58 MB toolchain source tree (hello binary 21,624 bytes) vs 39.8 MB wasm package / 150 MB native tarball. Every number labelled measured/documented/pending in the receipts — including the lanes where we're slower (cold batch check at scale). This loop is the product: agents get sub-10ms iteration with machine-checked correctness on every edit.
+Check alone: 1.9 ms daemon vs 387 ms Blood warm (~200×). RAM (same run): Blood wasm 524 MiB after load → 941 MiB after benches; RIFT daemon RSS not yet sampled in the CI lane (historical Python-engine peaks: 24 MB warm, 171 MB at a 50k-line check — labelled in the receipts). Footprint: 6.6 MB static binary (hello native binary 21,624 bytes) vs 39.8 MB wasm package / 150 MB native tarball. Every number labelled by lane and host in the receipts — including the lane where we're slower (fib interpreter-vs-VM, warm). This loop is the product: agents get ~10 ms iteration with machine-checked correctness on every edit.
 
 ## Features
 
-- **Agent-native editing** — canonical `rift fmt` (idempotent, maximises KV-cache reuse), content-addressed caching (comment-only edits are free), `rift map`/`rift slice`/`rift patch` by symbol with stale-edit guards, atomic multi-symbol transactions (`rift_tx`: verify the whole program in memory, write all files or none), spec locking (`--lock-spec` refuses edits that weaken locked contracts, E092), and a warm auto-daemon behind `rift check` (~1 ms round-trips). NDJSON diagnostics carry exact byte spans, did-you-mean candidates, and safe fixes (`check --fix`, dev-mcp `auto_fix`).
+- **Agent-native editing** — canonical `rift fmt` (idempotent, maximises KV-cache reuse), content-addressed caching (comment-only edits are free), `rift map`/`rift slice`/`rift patch` by symbol with stale-edit guards, atomic multi-symbol transactions (`rift_tx`: verify the whole program in memory, write all files or none), spec locking (`--lock-spec` refuses edits that weaken locked contracts, E092), and a warm auto-daemon behind `rift check` (~2 ms round-trips). NDJSON diagnostics carry exact byte spans, did-you-mean candidates, and safe fixes (`check --fix`, dev-mcp `auto_fix`).
 - **Tiered verification** — Tier-0: HM-lite inference, interval/length lattice, effects (`!IO`, `!FS`, `!Unsafe`, …), `@secret` taint, `own`/`~T` ownership, lock-order (`E150`) and `par`-disjointness (`E151`) proofs at zero solver cost. Tier-1: `prop` fuzzing with delta-shrinking, bounded `verify` exploration of `par` interleavings with shrunk schedules + `race.rlog` replay. Tier-2 (opt-in): SMT via `@verify` (QF_LIA lengths/slices), `@verify(bv)` (exact 64-bit overflow), `@total(dec x)` termination + panic-freedom, and `@equiv(ref)` value-equivalence to a reference fn — with compositional callee summaries and a fuzz fallback when the solver answers `unknown` (`E232`, never a silent pass). Failures return counterexamples (`E221`/`E230`).
 - **Contracts, effects, memory** — `req`/`ens`/`old()` enforced on every backend including threaded workers; explicit effect tags on every signature, with typed error channels (`!Err(T)` pins a `Result[_, T]` payload, E202); Perceus ARC by default, linear `own T`, second-class `~T` views — no lifetime annotations anywhere.
 - **Expressive core** — payload match patterns (`Ok(v)`, `Err(e)`, `Some(x)`; E110 exhaustiveness, E111 pattern/type fit), first-class functions (`fn(T...) -> R` annotations, named fns as values, callable fn-typed struct fields), `Map`/`Set` with hashable-key checking (E188), qualified enum variants (`Color.Red`), and dialect tolerance: Python-accented RIFT (`def`/`True`/`None`-style slips) loads and canonicalizes with warnings instead of hard errors.
@@ -207,7 +207,7 @@ rift slice fib main.rf           # minimal self-contained context for one symbol
 rift impact fib main.rf          # callers + affected tests for a symbol
 rift tools --format=openai main.rf   # @tool fns as OpenAI tools (also: anthropic, jsonschema, mcp)
 rift dev-mcp .                   # serve rift_map/slice/patch/check/test/mutate over MCP stdio
-rift daemon /tmp/rift.sock .     # same tools, warm socket (~1ms/call)
+rift daemon /tmp/rift.sock .     # same tools, warm socket (~2ms/call)
 ```
 
 Export your own RIFT functions as tools for any agent SDK:
@@ -242,7 +242,7 @@ pick by how your harness talks:
 |---|---|---|
 | **CLI + `--agent`** | any language, subprocess per call | cold ~2 ms (static binary) / ~80 ms (Python) |
 | **`rift dev-mcp`** (MCP stdio) | your harness speaks MCP | one persistent process |
-| **`rift daemon`** (unix socket) | custom harness, lowest latency | ~1 ms/call, warm |
+| **`rift daemon`** (unix socket) | custom harness, lowest latency | ~2 ms/call, warm |
 | **`rift mcp` / `rift tools`** | expose *your* RIFT fns as tools | per-program server or schema export |
 
 `check` bridges the first two for you: the first `rift check` against

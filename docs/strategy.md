@@ -34,16 +34,16 @@ guaranteed. And unlike a tuning win, these compound.
 
 | Lane | RIFT | Blood | Multiple | Honest label |
 |---|---|---|---|---|
-| Warm check latency | 3.0 ms cold @1 file; <1 ms daemon round-trip; curve: 302 ms @10k, 1841 ms @50k cold (Python) | ~420 ms warm floor at *every* size (wasm); ~200 ms one-line incremental (README claim) | **~140× small/incremental**; ~2× cold @10k | full curves + receipts in `bench/LATENCY.md`; vs `cargo check` on a medium crate: 1000×+ |
-| Agent edit→check→test cycle | 8.2 ms warm full cycle (check 0.9 ms + tests ~3 ms); 24 MB peak RSS | 214 ms check-only cycle (~107 ms/check incremental); 517 MiB post-load RSS | **26× vs check-only; ~85× vs check+eval** | `bench/AGENT_LOOP.md` receipts (25 sanity-verified cycles) |
-| Map lookup — default stdlib container (interp) | host-dict op | ~24 µs (interpreted Blood on persistent heap) | **~240–480×** | host-backed vs interpreted; pure-language container row is a placeholder pending Phase 2; Blood *native* Map compiles fine |
-| Sort 200k (interp) | Rust std sort | exceeds VM step budget (did not finish) | **unbounded** | add same-session lane (roadmap #2) |
+| Warm check latency | 1.9 ms daemon warm; cold fresh-process 85 ms @10k lines, 472 ms @50k (Rust binary) | ~387 ms warm floor at *every* size (wasm); whole-file @10k 963 ms, @50k 4011 ms warm | **~200× warm small-file; ~11× cold @10k; ~8.5× @50k** | same-runner CI run 53004906863; full table `bench/LATENCY.md` §1 |
+| Agent edit→check→test cycle | 10.86 ms full cycle incl. 2 test runs (median ×15, sanity-verified); daemon RSS not sampled same-runner | 225.53 ms check-only cycle (no tests run); 524 MiB post-load RSS → 941 MiB after benches | **~21× vs check-only, RIFT doing more work** | `bench/AGENT_LOOP.md` (CI run 53004906863) |
+| Map 20k insert + 20k lookup (interp, checksum-verified both sides) | 41 ms (wall incl. startup) | 2219.39 ms warm (stdlib Map = interpreted Blood) | **~54×** | same-runner CI lane; sandbox micro-probe: Blood ~24 µs/lookup (different host — receipts only) |
+| Sort 200k (interp) | n/a — lane not yet run same-session | exceeds VM step budget (sandbox session) | — | roadmap: publish same-session row |
 | Mutation testing / blame / tx | built in (`mutate`, `blame`, `tx`, `slice`, `patch`) | no equivalent surface | **uncontested** | Blood/Rust/C++ don't offer the lane at all |
 | Deterministic replay + fuel | seeded, fuel-bounded execution | partial (SimClock exists) | qualitative | RIFT: every run replayable/budgeted by default |
 | Output binary size (hello, native) | 21,624 bytes (measured) | unmeasured (native binary unreachable) | — | output vs output only |
-| Toolchain footprint | 1.58 MB Python `src/` + 280 B launcher (measured) | 149,681,457-byte release tarball (measured) | **~95×** | toolchain vs toolchain, never crossed |
-| fib (native vs Blood VM) | 6.2 ms | 1816 ms | ~290× | **unfair lane** (native vs interpreter) — don't headline it |
-| mandelbrot 250² (native vs Blood VM) | 0.24 s user | 2.27 s | ~9× | honesty anchor: not every lane is 100× |
+| Toolchain footprint | 6,647,280 B static binary (or 1.58 MB Python `src/` + 280 B launcher) | 149,681,457-byte release tarball (measured) | **~23× (binary) / ~95× (Python src)** | toolchain vs toolchain, never crossed |
+| fib (native vs Blood VM) | 6.2 ms | 1816 ms (sandbox session) | ~290× | **unfair lane** (native vs interpreter) — don't headline it |
+| mandelbrot 250² (native vs Blood VM) | 0.24 s user | 2.27 s (sandbox session) | ~9× | honesty anchor: not every lane is 100× |
 
 The pattern: **wherever the competitors pay per-operation taxes —
 whole-program rechecking, interpreted containers, per-mutation heap

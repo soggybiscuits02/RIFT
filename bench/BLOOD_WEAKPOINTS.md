@@ -32,11 +32,15 @@ latency, and startup are where it bleeds:
    language defaults to checked (`@overflow(wrap)` is the opt-in
    escape). No proof-based elision anywhere in the interpreter.
 4. **Check/rebuild latency is Blood's soft underbelly.** Warm wasm
-   check: ~410 ms (in-process). Their README touts ~0.2 s to check a
-   one-line change in their own tree. RIFT: 5.2 ms internal check
-   (measured this session), <1 ms daemon round-trip. That is a
-   40–400× win on the loop agents actually live in.
-5. **Startup and size.** Wasm load 1.19 s / 344 MiB; native tarball
+   check: 387 ms repeated-check median (same-runner CI run
+   53004906863; sandbox probes read ~410 ms). Their README touts
+   ~0.2 s to check a one-line change in their own tree (unverified
+   here). RIFT: 1.9 ms daemon warm median measured same-runner;
+   cold fresh-process 85 ms @10k lines / 472 ms @50k (Rust binary).
+   That is a ~200× warm win on the loop agents actually live in
+   ([`LATENCY.md`](LATENCY.md) §1).
+5. **Startup and size.** Wasm load 789 ms / 524 MiB RSS (same-runner
+   CI run 53004906863; sandbox read 1.19 s / 344 MiB); native tarball
    ~150 MB with a clang-23 hunt (`compiler/emit/cc.blood`). Their own
    CLI-suite notes admit sub-5 ms lanes are spawn-dominated — startup
    cost *is* the benchmark there, and RIFT's hello binary is 21.6 KB.
@@ -93,7 +97,7 @@ reps). RIFT Python-interp probes run the same workloads through
 | `str` clone+push (amortized) | ~3.2 µs | — | — |
 | `Map` lookup (u64→u64, 20k entries) | **~24 µs** | host dict | — |
 | sort 200k (`sort_by_key`, closure) | **> step budget** | — | — |
-| mandelbrot 250² inner iter | ~1.4 µs (2.27 s total) | — | **0.24 s user (~9×)** |
+| mandelbrot 250² inner iter | ~1.4 µs (2.27 s total) | — | **0.24 s user (~9×, sandbox session)** |
 | recursion depth | **host-capped < 10k** | explicit frame stack | native stack |
 
 Committed cross-checks (`bench/RESULTS.md`): Blood VM fib 1815.9 ms
@@ -214,7 +218,7 @@ screenshot set: fib, mandelbrot, vec/loop kernels, sort, hashmap.
 | hashmap | VM ~24 µs/lookup | host dict | **win (interp)** |
 | sort 200k | VM > budget | Rust std sort | **win (interp)**, add lane |
 | loop/arith (interp) | VM 0.50/0.74 µs | Python 6.9/8.2 µs; Rust TBD | lose until Phase 2 |
-| check latency | 410 ms warm / ~200 ms incr. | 5.2 ms / <1 ms daemon | **win 40–400×** |
+| check latency | 387 ms warm (CI same-runner) / ~200 ms incr. (README claim, unverified) | 1.9 ms daemon warm; 85 ms @10k cold | **win ~200× warm** |
 | hello build+size | unknown; 150 MB dist | 0.39 s incl. Python; 21.6 KB | **win on size/startup** |
 | CLI micro-tools | spawn-dominated lanes | 21.6 KB binary | winnable lanes |
 | 1BRC / jsonbench | planned (not yet run!) | nothing yet | open lane — first mover wins the screenshot |

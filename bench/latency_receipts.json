@@ -1,139 +1,204 @@
 {
-  "generated": "2026-12-29",
-  "host": {
-    "cpu": "Intel(R) Xeon(R) Processor @ 2.60GHz",
-    "python": "3.11.2",
-    "node": "v22.22.3",
-    "gcc": "Debian 12.2.0"
-  },
-  "rift_cold_check_cli_internal_ms": {
-    "method": "./rift check --agent <file>, fresh process each run; the JSON 'ms' field is the internal load+check timer (excludes interpreter startup); cache hits=0 in all runs",
-    "fib.rf (11 lines)": [
-      3.0,
-      2.9,
-      3.0
-    ],
-    "big10k.rf (10004 lines)": [
-      323.0,
-      293.6,
-      301.9
-    ],
-    "big50k.rf (50003 lines)": [
-      1840.7,
-      1821.4,
-      2013.4
-    ]
-  },
-  "rift_warm_inprocess_ms": {
-    "method": "in-process rift.cli._load_or_report, 5 repeats after a warmup call (loader-cache warm); shown for method transparency, CLI rows above are the headline cold numbers",
-    "fib.rf (11 lines)": [
-      0.6,
-      0.5,
-      0.5,
-      0.4,
-      0.5
-    ],
-    "big10k.rf (10004 lines)": [
-      289.1,
-      375.7,
-      410.6,
-      359.0,
-      425.8
-    ],
-    "big50k.rf (50003 lines)": [
-      2342.3,
-      3491.9,
-      2545.3,
-      2607.0,
-      2672.8
-    ]
-  },
-  "blood_warm_check_wasm_ms": {
-    "method": "@sigmasd/blood-wasm v0.0.28 blood.check({\"src/main.blood\": src}), warm in-process (best case for Blood; cold would add the 1015 ms load below)",
-    "fib.blood (small)": [
-      397,
-      420,
-      420,
-      490,
-      1383
-    ],
-    "big3k.blood (3001 lines)": [
-      331,
-      396
-    ],
-    "big10k.blood (10001 lines)": [
-      677
-    ],
-    "big50k.blood (66669 lines)": [
-      4715,
-      3114
-    ]
-  },
-  "blood_wasm_load": {
-    "ms": 1015,
-    "memory_MiB": 344
-  },
-  "sizes_bytes": {
-    "rift_hello_native_binary": 21624,
-    "rift_python_src_tree": 1582238,
-    "rift_launcher_script": 280,
-    "blood_release_tarball_v0.0.28": 149681457
-  },
-  "reproduction": [
-    "python3 bench/gen_latency_corpus.py /tmp/latcorpus",
-    "./rift check --agent bench/fib.rf",
-    "./rift check --agent /tmp/latcorpus/big10k.rf",
-    "./rift check --agent /tmp/latcorpus/big50k.rf",
-    "cd bench/blood && npm install && node /tmp/bloodtest-style latency script using blood-wasm/direct: await blood.check({\"src/main.blood\": src}) per file"
+ "generated": "2026-12-29",
+ "host": {
+  "cpu": "Intel(R) Xeon(R) Processor @ 2.60GHz",
+  "python": "3.11.2",
+  "node": "v22.22.3",
+  "gcc": "Debian 12.2.0"
+ },
+ "rift_cold_check_cli_internal_ms": {
+  "method": "./rift check --agent <file>, fresh process each run; the JSON 'ms' field is the internal load+check timer (excludes interpreter startup); cache hits=0 in all runs",
+  "fib.rf (11 lines)": [
+   3.0,
+   2.9,
+   3.0
   ],
-  "phase2a_decoded_vm": {
-    "landed": "2026-12-29",
-    "what": "DecodedInst/DecodedFn decode-once fast lanes in crates/rift-interp/src/machine.rs (int/float binop lanes mirror Machine::binop traps; decoded terminators; Slow fallback to JSON exec_inst; disabled under sched/trace)",
-    "measurement": "Compiles + cargo test --release green in CI (rust job) since 2026-12-29. Interp bench numbers harvested from rust-job annotations (bench/fib.rf, bench/vec_sum.rf via `rift run` on ubuntu-latest, single run incl. startup); local cargo bench before/after deltas still PENDING.",
-    "ci_bench_annotations": {
-      "method": "rust CI job ::notice:: lines (ubuntu-latest, single run incl. startup, rc=0)",
-      "runs": [
-        {
-          "run_id": "52968840320",
-          "fib_rf_wall_ms": 2565,
-          "vec_sum_rf_wall_ms": 1843
-        },
-        {
-          "run_id": "52981420567",
-          "fib_rf_wall_ms": 1897,
-          "vec_sum_rf_wall_ms": 1393,
-          "map_bench_rf_wall_ms": 58242,
-          "map_bench_note": "pre-fix quadratic Dict"
-        },
-        {
-          "run_id": "52982992881",
-          "fib_rf_wall_ms": 1483,
-          "vec_sum_rf_wall_ms": 1012,
-          "map_int_rf_wall_ms": 11133,
-          "str_loop_rf_wall_ms": 115
-        },
-        {
-          "run_id": "52983427496",
-          "fib_rf_wall_ms": 1826,
-          "vec_sum_rf_wall_ms": 1176,
-          "map_bench_rf_wall_ms": 191,
-          "map_int_rf_wall_ms": 133
-        }
-      ],
-      "comparisons": {
-        "fib_python_interp_ms": 10184.4,
-        "fib_blood_vm_ms": 1816,
-        "vec_python_interp_ms": 14122.9,
-        "vec_blood_vm_ms": 1699,
-        "map_bench_python_interp_ms": 2222,
-        "map_bench_out": "9999900000"
-      },
-      "dict_fix": "MAPBENCH exposed quadratic Dict (58.2s): linear py_eq scan per op, then scan-to-confirm-absence on inserts. Fixed with verified hash index (DictData): 58.2s -> 24.8s -> 191ms (str keys), int-key 11.1s -> 133ms.",
-      "reading": "Decoded VM + indexed Dict: fib ~parity with Blood VM (calls still Slow-path), vec parity-to-ahead, Map pure-language now ~10x Python interp. Local cargo bench before/after deltas still pending (Phase 2a parent tree does not compile without HEAD's fixes, so CI before/after within Rust is not directly measurable)."
+  "big10k.rf (10004 lines)": [
+   323.0,
+   293.6,
+   301.9
+  ],
+  "big50k.rf (50003 lines)": [
+   1840.7,
+   1821.4,
+   2013.4
+  ]
+ },
+ "rift_warm_inprocess_ms": {
+  "method": "in-process rift.cli._load_or_report, 5 repeats after a warmup call (loader-cache warm); shown for method transparency, CLI rows above are the headline cold numbers",
+  "fib.rf (11 lines)": [
+   0.6,
+   0.5,
+   0.5,
+   0.4,
+   0.5
+  ],
+  "big10k.rf (10004 lines)": [
+   289.1,
+   375.7,
+   410.6,
+   359.0,
+   425.8
+  ],
+  "big50k.rf (50003 lines)": [
+   2342.3,
+   3491.9,
+   2545.3,
+   2607.0,
+   2672.8
+  ]
+ },
+ "blood_warm_check_wasm_ms": {
+  "method": "@sigmasd/blood-wasm v0.0.28 blood.check({\"src/main.blood\": src}), warm in-process (best case for Blood; cold would add the 1015 ms load below)",
+  "fib.blood (small)": [
+   397,
+   420,
+   420,
+   490,
+   1383
+  ],
+  "big3k.blood (3001 lines)": [
+   331,
+   396
+  ],
+  "big10k.blood (10001 lines)": [
+   677
+  ],
+  "big50k.blood (66669 lines)": [
+   4715,
+   3114
+  ]
+ },
+ "blood_wasm_load": {
+  "ms": 1015,
+  "memory_MiB": 344
+ },
+ "sizes_bytes": {
+  "rift_hello_native_binary": 21624,
+  "rift_python_src_tree": 1582238,
+  "rift_launcher_script": 280,
+  "blood_release_tarball_v0.0.28": 149681457
+ },
+ "reproduction": [
+  "python3 bench/gen_latency_corpus.py /tmp/latcorpus",
+  "./rift check --agent bench/fib.rf",
+  "./rift check --agent /tmp/latcorpus/big10k.rf",
+  "./rift check --agent /tmp/latcorpus/big50k.rf",
+  "cd bench/blood && npm install && node /tmp/bloodtest-style latency script using blood-wasm/direct: await blood.check({\"src/main.blood\": src}) per file"
+ ],
+ "phase2a_decoded_vm": {
+  "landed": "2026-12-29",
+  "what": "DecodedInst/DecodedFn decode-once fast lanes in crates/rift-interp/src/machine.rs (int/float binop lanes mirror Machine::binop traps; decoded terminators; Slow fallback to JSON exec_inst; disabled under sched/trace)",
+  "measurement": "Compiles + cargo test --release green in CI (rust job) since 2026-12-29. Interp bench numbers harvested from rust-job annotations (bench/fib.rf, bench/vec_sum.rf via `rift run` on ubuntu-latest, single run incl. startup); local cargo bench before/after deltas still PENDING.",
+  "ci_bench_annotations": {
+   "method": "rust CI job ::notice:: lines (ubuntu-latest, single run incl. startup, rc=0)",
+   "runs": [
+    {
+     "run_id": "52968840320",
+     "fib_rf_wall_ms": 2565,
+     "vec_sum_rf_wall_ms": 1843
     },
-    "binary": {
-      "bytes_ci_release": 6647280,
-      "version": "rift 0.5.1"
+    {
+     "run_id": "52981420567",
+     "fib_rf_wall_ms": 1897,
+     "vec_sum_rf_wall_ms": 1393,
+     "map_bench_rf_wall_ms": 58242,
+     "map_bench_note": "pre-fix quadratic Dict"
+    },
+    {
+     "run_id": "52982992881",
+     "fib_rf_wall_ms": 1483,
+     "vec_sum_rf_wall_ms": 1012,
+     "map_int_rf_wall_ms": 11133,
+     "str_loop_rf_wall_ms": 115
+    },
+    {
+     "run_id": "52983427496",
+     "fib_rf_wall_ms": 1826,
+     "vec_sum_rf_wall_ms": 1176,
+     "map_bench_rf_wall_ms": 191,
+     "map_int_rf_wall_ms": 133
     }
+   ],
+   "comparisons": {
+    "fib_python_interp_ms": 10184.4,
+    "fib_blood_vm_ms": 1816,
+    "vec_python_interp_ms": 14122.9,
+    "vec_blood_vm_ms": 1699,
+    "map_bench_python_interp_ms": 2222,
+    "map_bench_out": "9999900000"
+   },
+   "dict_fix": "MAPBENCH exposed quadratic Dict (58.2s): linear py_eq scan per op, then scan-to-confirm-absence on inserts. Fixed with verified hash index (DictData): 58.2s -> 24.8s -> 191ms (str keys), int-key 11.1s -> 133ms.",
+   "reading": "Decoded VM + indexed Dict: fib ~parity with Blood VM (calls still Slow-path), vec parity-to-ahead, Map pure-language now ~10x Python interp. Local cargo bench before/after deltas still pending (Phase 2a parent tree does not compile without HEAD's fixes, so CI before/after within Rust is not directly measurable)."
+  },
+  "binary": {
+   "bytes_ci_release": 6647280,
+   "version": "rift 0.5.1"
   }
+ },
+ "same_runner_ci": {
+  "run_id": 53004906863,
+  "run_url": "https://github.com/soggybiscuits02/RIFT/actions/runs/53004906863",
+  "commit": "11c986d",
+  "date": "2026-12-31",
+  "host_cpu": "AMD EPYC 7763 64-Core Processor",
+  "jobs": {
+   "test": "success",
+   "rust": "success",
+   "windows-build": "success"
+  },
+  "note": "Canonical same-runner dataset: every RIFT and Blood number in bench/LATENCY.md / bench/AGENT_LOOP.md headline tables comes from this one run on this one host. RIFT workload rows are single-run wall times incl. process startup; Blood rows are warm medians (load excluded) \u2014 asymmetry favours Blood. Blood = @sigmasd/blood-wasm@0.0.28 interpreted in Node; the native blood binary was not measurable (sandbox egress blocks the release download), so native lanes are n/a.",
+  "annotations": {
+   "BLOODCMP": {
+    "blood_compare": {
+     "load_ms": 789,
+     "rss_mib_load": 524,
+     "check_same_median_ms": 386.58,
+     "cycle_median_ms": 225.53,
+     "rss_mib_after_checks": 571,
+     "fib_ms": 2475.54,
+     "fib_out_ok": true,
+     "vec_ms": 2286.7,
+     "vec_out_ok": true,
+     "map_ms": 2219.39,
+     "map_out": "199990000",
+     "map_out_ok": true,
+     "big10k_lines": 10002,
+     "big10k_check_ms": 962.64,
+     "big50k_lines": 50002,
+     "big50k_check_ms": 4010.8,
+     "rss_mib_after": 941,
+     "sanity_ok": true
+    }
+   },
+   "DAEMONJSON": {
+    "cycles": 15,
+    "median_check_ms": 1.9,
+    "median_test_ms": 3.52,
+    "median_cycle_ms": 10.86,
+    "phases_median_ms": {
+     "check_broken": 1.9,
+     "test_broken": 3.43,
+     "check_fixed": 1.89,
+     "test_fixed": 3.58
+    },
+    "sanity_ok": true
+   },
+   "COLDCHECK big10k.rf": "lines=10004 rc=0 median_ms=85 runs_ms=92 84 85",
+   "COLDCHECK big50k.rf": "lines=50003 rc=0 median_ms=472 runs_ms=512 472 469",
+   "BENCH bench/fib.rf": "rc=0 wall_ms=2816",
+   "BENCH bench/vec_sum.rf": "rc=0 wall_ms=1790",
+   "MAPBENCH (100k str-key)": "rc=0 wall_ms=291 out=9999900000",
+   "DIAG bench/map20k.rf": "rc=0 wall_ms=41 out=199990000",
+   "DIAG bench/map_int.rf": "rc=0 wall_ms=206 out=9999900000",
+   "DIAG bench/str_loop.rf": "rc=0 wall_ms=230 out=1088890",
+   "BINBYTES": 6647280,
+   "VERSION": "rift 0.5.1"
+  },
+  "prior_same_runner_run": {
+   "run_id": 53004192368,
+   "host_cpu": "INTEL(R) XEON(R) PLATINUM 8573C",
+   "note": "First same-runner run (before COLDCHECK lane existed): DAEMONJSON check 1.40 / cycle 8.62; BLOODCMP check 328.91 / cycle 187.92 / fib 1759.71 / vec 1689.01 / map20k 1769.37; RIFT fib 2057 / vec 1304 / map20k 31ms. Same ordering as the canonical run (Blood fib ahead warm; RIFT ahead elsewhere) \u2014 recorded for variance honesty."
+  }
+ }
 }
