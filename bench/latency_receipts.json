@@ -91,19 +91,49 @@
     "what": "DecodedInst/DecodedFn decode-once fast lanes in crates/rift-interp/src/machine.rs (int/float binop lanes mirror Machine::binop traps; decoded terminators; Slow fallback to JSON exec_inst; disabled under sched/trace)",
     "measurement": "Compiles + cargo test --release green in CI (rust job) since 2026-12-29. Interp bench numbers harvested from rust-job annotations (bench/fib.rf, bench/vec_sum.rf via `rift run` on ubuntu-latest, single run incl. startup); local cargo bench before/after deltas still PENDING.",
     "ci_bench_annotations": {
-      "method": "rust CI job ::notice:: BENCH lines (ubuntu-latest, single run incl. process startup, rc=0)",
-      "run_id": "52968840320",
-      "fib_rf_wall_ms": 2565,
-      "vec_sum_rf_wall_ms": 1843,
+      "method": "rust CI job ::notice:: lines (ubuntu-latest, single run incl. startup, rc=0)",
+      "runs": [
+        {
+          "run_id": "52968840320",
+          "fib_rf_wall_ms": 2565,
+          "vec_sum_rf_wall_ms": 1843
+        },
+        {
+          "run_id": "52981420567",
+          "fib_rf_wall_ms": 1897,
+          "vec_sum_rf_wall_ms": 1393,
+          "map_bench_rf_wall_ms": 58242,
+          "map_bench_note": "pre-fix quadratic Dict"
+        },
+        {
+          "run_id": "52982992881",
+          "fib_rf_wall_ms": 1483,
+          "vec_sum_rf_wall_ms": 1012,
+          "map_int_rf_wall_ms": 11133,
+          "str_loop_rf_wall_ms": 115
+        },
+        {
+          "run_id": "52983427496",
+          "fib_rf_wall_ms": 1826,
+          "vec_sum_rf_wall_ms": 1176,
+          "map_bench_rf_wall_ms": 191,
+          "map_int_rf_wall_ms": 133
+        }
+      ],
       "comparisons": {
         "fib_python_interp_ms": 10184.4,
-        "fib_speedup_vs_python_interp_x": 3.97,
         "fib_blood_vm_ms": 1816,
         "vec_python_interp_ms": 14122.9,
-        "vec_speedup_vs_python_interp_x": 7.66,
-        "vec_blood_vm_ms": 1699
+        "vec_blood_vm_ms": 1699,
+        "map_bench_python_interp_ms": 2222,
+        "map_bench_out": "9999900000"
       },
-      "reading": "Decoded VM is ~4-8x the Python interpreter and roughly at Blood VM level: vec ~parity (1.09x behind), fib ~1.4x behind (calls still on JSON Slow path). Local cargo bench before/after deltas still pending."
+      "dict_fix": "MAPBENCH exposed quadratic Dict (58.2s): linear py_eq scan per op, then scan-to-confirm-absence on inserts. Fixed with verified hash index (DictData): 58.2s -> 24.8s -> 191ms (str keys), int-key 11.1s -> 133ms.",
+      "reading": "Decoded VM + indexed Dict: fib ~parity with Blood VM (calls still Slow-path), vec parity-to-ahead, Map pure-language now ~10x Python interp. Local cargo bench before/after deltas still pending (Phase 2a parent tree does not compile without HEAD's fixes, so CI before/after within Rust is not directly measurable)."
+    },
+    "binary": {
+      "bytes_ci_release": 6647280,
+      "version": "rift 0.5.1"
     }
   }
 }

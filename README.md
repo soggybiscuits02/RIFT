@@ -49,7 +49,7 @@ The edit→check→test→verify cycle, measured end-to-end over 25 sanity-verif
 
 | Lane | one cycle | 100 cycles |
 |---|---|---|
-| RIFT warm (daemon-amortized) | **8.2 ms** | **~0.9 s** |
+| RIFT warm (daemon-amortized) / binary+daemon direct | **8.2 ms / 6–9 ms** | **~0.9 s** |
 | Blood wasm check-only | 214 ms | ~23 s |
 
 Check alone: 0.9 ms warm vs ~107 ms warm-incremental. RAM: 24 MB warm peak (Python engine) vs 517 MiB Blood wasm post-load; 171 MB vs 661 MiB at a 50k-line check. Footprint: 1.58 MB toolchain source tree (hello binary 21,624 bytes) vs 39.8 MB wasm package / 150 MB native tarball. Every number labelled measured/documented/pending in the receipts — including the lanes where we're slower (cold batch check at scale). This loop is the product: agents get sub-10ms iteration with machine-checked correctness on every edit.

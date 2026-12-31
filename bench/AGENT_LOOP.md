@@ -17,6 +17,7 @@ run tests (must fail) → write fixed variant → check → run tests
 | Lane | check | test run | full cycle | 100 cycles |
 |---|---|---|---|---|
 | **RIFT warm** (in-process = daemon-amortized lane) | 0.9 ms | 2.8–3.4 ms | **8.2 ms** | **~0.9 s** |
+| **RIFT binary+daemon** (direct, `bench/daemon_bench.py` on CI, 3 runs) | 1.2–1.5 ms | 1.9–3.2 ms | **6.2–9.4 ms** | **~0.6–0.9 s** |
 | RIFT CLI subprocess (Python startup per call — punitive) | ~77 ms | ~80 ms | 314 ms | ~32 s |
 | Blood wasm check-only (2 checks/cycle, incremental store) | ~107 ms | — | 214 ms | ~23 s |
 | Blood wasm evaluate test-call (per-call session floor) | — | 485 ms | — | — |

@@ -415,5 +415,30 @@
     "rift_launcher": 280,
     "blood_wasm_npm_package": 39815926,
     "blood_release_tarball_v0.0.28": 149681457
+  },
+  "rift_binary_daemon_direct": {
+    "method": "bench/daemon_bench.py on CI rust job (fresh binary CLI process per phase, check auto-daemonizes; 15 sanity-verified cycles/run)",
+    "runs": [
+      {
+        "run_id": "52981420567",
+        "median_cycle_ms": 9.25,
+        "median_check_ms": 1.52,
+        "median_test_ms": 3.08
+      },
+      {
+        "run_id": "52982402359",
+        "median_cycle_ms": 9.4,
+        "median_check_ms": 1.53,
+        "median_test_ms": 3.15
+      },
+      {
+        "run_id": "52983427496",
+        "median_cycle_ms": 6.21,
+        "median_check_ms": 1.23,
+        "median_test_ms": 1.85
+      }
+    ],
+    "reading": "Direct binary+daemon cycle corroborates the Python in-process warm lane (8.2ms): real agent lane is ~6-9ms/cycle end-to-end including process spawn.",
+    "blood_native": "still unmeasured: release asset download TLS-blocked from sandbox (curl rc=35 via objects.githubusercontent.com)"
   }
 }

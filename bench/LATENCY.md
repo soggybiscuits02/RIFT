@@ -82,11 +82,11 @@ labelled native/Rust.
 | arith iter (`i*i`) | ~0.74 µs | ~8.2 µs (Python interp) | lose until Phase 2 |
 | fib 30×fib(22) | 1816 ms | native 6.2 ms (committed) | native-vs-VM — context row, not a headline |
 | vec_sum 1M | 1699 ms | native unboxed 3.9 ms (committed) | same context caveat |
-| fib 30×fib(22) interp-vs-VM | 1816 ms (Blood VM) | 2565 ms (Rust interp Phase 2a, CI runner incl. startup) | **~1.4× behind** — calls still take the JSON Slow path; Python interp was 10,184 ms (~4× improvement) |
-| vec_sum 1M interp-vs-VM | 1699 ms (Blood VM) | 1843 ms (Rust interp Phase 2a, CI runner incl. startup) | **~parity (1.09× behind)**; Python interp was 14,123 ms (~7.7× improvement) |
+| fib 30×fib(22) interp-vs-VM | 1816 ms (Blood VM) | 1483–2565 ms across 4 CI runs (Rust interp Phase 2a, incl. startup) | **~parity** (latest 1826 ms) — calls still take the JSON Slow path; Python interp was 10,184 ms (~4–7× improvement) |
+| vec_sum 1M interp-vs-VM | 1699 ms (Blood VM) | 1012–1843 ms across 4 CI runs (Rust interp Phase 2a, incl. startup) | **parity-to-ahead** (latest 1176 ms); Python interp was 14,123 ms (~8–14× improvement) |
 | mandelbrot 250² | 2270 ms (float slow path) | native 0.24 s user | **~9× — the honesty anchor** |
 | Map lookup (default stdlib container) | ~24 µs (interpreted Blood on persistent heap) | host-dict op | **host-backed vs interpreted** — split row per review |
-| Map lookup (pure-language container) | decoded VM ops landed (Phase 2a, `DecodedInst`); fib/vec interp measured in CI (rows above) | — | map-specific row still pending local bench |
+| Map lookup (pure-language container) | 191 ms via Rust interp (`bench/map_bench.rf`: 100k insert + 100k lookup, CI runner incl. startup; Python interp 2,222 ms) | Blood stdlib Map ~24 µs/lookup interpreted (~5310 ms measured lane) | **measured** — exposed+fixed a quadratic Dict (58.2 s → 191 ms via verified hash index); pure-language row no longer placeholder |
 | sort 200k closure-key | exceeds step budget | Rust std sort lane TBD | publish same-session row next |
 | recursion depth | host-capped <10k | explicit frame stack | qualitative |
 
