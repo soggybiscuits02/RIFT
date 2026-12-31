@@ -15,10 +15,30 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
+      - uses: dtolnay/rust-toolchain@stable
       - name: Install gcc (native backend) and ziglang (WASI backend)
         run: |
           sudo apt-get update -y && sudo apt-get install -y gcc
           pip install ziglang
+      # Build the Rust binary so the cross-backend tests that need
+      # target/release/rift actually run instead of silently skipping
+      # (tests/test_backends.py skipUnless on RUST_BIN), and so
+      # bench.py --quick includes the Rust rows. Non-fatal here: the
+      # dedicated `rust` job is the hard compile gate; this step's
+      # failure is annotated (check-run annotations) for diagnosis.
+      - name: Build Rust binary (cross-backend tests + bench rows)
+        id: rustbuild
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          export CARGO_TERM_COLOR=never
+          cargo build --release 2>&1 | tee build.log
+      - name: Annotate Rust build errors
+        if: steps.rustbuild.outcome == 'failure'
+        run: |
+          grep -E "^error(\[|:)" -A 1 build.log 2>/dev/null | head -50 | grep -v "^--$" | while IFS= read -r line; do
+            printf '%s\n' "$line" | sed 's/%/%25/g' | sed 's/^/::error::/'
+          done || true
       - name: Unit tests (incl. cross-backend interp/native/WASI consistency)
         run: python -m unittest discover -s tests -v
       - name: Examples check/run/test
@@ -37,19 +57,91 @@ jobs:
           diff /tmp/hello_wasi.out <(./rift run examples/hello.rf)
       - name: Benchmarks
         run: python bench/bench.py --quick
+  rust:
+    # Hard gate: the Rust workspace must compile and pass its unit
+    # tests on Linux. (Until 2026-12-29 this job did not exist: the
+    # only cargo build in CI was windows-build, which masked a
+    # cross-platform compile error in crates/rift-interp/src/
+    # mutate.rs for months of pushes.) Failures are mirrored into
+    # check-run annotations (::error:: lines) so the first compiler
+    # errors are readable without downloading job logs.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build release binary
+        run: |
+          set -o pipefail
+          export CARGO_TERM_COLOR=never
+          cargo build --release 2>&1 | tee build.log
+      - name: Annotate build errors
+        if: failure()
+        run: |
+          grep -E "^error(\[|:)" -A 1 build.log 2>/dev/null | head -50 | grep -v "^--$" | while IFS= read -r line; do
+            printf '%s\n' "$line" | sed 's/%/%25/g' | sed 's/^/::error::/'
+          done || true
+      - name: Cargo test (release)
+        run: |
+          set -o pipefail
+          export CARGO_TERM_COLOR=never
+          cargo test --release 2>&1 | tee test.log
+      - name: Annotate test errors
+        if: failure()
+        run: |
+          grep -E "^(error(\[|:)|test .* FAILED|thread .* panicked|failures:$)" -A 1 test.log 2>/dev/null | head -50 | grep -v "^--$" | while IFS= read -r line; do
+            printf '%s\n' "$line" | sed 's/%/%25/g' | sed 's/^/::error::/'
+          done || true
+      - name: Smoke check + run
+        shell: bash
+        run: |
+          set +e
+          ./target/release/rift check examples/hello.rf > smoke-check.log 2>&1; c1=$?
+          ./target/release/rift run examples/hello.rf > smoke-run.log 2>&1; c2=$?
+          if [ $c1 -ne 0 ]; then
+            echo "::error::smoke check exited $c1"
+            head -20 smoke-check.log | sed 's/%/%25/g' | while IFS= read -r l; do echo "::error::$l"; done
+          fi
+          if [ $c2 -ne 0 ]; then
+            echo "::error::smoke run exited $c2"
+            head -20 smoke-run.log | sed 's/%/%25/g' | while IFS= read -r l; do echo "::error::$l"; done
+          fi
+          exit $(( (c1 != 0) || (c2 != 0) ))
   windows-build:
     # First real Windows compile of the Rust workspace. The AF_UNIX
     # auto-daemon is stubbed off-unix (in-process check fallback);
     # stdio dev-mcp is unaffected. Guards the cfg(unix) gating in
-    # crates/ against regressions.
+    # crates/ against regressions. Build/smoke failures are mirrored
+    # into check-run annotations so compiler errors are readable
+    # without downloading job logs.
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - name: Build release binary
-        run: cargo build --release
+        shell: bash
+        run: |
+          set -o pipefail
+          export CARGO_TERM_COLOR=never
+          cargo build --release 2>&1 | tee build.log
+      - name: Annotate build errors
+        if: failure()
+        shell: bash
+        run: |
+          grep -E "^error(\[|:)" -A 1 build.log 2>/dev/null | head -50 | grep -v "^--$" | while IFS= read -r line; do
+            printf '%s\n' "$line" | sed 's/%/%25/g' | sed 's/^/::error::/'
+          done || true
       - name: Smoke check + run (in-process; no AF_UNIX daemon on Windows)
         shell: bash
         run: |
-          ./target/release/rift.exe check examples/hello.rf
-          ./target/release/rift.exe run examples/hello.rf
+          set +e
+          ./target/release/rift.exe check examples/hello.rf > smoke-check.log 2>&1; c1=$?
+          ./target/release/rift.exe run examples/hello.rf > smoke-run.log 2>&1; c2=$?
+          if [ $c1 -ne 0 ]; then
+            echo "::error::smoke check exited $c1"
+            head -20 smoke-check.log | sed 's/%/%25/g' | while IFS= read -r l; do echo "::error::$l"; done
+          fi
+          if [ $c2 -ne 0 ]; then
+            echo "::error::smoke run exited $c2"
+            head -20 smoke-run.log | sed 's/%/%25/g' | while IFS= read -r l; do echo "::error::$l"; done
+          fi
+          exit $(( (c1 != 0) || (c2 != 0) ))

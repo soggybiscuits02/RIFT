@@ -617,7 +617,10 @@ pub fn run_mutation(target: &str, symbol: Option<&str>, max_mutants: i64) -> Res
         .iter()
         .any(|(_, decl, _)| !decl.reqs.is_empty() || !decl.enss.is_empty());
     if test_count == 0 && !has_contracts {
-        fields.push(js("warning", js("zero_tests_covering_symbol")));
+        fields.push(js(
+            "warning",
+            Json::Str("zero_tests_covering_symbol".to_string()),
+        ));
     }
     Ok(Json::Object(fields))
 }
