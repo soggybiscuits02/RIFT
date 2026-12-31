@@ -1,0 +1,7 @@
+fn main() !IO:
+  mut s: i64 = 0
+  mut i: i64 = 0
+  while i < 200000:
+    s = s + str(i).len()
+    i = i + 1
+  print(s)
