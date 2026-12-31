@@ -324,3 +324,13 @@ counterexamples, token-minimal syntax, and the compiler-as-harness
 agent surface. The one cell neither side can fill from this
 sandbox — native Blood vs RIFT `--release` — needs a machine where
 both release artifacts are reachable; commands above.
+
+## Compiler weak-point audit
+
+See [`BLOOD_WEAKPOINTS.md`](BLOOD_WEAKPOINTS.md) for the source-level
+audit of Blood's compiler (persistent billed VM heap, interpreted
+stdlib containers, float slow-path replay, unconditional checked
+arithmetic, evaluate budgets/depth caps, check-latency and
+startup/size costs), same-session op-cost measurements, and the
+lane-by-lane exploitation roadmap (Phase 2 decode-once, native-map
+and sort lanes, proof-elided checks, latency table).
