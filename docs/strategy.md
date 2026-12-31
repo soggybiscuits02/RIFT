@@ -56,15 +56,22 @@ other side; they can only be matched by re-architecting.
 Features are copyable in 1–2 years. These five things are not, and
 each one *widens* the gap as adoption grows:
 
-### 1. Latency scales with change-size, not codebase-size
-Blood/Rust check cost grows with program size (incremental stores
-soften it; the 200 ms floor remains). RIFT's daemon + content-
-addressed caches charge per *edit*. A 200-line change in a 3.6M-line
-tree costs Blood ~200 ms and RIFT ~milliseconds — and that ratio
-grows every year the codebase grows. To match it, a competitor must
-re-architect around a persistent daemon check server. Nobody's
-roadmap does this, because their batch-checker assumptions are baked
-into a decade of tooling.
+### 1. The floor is the moat: warm-check fixed cost
+Measured (`bench/LATENCY.md`): Blood's warm check has a ~400 ms
+*floor at every size* (420 ms for an 11-line file, 677 ms at 10k
+lines), while RIFT's floor is 3.0 ms cold / <1 ms daemon. Both
+checkers' marginal per-line costs are comparable (~37 µs/line RIFT
+Python cold vs ~47 µs/line Blood warm wasm) — the difference is the
+fixed cost you pay on *every* edit, and the agent loop is thousands
+of small edits. Blood's own claimed one-line incremental check on
+their tree is ~200 ms; RIFT's daemon answers in <1 ms. To match
+that floor, a competitor must re-architect around a persistent
+daemon check server. Nobody's roadmap does this, because their
+batch-checker assumptions are baked into a decade of tooling. (An
+earlier draft of this section claimed RIFT latency was "flat" vs
+competitors "climbing" — measurement disproved it: RIFT *cold* check
+scales linearly like everyone. The floor-vs-floor framing above is
+the measured, defensible version.)
 
 ### 2. The proof corpus doesn't port
 Every `@verify` proof, every `req` that elides a bounds/overflow

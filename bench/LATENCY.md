@@ -84,7 +84,7 @@ labelled native/Rust.
 | vec_sum 1M | 1699 ms | native unboxed 3.9 ms (committed) | same context caveat |
 | mandelbrot 250² | 2270 ms (float slow path) | native 0.24 s user | **~9× — the honesty anchor** |
 | Map lookup (default stdlib container) | ~24 µs (interpreted Blood on persistent heap) | host-dict op | **host-backed vs interpreted** — split row per review |
-| Map lookup (pure-language container) | — | — | **placeholder** — pending Phase 2 decode-once |
+| Map lookup (pure-language container) | decoded VM ops landed (Phase 2a, `DecodedInst`) | — | **placeholder row** — measurement pending local `cargo bench` |
 | sort 200k closure-key | exceeds step budget | Rust std sort lane TBD | publish same-session row next |
 | recursion depth | host-capped <10k | explicit frame stack | qualitative |
 
