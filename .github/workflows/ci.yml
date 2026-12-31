@@ -16,10 +16,10 @@ jobs:
         with:
           node-version: "22"
       - uses: dtolnay/rust-toolchain@stable
-      - name: Install gcc (native backend) and ziglang (WASI backend)
+      - name: Install gcc (native backend), ziglang (WASI backend), z3-solver (Tier-2 parity: both engines must see the same solver availability)
         run: |
           sudo apt-get update -y && sudo apt-get install -y gcc
-          pip install ziglang
+          pip install ziglang z3-solver
       # Build the Rust binary so the cross-backend tests that need
       # target/release/rift actually run instead of silently skipping
       # (tests/test_backends.py skipUnless on RUST_BIN), and so

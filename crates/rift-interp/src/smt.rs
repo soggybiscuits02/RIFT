@@ -590,13 +590,13 @@ fn locate_libz3_inner() -> Option<String> {
             }
         }
     }
-    for cand in ["libz3.so", "/usr/lib/x86_64-linux-gnu/libz3.so", "/usr/local/lib/libz3.so"] {
-        let c = CString::new(cand).ok()?;
-        let h = unsafe { dlopen(c.as_ptr(), RTLD_NOW) };
-        if !h.is_null() {
-            return Some(cand.to_string());
-        }
-    }
+    // No system-libz3 fallback: availability must mirror the
+    // Python reference exactly (solver binary, or the z3 Python
+    // package's bundled lib found above). Probing a system
+    // libz3.so made the Rust engine prove queries the Python
+    // engine reports solver-missing on the same machine
+    // (observed on GitHub ubuntu runners, which ship libz3.so),
+    // breaking byte-identical agent JSON between engines.
     None
 }
 
