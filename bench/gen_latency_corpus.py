@@ -41,6 +41,7 @@ def main() -> None:
         ("big50k.rf", rift_source(16667)),   # ~50k LOC RIFT
         ("big3k.blood", blood_source(750)),  # ~3k LOC Blood
         ("big10k.blood", blood_source(2500)),  # ~10k LOC Blood
+        ("big50k.blood", blood_source(12500)),  # ~50k LOC Blood (parity with big50k.rf)
     ]
     for name, src in specs:
         path = os.path.join(outdir, name)

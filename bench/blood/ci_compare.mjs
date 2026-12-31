@@ -7,7 +7,7 @@
 // measured on the SAME runner in the SAME run (fair same-host rows).
 //   cd bench/blood && npm install && node ci_compare.mjs
 import { load } from "@sigmasd/blood-wasm/direct";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 
 const here = new URL(".", import.meta.url);
 const src = (name) => readFileSync(new URL(name, here), "utf8");
@@ -124,6 +124,31 @@ try {
   }
 } catch (e) {
   out.map_error = String(e).slice(0, 160);
+}
+
+// --- whole-file checks on generated big corpora (warm wasm; corpora
+//     written by bench/gen_latency_corpus.py into $LATCORPUS or
+//     /tmp/latcorpus — CI generates them before this step). Paired
+//     same-runner with the RIFT binary's COLDCHECK notices.
+for (const [key, file] of [["big10k", "big10k.blood"], ["big50k", "big50k.blood"]]) {
+  try {
+    const p = `${process.env.LATCORPUS || "/tmp/latcorpus"}/${file}`;
+    if (!existsSync(p)) { out[`${key}_check_error`] = "corpus missing"; continue; }
+    const bigSrc = readFileSync(p, "utf8");
+    out[`${key}_lines`] = bigSrc.split("\n").length;
+    const times = [];
+    let bad = null;
+    for (let i = 0; i < 3; i++) {
+      const t = performance.now();
+      const rep = await blood.check({ "src/main.blood": bigSrc });
+      times.push(performance.now() - t);
+      if (!rep.ok) { bad = String(rep.text).split("\n")[0].slice(0, 140); break; }
+    }
+    if (bad) out[`${key}_check_error`] = bad;
+    else out[`${key}_check_ms`] = rnd(median(times));
+  } catch (e) {
+    out[`${key}_check_error`] = String(e).slice(0, 140);
+  }
 }
 
 out.rss_mib_after = mib();

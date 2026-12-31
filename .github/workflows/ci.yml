@@ -155,6 +155,22 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
+      - name: Cold check big corpora (annotations)
+        continue-on-error: true
+        shell: bash
+        run: |
+          python3 bench/gen_latency_corpus.py /tmp/latcorpus
+          for f in big10k big50k; do
+            times=""
+            for i in 1 2 3; do
+              s=$(date +%s%N)
+              RIFT_NO_DAEMON=1 ./target/release/rift check /tmp/latcorpus/$f.rf > /dev/null 2>&1; rc=$?
+              e=$(date +%s%N)
+              times="$times $(( (e - s) / 1000000 ))"
+            done
+            med=$(printf "%s\n" $times | sort -n | sed -n 2p)
+            echo "::notice::COLDCHECK $f.rf lines=$(wc -l < /tmp/latcorpus/$f.rf) rc=$rc median_ms=$med runs_ms=$times"
+          done
       - name: Blood wasm same-runner comparison (annotations)
         continue-on-error: true
         shell: bash
