@@ -253,9 +253,24 @@ fn solve_query_binary(binary: &str, text: &str, timeout_ms: i64) -> (String, Opt
 
 // ------------------------------------------------------------ libz3 FFI branch
 
+#[cfg(unix)]
 extern "C" {
     fn dlopen(filename: *const c_char, flag: i32) -> *mut c_void;
     fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+}
+
+/// Non-unix: the MSVC CRT has no dlopen/dlsym (link.exe LNK2019).
+/// Null-handle stubs make the libz3 FFI branch degrade to
+/// "unknown" exactly as a missing library does; the solver-binary
+/// subprocess branch in solve_query is unaffected.
+#[cfg(not(unix))]
+unsafe fn dlopen(_filename: *const c_char, _flag: i32) -> *mut c_void {
+    std::ptr::null_mut()
+}
+
+#[cfg(not(unix))]
+unsafe fn dlsym(_handle: *mut c_void, _symbol: *const c_char) -> *mut c_void {
+    std::ptr::null_mut()
 }
 
 type Z3Config = *mut c_void;
