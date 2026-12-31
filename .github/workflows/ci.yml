@@ -115,6 +115,16 @@ jobs:
             head -20 smoke-run.log | sed 's/%/%25/g' | while IFS= read -r l; do echo "::error::$l"; done
           fi
           exit $(( (c1 != 0) || (c2 != 0) ))
+      - name: Interp bench numbers (annotations)
+        continue-on-error: true
+        shell: bash
+        run: |
+          for f in bench/fib.rf bench/vec_sum.rf; do
+            s=$(date +%s%N)
+            ./target/release/rift run "$f" > /dev/null 2>&1; rc=$?
+            e=$(date +%s%N)
+            echo "::notice::BENCH $f rc=$rc wall_ms=$(( (e - s) / 1000000 ))"
+          done
   windows-build:
     # First real Windows compile of the Rust workspace. The AF_UNIX
     # auto-daemon is stubbed off-unix (in-process check fallback);
