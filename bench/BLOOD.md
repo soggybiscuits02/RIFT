@@ -334,3 +334,13 @@ arithmetic, evaluate budgets/depth caps, check-latency and
 startup/size costs), same-session op-cost measurements, and the
 lane-by-lane exploitation roadmap (Phase 2 decode-once, native-map
 and sort lanes, proof-elided checks, latency table).
+
+## Latency receipts
+
+[`LATENCY.md`](LATENCY.md) (+ [`latency_receipts.json`](latency_receipts.json)):
+same-session check-latency curves at 1 file / 10k / 50k LOC (RIFT cold
+fresh-process vs Blood warm wasm — Blood's ~400 ms warm floor at every
+size vs RIFT's 3.0 ms small-file floor), the documented incremental
+lane, split output-binary vs toolchain-footprint sizes, and split
+host-backed vs pure-language (Phase 2 placeholder) container rows.
+Corpora regenerate via `bench/gen_latency_corpus.py`.

@@ -34,12 +34,13 @@ guaranteed. And unlike a tuning win, these compound.
 
 | Lane | RIFT | Blood | Multiple | Honest label |
 |---|---|---|---|---|
-| Warm check latency | 5.2 ms internal; <1 ms daemon round-trip | ~410 ms warm (wasm); ~200 ms one-line incremental (README claim) | **40–400×** | vs `cargo check` on a medium crate: 1000×+ (seconds) |
-| Map lookup (interp) | host-dict op | ~24 µs (interpreted stdlib on persistent heap) | **~240–480×** | interp lane only; Blood *native* Map compiles fine |
+| Warm check latency | 3.0 ms cold @1 file; <1 ms daemon round-trip; curve: 302 ms @10k, 1841 ms @50k cold (Python) | ~420 ms warm floor at *every* size (wasm); ~200 ms one-line incremental (README claim) | **~140× small/incremental**; ~2× cold @10k | full curves + receipts in `bench/LATENCY.md`; vs `cargo check` on a medium crate: 1000×+ |
+| Map lookup — default stdlib container (interp) | host-dict op | ~24 µs (interpreted Blood on persistent heap) | **~240–480×** | host-backed vs interpreted; pure-language container row is a placeholder pending Phase 2; Blood *native* Map compiles fine |
 | Sort 200k (interp) | Rust std sort | exceeds VM step budget (did not finish) | **unbounded** | add same-session lane (roadmap #2) |
 | Mutation testing / blame / tx | built in (`mutate`, `blame`, `tx`, `slice`, `patch`) | no equivalent surface | **uncontested** | Blood/Rust/C++ don't offer the lane at all |
 | Deterministic replay + fuel | seeded, fuel-bounded execution | partial (SimClock exists) | qualitative | RIFT: every run replayable/budgeted by default |
-| Hello binary size | 21.6 KB (measured) | ~150 MB native distribution | **~7000×** (distribution) | distribution ≠ binary; label honestly |
+| Output binary size (hello, native) | 21,624 bytes (measured) | unmeasured (native binary unreachable) | — | output vs output only |
+| Toolchain footprint | 1.58 MB Python `src/` + 280 B launcher (measured) | 149,681,457-byte release tarball (measured) | **~95×** | toolchain vs toolchain, never crossed |
 | fib (native vs Blood VM) | 6.2 ms | 1816 ms | ~290× | **unfair lane** (native vs interpreter) — don't headline it |
 | mandelbrot 250² (native vs Blood VM) | 0.24 s user | 2.27 s | ~9× | honesty anchor: not every lane is 100× |
 
