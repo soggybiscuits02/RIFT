@@ -2128,7 +2128,7 @@ fn exec_step(m: &mut Machine, e: &mut ExecFrame, children: &mut Vec<Frame>) -> T
             };
             match exec_inst(m, e, inst_ref, &op, children)? {
                 InstFlow::Next => {
-                    if op != "parbegin" && m.sched_active() && SCHED_OPS.contains(op) {
+                    if op != "parbegin" && m.sched_active() && SCHED_OPS.contains(&op) {
                         return Ok(FrameStep::Yield(YieldEv::Sched(sched_desc(inst_ref))));
                     }
                     continue;
