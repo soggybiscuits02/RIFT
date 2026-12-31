@@ -2068,7 +2068,7 @@ fn exec_step(m: &mut Machine, e: &mut ExecFrame, children: &mut Vec<Frame>) -> T
                 Some(rc) => {
                     e.cur = Some((e.bid, rc));
                     e.cur_dec = match &e.dec {
-                        Some(d) => d.block(e.bid),
+                        Some(d) => d.block(e.bid).map(|b| (e.bid, b)),
                         None => None,
                     };
                 }
