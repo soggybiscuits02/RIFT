@@ -1,0 +1,12 @@
+fn main() !IO:
+  mut m: Map[str, i64] = {}
+  mut i: i64 = 0
+  while i < 100000:
+    m[str(i)] = i * 2
+    i = i + 1
+  mut s: i64 = 0
+  mut j: i64 = 0
+  while j < 100000:
+    s = s + m[str(j)]
+    j = j + 1
+  print(s)

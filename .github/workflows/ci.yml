@@ -125,6 +125,27 @@ jobs:
             e=$(date +%s%N)
             echo "::notice::BENCH $f rc=$rc wall_ms=$(( (e - s) / 1000000 ))"
           done
+          s=$(date +%s%N)
+          out=$(./target/release/rift run bench/map_bench.rf 2>&1); rc=$?
+          e=$(date +%s%N)
+          echo "::notice::MAPBENCH rc=$rc wall_ms=$(( (e - s) / 1000000 )) out=$out"
+          echo "::notice::BINBYTES $(stat -c%s ./target/release/rift)"
+          echo "::notice::VERSION $(./target/release/rift --version)"
+      - name: Daemon cycle bench (numbers as annotations)
+        id: daemonbench
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -o pipefail
+          python3 bench/daemon_bench.py ./target/release/rift 15 2>&1 | tee daemon-bench.log
+      - name: Annotate daemon bench result
+        if: always()
+        shell: bash
+        run: |
+          grep '"median_cycle_ms"' daemon-bench.log 2>/dev/null | head -1 | sed 's/%/%25/g' | sed 's/^/::notice::DAEMONJSON /' || true
+          if [ "${{ steps.daemonbench.outcome }}" = "failure" ]; then
+            tail -5 daemon-bench.log 2>/dev/null | sed 's/%/%25/g' | while IFS= read -r l; do echo "::error::$l"; done
+          fi
   windows-build:
     # First real Windows compile of the Rust workspace. The AF_UNIX
     # auto-daemon is stubbed off-unix (in-process check fallback);
@@ -147,6 +168,19 @@ jobs:
         shell: bash
         run: |
           grep -E "(^error(\[|:)|error LNK[0-9]+|unresolved external symbol|undefined symbol)" -A 1 build.log 2>/dev/null | head -60 | grep -v "^--$" | while IFS= read -r line; do
+            printf '%s\n' "$line" | sed 's/%/%25/g' | sed 's/^/::error::/'
+          done || true
+      - name: Cargo test (release)
+        shell: bash
+        run: |
+          set -o pipefail
+          export CARGO_TERM_COLOR=never
+          cargo test --release 2>&1 | tee test.log
+      - name: Annotate test errors
+        if: failure()
+        shell: bash
+        run: |
+          grep -E "^(error(\[|:)|test .* FAILED|thread .* panicked|failures:$)" -A 1 test.log 2>/dev/null | head -50 | grep -v "^--$" | while IFS= read -r line; do
             printf '%s\n' "$line" | sed 's/%/%25/g' | sed 's/^/::error::/'
           done || true
       - name: Smoke check + run (in-process; no AF_UNIX daemon on Windows)
