@@ -126,3 +126,21 @@ backends parity suite before/after.
   committed with all rows present. Phase 1 (this PR) is
   parse-checked but **cargo-unverified** — no Rust toolchain is
   reachable from the sandbox this was written in.
+
+## Phase 2a landed (2026-12-29)
+
+`DecodedInst`/`DecodedFn` implemented in `crates/rift-interp/src/machine.rs`:
+decode-once per function per Machine (symbol-keyed cache — within a
+Machine symbol identity equals content identity post-lowering;
+process-global content-hash cache is the Phase 2b follow-up).
+Typed `BinKind` with int/float fast lanes mirroring `Machine::binop`
+trap codes/messages exactly (E152 overflow detail included),
+decoded terminators with pre-resolved targets, `Slow` fallback to
+the unchanged JSON `exec_inst` for call/callval/method/task/sched/
+refine/mock ops. Decoded execution is disabled while sched/trace
+mode is active. Slot ops remain name-based (frame slot order is
+insertion-based; index resolution deferred — `bindings_json`
+observability). Numbers pending local `cargo bench` (no Rust
+toolchain in the sandbox); fill the placeholder rows in
+`bench/LATENCY.md` and before/after deltas in
+`bench/latency_receipts.json` from that run.
