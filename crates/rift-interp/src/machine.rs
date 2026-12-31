@@ -2950,7 +2950,7 @@ fn index_set(arr: &Value, idx: &Value, val: Value) -> Result<(), String> {
         }
         Value::Dict(_) => {
             if let Value::Dict(rc) = arr {
-                dset(&mut rc.borrow_mut(), crate::val::freeze_key(idx), val);
+                rc.borrow_mut().set(crate::val::freeze_key(idx), val);
             }
             Ok(())
         }
@@ -3120,11 +3120,7 @@ impl<'a> Machine<'a> {
     fn index_get(&self, arr: &Value, idx: &Value, elided: bool, sym: &str) -> TResult<Value> {
         if let Value::Dict(rc) = arr {
             let fidx = crate::val::freeze_key(idx);
-            let found = rc
-                .borrow()
-                .iter()
-                .find(|(k, _)| crate::val::py_eq(k, &fidx))
-                .map(|(_, v)| v.clone());
+            let found = rc.borrow().get(&fidx);
             return match found {
                 Some(v) => Ok(v),
                 None => {
@@ -3295,8 +3291,8 @@ impl<'a> Machine<'a> {
                     } else {
                         Value::Bool(true)
                     };
-                    let existed = rc.borrow().iter().any(|(k, _)| crate::val::py_eq(k, &key));
-                    dset(&mut rc.borrow_mut(), key, val);
+                    let existed = rc.borrow().contains_key(&key);
+                    rc.borrow_mut().set(key, val);
                     Ok(Value::Bool(!existed))
                 } else {
                     Err(e153("insert on non-dict".to_string()))
@@ -3305,7 +3301,7 @@ impl<'a> Machine<'a> {
             "add" => {
                 if let Value::Dict(rc) = obj {
                     if let Some(a0) = args.first() {
-                        dset(&mut rc.borrow_mut(), crate::val::freeze_key(a0), Value::Bool(true));
+                        rc.borrow_mut().set(crate::val::freeze_key(a0), Value::Bool(true));
                     }
                     Ok(Value::None)
                 } else {
@@ -3315,10 +3311,7 @@ impl<'a> Machine<'a> {
             "remove" => {
                 if let Value::Dict(rc) = obj {
                     let key = crate::val::freeze_key(&args.first().cloned().unwrap_or(Value::None));
-                    let mut b = rc.borrow_mut();
-                    let before = b.len();
-                    b.retain(|(k, _)| !crate::val::py_eq(k, &key));
-                    Ok(Value::Bool(b.len() != before))
+                    Ok(Value::Bool(rc.borrow_mut().remove(&key)))
                 } else {
                     Err(e153("remove on non-dict".to_string()))
                 }
@@ -3350,9 +3343,7 @@ impl<'a> Machine<'a> {
                     Ok(Value::Bool(false))
                 } else if let Value::Dict(rc) = obj {
                     let fk = crate::val::freeze_key(&args[0]);
-                    Ok(Value::Bool(
-                        rc.borrow().iter().any(|(k, _)| crate::val::py_eq(k, &fk)),
-                    ))
+                    Ok(Value::Bool(rc.borrow().contains_key(&fk)))
                 } else {
                     py_contains(obj, &args[0])
                         .map(Value::Bool)
@@ -3396,7 +3387,7 @@ impl<'a> Machine<'a> {
                     } else {
                         let fk = crate::val::freeze_key(&args[0]);
                         let dflt = args.get(1).cloned().unwrap_or(Value::None);
-                        Ok(dget(&rc.borrow(), &fk).unwrap_or(dflt))
+                        Ok(rc.borrow().get(&fk).unwrap_or(dflt))
                     }
                 } else {
                     Ok(Value::None)

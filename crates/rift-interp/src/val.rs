@@ -9,11 +9,104 @@
 
 use std::cell::RefCell;
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use rift_core::json::{py_float_repr, py_str_repr, Json};
 
 use crate::trap::RiftTrap;
+
+
+/// Insertion-ordered pairs with a lazy hash index (Python-dict
+/// style). The index maps `fmt_value(freeze_key(k))` to the pair
+/// position and is a pure accelerator: hits are verified with
+/// `py_eq`, misses fall back to the legacy linear scan, so exact
+/// Python-dict equality semantics (including cross-type numeric
+/// equality) are preserved. Rebuilt after removal (positions
+/// shift); `set` self-heals entries missed by lookups.
+#[derive(Debug)]
+pub struct DictData {
+    pairs: Vec<(Value, Value)>,
+    index: HashMap<String, usize>,
+}
+
+impl DictData {
+    pub fn new() -> Self {
+        DictData { pairs: Vec::new(), index: HashMap::new() }
+    }
+
+    pub fn from_pairs(pairs: Vec<(Value, Value)>) -> Self {
+        let mut d = DictData { pairs, index: HashMap::new() };
+        d.rebuild_index();
+        d
+    }
+
+    fn key_id(key: &Value) -> String {
+        fmt_value(&freeze_key(key))
+    }
+
+    pub fn rebuild_index(&mut self) {
+        self.index.clear();
+        for (i, (k, _)) in self.pairs.iter().enumerate() {
+            self.index.entry(Self::key_id(k)).or_insert(i);
+        }
+    }
+
+    fn find_pos(&self, key: &Value) -> Option<usize> {
+        if let Some(&pos) = self.index.get(&Self::key_id(key)) {
+            if pos < self.pairs.len() && py_eq(&self.pairs[pos].0, key) {
+                return Some(pos);
+            }
+        }
+        self.pairs.iter().position(|(k, _)| py_eq(k, key))
+    }
+
+    pub fn get(&self, key: &Value) -> Option<Value> {
+        self.find_pos(key).map(|pos| self.pairs[pos].1.clone())
+    }
+
+    pub fn contains_key(&self, key: &Value) -> bool {
+        self.find_pos(key).is_some()
+    }
+
+    /// Insert or replace, matching legacy `dset`: an existing key
+    /// keeps its first-inserted key object and position.
+    pub fn set(&mut self, key: Value, val: Value) {
+        if let Some(pos) = self.find_pos(&key) {
+            self.pairs[pos].1 = val;
+            let id = Self::key_id(&self.pairs[pos].0);
+            self.index.insert(id, pos);
+        } else {
+            let id = Self::key_id(&key);
+            self.index.insert(id, self.pairs.len());
+            self.pairs.push((key, val));
+        }
+    }
+
+    pub fn remove(&mut self, key: &Value) -> bool {
+        match self.find_pos(key) {
+            Some(pos) => {
+                self.pairs.remove(pos);
+                self.rebuild_index();
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+impl std::ops::Deref for DictData {
+    type Target = Vec<(Value, Value)>;
+    fn deref(&self) -> &Self::Target {
+        &self.pairs
+    }
+}
+
+impl std::ops::DerefMut for DictData {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.pairs
+    }
+}
 
 #[derive(Debug, Clone)]
 pub enum Value {
@@ -26,9 +119,10 @@ pub enum Value {
     List(Rc<RefCell<Vec<Value>>>),
     /// Insertion-ordered string/general pairs, Python-dict style.
     /// Keys are arbitrary hashable Values; struct/task/mutex dicts
-    /// use Str keys. Lookup is linear via `py_eq` (matching Python
-    /// dict semantics for the value types Rift produces).
-    Dict(Rc<RefCell<Vec<(Value, Value)>>>),
+    /// use Str keys. `DictData` carries a verified hash index over
+    /// the pairs (linear-scan fallback preserves `py_eq` semantics
+    /// exactly) so large maps are O(1) per op, not quadratic.
+    Dict(Rc<RefCell<DictData>>),
     Range(i128, i128), // [lo, hi)
     Enum(String),
     Closure {
@@ -44,11 +138,11 @@ impl Value {
     }
 
     pub fn dict_new() -> Value {
-        Value::Dict(Rc::new(RefCell::new(Vec::new())))
+        Value::Dict(Rc::new(RefCell::new(DictData::new())))
     }
 
     pub fn dict_from_pairs(pairs: Vec<(Value, Value)>) -> Value {
-        Value::Dict(Rc::new(RefCell::new(pairs)))
+        Value::Dict(Rc::new(RefCell::new(DictData::from_pairs(pairs))))
     }
 
     pub fn dict_from_strs(pairs: Vec<(String, Value)>) -> Value {
@@ -77,18 +171,14 @@ pub fn dset(pairs: &mut Vec<(Value, Value)>, key: Value, val: Value) {
 
 pub fn dget_str(d: &Value, name: &str) -> Option<Value> {
     match d {
-        Value::Dict(rc) => {
-            let pairs = rc.borrow();
-            dget(&pairs, &Value::Str(name.to_string()))
-        }
+        Value::Dict(rc) => rc.borrow().get(&Value::Str(name.to_string())),
         _ => None,
     }
 }
 
 pub fn dset_str(d: &Value, name: &str, val: Value) {
     if let Value::Dict(rc) = d {
-        let mut pairs = rc.borrow_mut();
-        dset(&mut pairs, Value::Str(name.to_string()), val);
+        rc.borrow_mut().set(Value::Str(name.to_string()), val);
     }
 }
 
@@ -680,7 +770,7 @@ pub fn py_contains(container: &Value, item: &Value) -> Result<bool, String> {
             if !is_hashable(item) {
                 return Err(format!("unhashable type: '{}'", py_type_name(item)));
             }
-            Ok(dget(&rc.borrow(), item).is_some())
+            Ok(rc.borrow().get(item).is_some())
         }
         Value::Range(lo, hi) => Ok(match item {
             Value::Int(i) => i >= lo && i < hi,
@@ -749,7 +839,7 @@ pub fn py_index(arr: &Value, idx: &Value) -> Result<Value, String> {
             if !is_hashable(idx) {
                 return Err(format!("unhashable type: '{}'", py_type_name(idx)));
             }
-            match dget(&rc.borrow(), idx) {
+            match rc.borrow().get(idx) {
                 Some(v) => Ok(v),
                 None => Err(py_repr(idx)),
             }
@@ -1786,7 +1876,7 @@ pub fn jsonable(v: &Value) -> Json {
 pub fn shallow(v: &Value) -> Value {
     match v {
         Value::List(rc) => Value::list_new(rc.borrow().clone()),
-        Value::Dict(rc) => Value::dict_from_pairs(rc.borrow().clone()),
+        Value::Dict(rc) => Value::dict_from_pairs(rc.borrow().pairs.clone()),
         _ => v.clone(),
     }
 }

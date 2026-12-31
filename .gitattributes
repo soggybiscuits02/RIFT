@@ -1,0 +1,6 @@
+# Embedded texts (C runtime blobs, spec_compact.txt, and the Python
+# sources include_str!'d into the Rust binary for --zipapp) must be
+# byte-identical on every platform. Force LF checkout everywhere:
+# CRLF conversion otherwise breaks RUNTIME_C pattern matching and
+# emit-C parity on Windows checkouts.
+* text=auto eol=lf
