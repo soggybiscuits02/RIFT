@@ -152,6 +152,17 @@ jobs:
           if [ "${{ steps.daemonbench.outcome }}" = "failure" ]; then
             tail -5 daemon-bench.log 2>/dev/null | sed 's/%/%25/g' | while IFS= read -r l; do echo "::error::$l"; done
           fi
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Blood wasm same-runner comparison (annotations)
+        continue-on-error: true
+        shell: bash
+        run: |
+          grep "model name" /proc/cpuinfo | head -1 | sed 's/%/%25/g' | sed 's/^/::notice::HOSTCPU /' || true
+          cd bench/blood && npm install --silent && node ci_compare.mjs 2>&1 | tee /tmp/blood-compare.log
+          grep 'blood_compare' /tmp/blood-compare.log | sed 's/%/%25/g' | sed 's/^/::notice::BLOODCMP /' || true
+
   windows-build:
     # First real Windows compile of the Rust workspace. The AF_UNIX
     # auto-daemon is stubbed off-unix (in-process check fallback);
