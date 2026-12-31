@@ -129,7 +129,7 @@ jobs:
           out=$(./target/release/rift run bench/map_bench.rf 2>&1); rc=$?
           e=$(date +%s%N)
           echo "::notice::MAPBENCH rc=$rc wall_ms=$(( (e - s) / 1000000 )) out=$out"
-          for f in bench/map_int.rf bench/str_loop.rf; do
+          for f in bench/map_int.rf bench/str_loop.rf bench/map20k.rf; do
             s=$(date +%s%N)
             out=$(./target/release/rift run "$f" 2>&1); rc=$?
             e=$(date +%s%N)

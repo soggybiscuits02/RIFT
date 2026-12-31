@@ -90,13 +90,27 @@ out.fib_ms = f.ms; out.fib_out_ok = f.ok;
 const v = await bench("vecsum(1000000)", "499500000", 3);
 out.vec_ms = v.ms; out.vec_out_ok = v.ok;
 
-// --- stdlib Map: 20k insert + 20k get (defensive: API unverified in CI)
+// --- stdlib Map: 20k insert + 20k lookup (same shape as bench/map20k.rf;
+//     value = key, checksum 199990000). Blood stdlib spelling verified
+//     against wasm 0.0.28: `get` raises NotFound (needs handling), so the
+//     probe uses `lookup` -> Option + match.
 try {
   await ev(`fn mapbench() -> i64 {
-  let m: Map<String, i64> = Map.new()
-  for i in 0..20000 { m.insert(i.to_string(), i.to_i64()) }
+  let m = Map.new()
+  let i: i64 = 0
+  while i < 20000i64 {
+    m.insert(i, i)
+    i = i + 1i64
+  }
   let s: i64 = 0
-  for j in 0..20000 { s += m.get(j.to_string()) ?? 0 }
+  let j: i64 = 0
+  while j < 20000i64 {
+    match m.lookup(j) {
+      std.Option.Some(v) => { s = s + v }
+      std.Option.None => {}
+    }
+    j = j + 1i64
+  }
   s
 }`);
   const t = performance.now();
