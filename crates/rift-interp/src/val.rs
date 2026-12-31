@@ -42,7 +42,16 @@ impl DictData {
     }
 
     fn key_id(key: &Value) -> String {
-        fmt_value(&freeze_key(key))
+        // Numeric normalization mirrors num_eq: Bool is Int 0/1 and
+        // integral Floats (|f| < 1.5e38) equal the corresponding Int,
+        // so they must share an id for index-absence to be sound.
+        match key {
+            Value::Bool(b) => fmt_value(&Value::Int(if *b { 1 } else { 0 })),
+            Value::Float(f) if f.fract() == 0.0 && f.abs() < 1.5e38 => {
+                fmt_value(&Value::Int(*f as i128))
+            }
+            _ => fmt_value(&freeze_key(key)),
+        }
     }
 
     pub fn rebuild_index(&mut self) {
@@ -53,12 +62,27 @@ impl DictData {
     }
 
     fn find_pos(&self, key: &Value) -> Option<usize> {
-        if let Some(&pos) = self.index.get(&Self::key_id(key)) {
-            if pos < self.pairs.len() && py_eq(&self.pairs[pos].0, key) {
-                return Some(pos);
+        match self.index.get(&Self::key_id(key)) {
+            Some(&pos) => {
+                if pos < self.pairs.len() && py_eq(&self.pairs[pos].0, key) {
+                    return Some(pos);
+                }
+                // Stale/colliding entry: fall back to the legacy scan.
+                self.pairs.iter().position(|(k, _)| py_eq(k, key))
+            }
+            None => {
+                if self.index.len() == self.pairs.len() {
+                    // Index covers every pair (maintained by set /
+                    // remove / from_pairs): absence here proves
+                    // absence there. This is what makes inserts O(1)
+                    // instead of a scan-to-confirm-absence -- the
+                    // remaining quadratic after adding the index.
+                    None
+                } else {
+                    self.pairs.iter().position(|(k, _)| py_eq(k, key))
+                }
             }
         }
-        self.pairs.iter().position(|(k, _)| py_eq(k, key))
     }
 
     pub fn get(&self, key: &Value) -> Option<Value> {
