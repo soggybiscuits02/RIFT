@@ -82,9 +82,11 @@ labelled native/Rust.
 | arith iter (`i*i`) | ~0.74 µs | ~8.2 µs (Python interp) | lose until Phase 2 |
 | fib 30×fib(22) | 1816 ms | native 6.2 ms (committed) | native-vs-VM — context row, not a headline |
 | vec_sum 1M | 1699 ms | native unboxed 3.9 ms (committed) | same context caveat |
+| fib 30×fib(22) interp-vs-VM | 1816 ms (Blood VM) | 2565 ms (Rust interp Phase 2a, CI runner incl. startup) | **~1.4× behind** — calls still take the JSON Slow path; Python interp was 10,184 ms (~4× improvement) |
+| vec_sum 1M interp-vs-VM | 1699 ms (Blood VM) | 1843 ms (Rust interp Phase 2a, CI runner incl. startup) | **~parity (1.09× behind)**; Python interp was 14,123 ms (~7.7× improvement) |
 | mandelbrot 250² | 2270 ms (float slow path) | native 0.24 s user | **~9× — the honesty anchor** |
 | Map lookup (default stdlib container) | ~24 µs (interpreted Blood on persistent heap) | host-dict op | **host-backed vs interpreted** — split row per review |
-| Map lookup (pure-language container) | decoded VM ops landed (Phase 2a, `DecodedInst`) | — | **placeholder row** — measurement pending local `cargo bench` |
+| Map lookup (pure-language container) | decoded VM ops landed (Phase 2a, `DecodedInst`); fib/vec interp measured in CI (rows above) | — | map-specific row still pending local bench |
 | sort 200k closure-key | exceeds step budget | Rust std sort lane TBD | publish same-session row next |
 | recursion depth | host-capped <10k | explicit frame stack | qualitative |
 
@@ -111,5 +113,8 @@ generated `.blood` corpus file, warm in-process, median of runs.
 - RIFT daemon <1 ms and Blood ~200 ms incremental are
   documented/claimed, not re-measured in this run — the measured
   cold/warm floors above are the evidence for their direction.
-- RIFT Rust-interpreter rows predate Phase 1/1.5 (no toolchain in
-  sandbox); Phase 2 fills the placeholder rows in this same table.
+- Rust workspace compiles and passes `cargo test --release` in CI
+  (dedicated `rust` job, green since 2026-12-29 after fixing latent
+  compile errors the Python-only CI had masked); interpreter bench
+  rows are measured via the rust job's annotation numbers (CI
+  runner, single run, labelled) pending a local `cargo bench` run.

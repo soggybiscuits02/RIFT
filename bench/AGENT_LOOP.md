@@ -72,7 +72,9 @@ python3 -c "import subprocess,resource,sys; subprocess.run(['./rift','check','--
   warm — the same state the Rust daemon holds between agent calls.
   The daemon's <1 ms round-trip is **documented** (SPEC §check);
   exact Rust-binary cycle times are **pending local measurement**
-  (no cargo in the sandbox). The warm lane here is the honest proxy.
+  (the sandbox has no Rust toolchain; CI now compiles the binary
+  and runs cargo tests, but no CI lane measures daemon round-trips
+  yet). The warm lane here is the honest proxy.
 - Blood numbers are the wasm build (Node host). Native Blood check/
   eval latency and RAM are **unmeasured**; wasm-vs-native deltas
   would narrow (not close) the gaps above.

@@ -123,9 +123,16 @@ backends parity suite before/after.
   Rust row; per-call `sizes_map` elimination alone should show.
 - Acceptance: `cargo test --release` green, `tests.test_backends`
   interp/native/WASI outputs byte-identical, bench.py full run
-  committed with all rows present. Phase 1 (this PR) is
-  parse-checked but **cargo-unverified** — no Rust toolchain is
-  reachable from the sandbox this was written in.
+  committed with all rows present. (Update 2026-12-29: all three
+  now hold in CI — the `rust` job compiles the workspace and runs
+  cargo tests; the `test` job builds the binary so the cross-backend
+  parity tests execute instead of skipping. Getting there surfaced
+  and fixed latent compile errors (mutate.rs js() arity,
+  SCHED_OPS.contains typing, cur_dec shape) plus a Windows link
+  failure (ungated dlopen FFI) and two parity breaks (emit-C
+  _WIN32 guard, solver-availability semantics). Interp bench
+  numbers are harvested from rust-job annotations until a local
+  `cargo bench` run replaces them.)
 
 ## Phase 2a landed (2026-12-29)
 
@@ -140,7 +147,10 @@ the unchanged JSON `exec_inst` for call/callval/method/task/sched/
 refine/mock ops. Decoded execution is disabled while sched/trace
 mode is active. Slot ops remain name-based (frame slot order is
 insertion-based; index resolution deferred — `bindings_json`
-observability). Numbers pending local `cargo bench` (no Rust
-toolchain in the sandbox); fill the placeholder rows in
-`bench/LATENCY.md` and before/after deltas in
-`bench/latency_receipts.json` from that run.
+observability). Verification (2026-12-29): compiles and passes
+`cargo test --release` in CI after two E0308 fixes in the decoded
+wiring (block() tuple shape, SCHED_OPS.contains(&op)). Bench
+numbers: rust-job annotation measurements (`bench/fib.rf`,
+`bench/vec_sum.rf` via `rift run`, CI runner) recorded in
+`bench/latency_receipts.json`; local `cargo bench` before/after
+deltas still pending.
