@@ -24,7 +24,7 @@ use crate::pyjson::py_json_loads;
 use crate::runtime::{Ctx, MockHandler};
 use crate::trap::{RiftTrap, TResult};
 use crate::val::{
-    dget, dget_str, dset, dset_str, dtype, fmt_value, from_json_raw, hash_value,
+    dget, dget_str, dset, dset_str, dtype, fmt_value, from_json_raw, hash_value, DictData,
     is_mutex_dict, is_task_dict, py_compare_op, py_contains, py_int, py_iter, py_len, py_repr,
     py_str, shallow, str_head, to_json, truthy, Value,
 };
@@ -105,7 +105,7 @@ struct ExecFrame {
     // RefCell<HashMap> per operand. Unset slots read as Value::None,
     // matching the old get(...).unwrap_or(Value::None).
     regs: Rc<RefCell<Vec<Option<Value>>>>,
-    slots: Rc<RefCell<Vec<(Value, Value)>>>,
+    slots: Rc<RefCell<DictData>>,
     bid: i64,
     ip: usize,
     cur: Option<(i64, Rc<RirBlock>)>,
@@ -506,7 +506,7 @@ impl<'a> Machine<'a> {
             fn_rc: fn_rc.clone(),
             sym,
             regs: Rc::new(RefCell::new(Vec::new())),
-            slots: Rc::new(RefCell::new(slots)),
+            slots: Rc::new(RefCell::new(DictData::from_pairs(slots))),
             bid: fn_rc.entry,
             ip: 0,
             cur: None,
@@ -895,7 +895,7 @@ fn poll_step(m: &mut Machine, p: &mut PollFrame, children: &mut Vec<Frame>) -> T
         };
         let sn = task_state_slot(t);
         let state = dget_str(t, "state").unwrap_or(Value::Int(0));
-        dset(&mut slots_rc.borrow_mut(), Value::Str(sn), state);
+        slots_rc.borrow_mut().set(Value::Str(sn), state);
         dset_str(t, "running", Value::Bool(true));
         p.running = true;
         let frame = Frame::Exec(Box::new(ExecFrame {
@@ -2699,12 +2699,8 @@ fn exec_inst(
                 Some(Json::Str(s)) => Value::Str(s.clone()),
                 _ => Value::None,
             };
-            dset(&mut slots_rc.borrow_mut(), task_slot_key, t.clone());
-            dset(
-                &mut slots_rc.borrow_mut(),
-                Value::Str(state_slot),
-                Value::Int(0),
-            );
+            slots_rc.borrow_mut().set(task_slot_key, t.clone());
+            slots_rc.borrow_mut().set(Value::Str(state_slot), Value::Int(0));
             e.set_reg(dst, t);
         }
         "taskpoll" => {
