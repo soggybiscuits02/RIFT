@@ -34,7 +34,7 @@ jobs:
           export CARGO_TERM_COLOR=never
           cargo build --release 2>&1 | tee build.log
       - name: Annotate Rust build errors
-        if: steps.rustbuild.outcome == 'failure'
+        if: always() && steps.rustbuild.outcome == 'failure'
         run: |
           grep -E "(^error(\[|:)|error LNK[0-9]+|unresolved external symbol|undefined symbol)" -A 1 build.log 2>/dev/null | head -60 | grep -v "^--$" | while IFS= read -r line; do
             printf '%s\n' "$line" | sed 's/%/%25/g' | sed 's/^/::error::/'
@@ -45,9 +45,9 @@ jobs:
           set -o pipefail
           python -m unittest discover -s tests -v 2>&1 | tee unittest.log
       - name: Annotate unit test failures
-        if: steps.unittests.outcome == 'failure'
+        if: always() && steps.unittests.outcome == 'failure'
         run: |
-          grep -E "^(FAIL|ERROR):" -A 8 unittest.log 2>/dev/null | head -90 | grep -v "^--$" | while IFS= read -r line; do
+          grep -E "^(FAIL|ERROR):" -A 12 unittest.log 2>/dev/null | head -120 | grep -v "^--$" | while IFS= read -r line; do
             printf '%s\n' "$line" | sed 's/%/%25/g' | sed 's/^/::error::/'
           done || true
       - name: Examples check/run/test
