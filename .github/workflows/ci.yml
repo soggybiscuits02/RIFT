@@ -47,7 +47,7 @@ jobs:
       - name: Annotate unit test failures
         if: always() && steps.unittests.outcome == 'failure'
         run: |
-          grep -E "^(FAIL|ERROR):" -A 12 unittest.log 2>/dev/null | head -120 | grep -v "^--$" | while IFS= read -r line; do
+          { grep -E "^(FAIL|ERROR):" -A 20 unittest.log; grep -E "^AssertionError" unittest.log; } 2>/dev/null | head -160 | grep -v "^--$" | while IFS= read -r line; do
             printf '%s\n' "$line" | sed 's/%/%25/g' | sed 's/^/::error::/'
           done || true
       - name: Examples check/run/test

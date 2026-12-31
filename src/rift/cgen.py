@@ -51,7 +51,9 @@ RUNTIME_C = r"""
 #include <math.h>
 #include <time.h>
 #include <ctype.h>
+#ifndef _WIN32
 #include <unistd.h>
+#endif
 
 enum { T_NONE, T_INT, T_FLOAT, T_STR, T_BOOL, T_LIST, T_STRUCT, T_ENUM, T_ERR, T_PTR, T_DICT, T_CLOSURE };
 typedef struct Val Val;
