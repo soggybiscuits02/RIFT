@@ -1,0 +1,185 @@
+# RIFT strategy: where 100× is real, and the moat
+
+_Written 2026-12-29, from the Blood compiler audit
+(`bench/BLOOD_WEAKPOINTS.md`) and same-session measurements.
+Numbers below are measured unless labelled otherwise._
+
+## The honest premise
+
+**100× better than Rust and C++ at everything is not achievable, and
+claiming it would be our biggest unforced error.** Blood's own bench
+README gets this right: parity gates, confidence intervals, "do not
+flatten `Inconclusive` into a win." Credibility is the currency these
+benchmark fights are fought in. Go never beat Java 100× — it won
+startup-time and simplicity lanes so decisively that the industry
+re-weighted what it measured. Rust never beat C++ 100× — it won
+"memory safety without a GC" and made that the axis that mattered.
+
+Languages win by **choosing lanes where their architecture gives
+structural, compounding advantages — then making those lanes the
+definition of "fast"**. RIFT's lanes are not raw native throughput
+(LLVM `-O3` is very good; we will not out-tune it, and our native
+backend is RIR→C→gcc). RIFT's lanes are the ones agent-driven
+development actually feels every minute:
+
+- edit → check → test latency,
+- evaluated/interpreted execution on heap-heavy code,
+- verified correctness (proofs, mutation testing, blame),
+- deterministic replay.
+
+In those lanes, 10–1000× is already measured or structurally
+guaranteed. And unlike a tuning win, these compound.
+
+## The 100× lanes (measured today)
+
+| Lane | RIFT | Blood | Multiple | Honest label |
+|---|---|---|---|---|
+| Warm check latency | 5.2 ms internal; <1 ms daemon round-trip | ~410 ms warm (wasm); ~200 ms one-line incremental (README claim) | **40–400×** | vs `cargo check` on a medium crate: 1000×+ (seconds) |
+| Map lookup (interp) | host-dict op | ~24 µs (interpreted stdlib on persistent heap) | **~240–480×** | interp lane only; Blood *native* Map compiles fine |
+| Sort 200k (interp) | Rust std sort | exceeds VM step budget (did not finish) | **unbounded** | add same-session lane (roadmap #2) |
+| Mutation testing / blame / tx | built in (`mutate`, `blame`, `tx`, `slice`, `patch`) | no equivalent surface | **uncontested** | Blood/Rust/C++ don't offer the lane at all |
+| Deterministic replay + fuel | seeded, fuel-bounded execution | partial (SimClock exists) | qualitative | RIFT: every run replayable/budgeted by default |
+| Hello binary size | 21.6 KB (measured) | ~150 MB native distribution | **~7000×** (distribution) | distribution ≠ binary; label honestly |
+| fib (native vs Blood VM) | 6.2 ms | 1816 ms | ~290× | **unfair lane** (native vs interpreter) — don't headline it |
+| mandelbrot 250² (native vs Blood VM) | 0.24 s user | 2.27 s | ~9× | honesty anchor: not every lane is 100× |
+
+The pattern: **wherever the competitors pay per-operation taxes —
+whole-program rechecking, interpreted containers, per-mutation heap
+bookkeeping, process-per-command startup — RIFT's architecture
+(daemon, host-native containers, direct stores, tiny binaries) makes
+the tax vanish.** Taxes you don't pay can't be optimized away by the
+other side; they can only be matched by re-architecting.
+
+## Why these multiples compound (the actual moat mechanics)
+
+Features are copyable in 1–2 years. These five things are not, and
+each one *widens* the gap as adoption grows:
+
+### 1. Latency scales with change-size, not codebase-size
+Blood/Rust check cost grows with program size (incremental stores
+soften it; the 200 ms floor remains). RIFT's daemon + content-
+addressed caches charge per *edit*. A 200-line change in a 3.6M-line
+tree costs Blood ~200 ms and RIFT ~milliseconds — and that ratio
+grows every year the codebase grows. To match it, a competitor must
+re-architect around a persistent daemon check server. Nobody's
+roadmap does this, because their batch-checker assumptions are baked
+into a decade of tooling.
+
+### 2. The proof corpus doesn't port
+Every `@verify` proof, every `req` that elides a bounds/overflow
+check, every mutation-killing contract in a user's codebase is an
+asset denominated in RIFT. Proof *checking* stays cheap (daemon +
+SMT); proof *production* is the switching cost. After a few years of
+verified libraries — parsers, protocols, financial kernels carrying
+machine-checked invariants — leaving RIFT means re-proving
+everything from scratch, in a language (Rust+Verus/Kani, Blood's
+`prove/`) whose proof tooling is less integrated, not more. Blood
+has a prover too — but proofs there are internal compiler facts
+(buf facts), not a user-facing contract surface agents write by
+default. RIFT's moat is *proofs as the medium of interaction*:
+contracts are where requirements live (SPEC §check), so the corpus
+accretes as a by-product of normal development.
+
+### 3. The agent surface becomes the project's memory
+`slice`, `patch`, `tx`, `blame`, `mutate`, `@tool`, fuel and rlog
+have no equivalent in Blood, Rust, or C++ tooling (verified in the
+Blood audit: no slice/patch/tx/blame/mutate/fuel surface). A project
+developed in RIFT accumulates a transaction graph — who/what changed
+what, which mutants survived, which proofs discharge which checks.
+That graph *is* the project's audit trail. Switching languages
+doesn't just mean rewriting code; it means discarding the verified
+history of the code. This is the deepest lock-in in the stack, and
+it deepens with every commit.
+
+### 4. Determinism is a feature competitors retrofit badly
+Seeded execution, fuel budgets, simulated FS/clock, replayable runs:
+RIFT tests are reproducible bit-for-bit by construction. Blood has
+pieces (SimClock, budgets in the VM) — but bolted onto a persistent-
+heap evaluator; Rust/C++ testing is nondeterministic by default and
+retrofitting determinism means rewriting the test harness, the
+runtime, and the stdlib's entropy/time sources. "Same input, same
+output, provably, forever" is a compounding trust property.
+
+### 5. Agent fluency is the compounding data moat
+Every verified RIFT codebase, every `llm_eval` task, every mutation
+corpus makes models better at writing RIFT and makes RIFT projects
+more productive — which produces more RIFT code. This flywheel, not
+any single feature, is what a 10-year moat actually looks like in
+2026: **the language the models are fluent in, where fluency is
+backed by machine-checked correctness instead of vibes.** Blood is
+3 months old and pre-1.0; its fluency corpus is currently
+near-zero outside its own repo. Rust's takes 15 years to build and
+can't be re-targeted at a different contract surface.
+
+## Specialization: what RIFT is, and refuses to be
+
+**RIFT is the language for verified, agent-co-written software where
+the edit→check→test loop must answer in milliseconds, every effect
+is declared, every boundary is mutation-tested, and every change
+carries its history.** Target workloads: services, CLIs, data
+pipelines, parsers, agent-built tools, correctness-critical kernels
+— everywhere iteration speed × correctness dominates raw FLOPs.
+
+RIFT refuses:
+- to fight LLVM `-O3` on dense numeric native throughput (we'll be
+  competitive via unboxed `~[T]` and proof-elided checks; we won't
+  claim 100×),
+- to out-ecosystem Rust/C++ (library breadth is a 15-year asset;
+  copying it is not the play),
+- to be a general-purpose scripting toy (Python owns that lane).
+
+Specialization is what makes the moat defensible: a narrow, deep
+wedge — *verified agent-latency* — that general-purpose languages
+cannot enter without abandoning the assumptions their ecosystems
+rest on (batch compilation, unchecked-by-default inner loops,
+nondeterministic tests, no transaction layer).
+
+## The 10-year picture
+
+No language gets a literal decade of uncontested dominance; anyone
+claiming that is selling. What compounds over a decade is:
+
+- **Years 0–2 — win the lanes, publish relentlessly.** Phase 2
+  decode-once closes the interpreter scalar gap (Blood VM loop
+  0.50 µs/iter is beatable with typed decode: no re-masking, no JSON
+  scans, no kind re-checks); map/sort/float lanes go into both
+  harnesses same-session; the latency table (check / noop-rebuild /
+  build / size) becomes the headline artifact. Blood-grade honesty
+  gates on every number.
+- **Years 2–4 — the corpus accretes.** Verified libraries, contract
+  batteries, mutation corpora, `llm_eval` suites. Proof-elided cgen
+  turns the corpus into native speed nobody else can match without
+  the proofs. First-mover native lanes (1BRC-class, JSON scan) while
+  Blood's equivalents are still `planned`.
+- **Years 4–10 — switching costs crystallize.** Tx/blame graphs,
+  proof libraries, agent fluency — leaving means abandoning verified
+  history *and* re-proving *and* accepting 100× slower agent loops.
+  Competitors can copy any single feature by then; they cannot copy
+  six years of accumulated verified code and model fluency. That
+  asymmetry — copyable features, uncopyable history — is the moat,
+  and it is the only kind of 10-year moat this industry has ever
+  produced.
+
+## What we will not claim
+
+- Native throughput superiority over Rust/C++/Blood-LLVM without
+  same-session numbers (Blood native is still unmeasured here).
+- Unfair lanes as headlines (native-vs-interpreter fib).
+- "100× at everything." The claim is narrower and stronger:
+  **100× in the lanes agent-driven development feels, compounding
+  with every line of verified code written.**
+
+## Build order (from the measurements)
+
+1. **Phase 2 decode-once Rust VM** — typed ops, native f64 fast
+   lane, direct heap stores (kills Blood VM's re-masking, slow-replay
+   and persistent-heap taxes in the interpreter).
+2. **Publish the lanes** — mandelbrot/sort/map/string-build in both
+   harnesses; latency + size table in `bench/BLOOD.md`.
+3. **Proof-elided cgen checks** — `req`/`@verify` facts drop
+   bounds/overflow checks in native code: checked semantics,
+   proof-priced safety. This is the native moat move.
+4. **First-mover open lanes** — a credible 1BRC-style aggregate and
+   JSON-scan benchmark before Blood's planned suites land.
+5. **Dogfood + data** — grow batteries, `llm_eval` corpora, and the
+   verified-library corpus (the compounding assets).
