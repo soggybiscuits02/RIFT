@@ -43,6 +43,17 @@ RIFT is designed around the agent loop instead:
 
 Full language definition: [SPEC.md](SPEC.md). Compiler design: [ARCHITECTURE.md](ARCHITECTURE.md). Runnable examples: [`examples/`](examples/). Agent-oriented docs (guide + reference + cheatsheet): [`docs/`](docs/README.md).
 
+## Agent-loop receipts — speed · size · RAM
+
+The edit→check→test→verify cycle, measured end-to-end over 25 sanity-verified cycles (protocol + raw JSON: [bench/AGENT_LOOP.md](bench/AGENT_LOOP.md)):
+
+| Lane | one cycle | 100 cycles |
+|---|---|---|
+| RIFT warm (daemon-amortized) | **8.2 ms** | **~0.9 s** |
+| Blood wasm check-only | 214 ms | ~23 s |
+
+Check alone: 0.9 ms warm vs ~107 ms warm-incremental. RAM: 24 MB warm peak (Python engine) vs 517 MiB Blood wasm post-load; 171 MB vs 661 MiB at a 50k-line check. Footprint: 1.58 MB toolchain source tree (hello binary 21,624 bytes) vs 39.8 MB wasm package / 150 MB native tarball. Every number labelled measured/documented/pending in the receipts — including the lanes where we're slower (cold batch check at scale). This loop is the product: agents get sub-10ms iteration with machine-checked correctness on every edit.
+
 ## Features
 
 - **Agent-native editing** — canonical `rift fmt` (idempotent, maximises KV-cache reuse), content-addressed caching (comment-only edits are free), `rift map`/`rift slice`/`rift patch` by symbol with stale-edit guards, atomic multi-symbol transactions (`rift_tx`: verify the whole program in memory, write all files or none), spec locking (`--lock-spec` refuses edits that weaken locked contracts, E092), and a warm auto-daemon behind `rift check` (~1 ms round-trips). NDJSON diagnostics carry exact byte spans, did-you-mean candidates, and safe fixes (`check --fix`, dev-mcp `auto_fix`).

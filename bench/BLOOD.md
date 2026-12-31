@@ -344,3 +344,14 @@ size vs RIFT's 3.0 ms small-file floor), the documented incremental
 lane, split output-binary vs toolchain-footprint sizes, and split
 host-backed vs pure-language (Phase 2 placeholder) container rows.
 Corpora regenerate via `bench/gen_latency_corpus.py`.
+
+## Agent-loop benchmark (speed · size · RAM)
+
+[`AGENT_LOOP.md`](AGENT_LOOP.md) (+ [`agentloop_receipts.json`](agentloop_receipts.json),
+harnesses `agentloop_bench.py` / `blood/agentloop.mjs`): the
+edit→check→test→verify cycle measured end-to-end — RIFT warm full
+cycle 8.2 ms vs Blood wasm check-only cycle 214 ms (~26×; ~85× vs
+check+eval), per-check 0.9 ms vs ~107 ms, RAM 24 MB warm peak vs
+517 MiB post-load, and split toolchain/output sizes. This is the
+benchmark the wedge advertises; caveats (daemon-proxy lane, native
+Blood unmeasured) labelled inside.

@@ -35,6 +35,7 @@ guaranteed. And unlike a tuning win, these compound.
 | Lane | RIFT | Blood | Multiple | Honest label |
 |---|---|---|---|---|
 | Warm check latency | 3.0 ms cold @1 file; <1 ms daemon round-trip; curve: 302 ms @10k, 1841 ms @50k cold (Python) | ~420 ms warm floor at *every* size (wasm); ~200 ms one-line incremental (README claim) | **~140× small/incremental**; ~2× cold @10k | full curves + receipts in `bench/LATENCY.md`; vs `cargo check` on a medium crate: 1000×+ |
+| Agent edit→check→test cycle | 8.2 ms warm full cycle (check 0.9 ms + tests ~3 ms); 24 MB peak RSS | 214 ms check-only cycle (~107 ms/check incremental); 517 MiB post-load RSS | **26× vs check-only; ~85× vs check+eval** | `bench/AGENT_LOOP.md` receipts (25 sanity-verified cycles) |
 | Map lookup — default stdlib container (interp) | host-dict op | ~24 µs (interpreted Blood on persistent heap) | **~240–480×** | host-backed vs interpreted; pure-language container row is a placeholder pending Phase 2; Blood *native* Map compiles fine |
 | Sort 200k (interp) | Rust std sort | exceeds VM step budget (did not finish) | **unbounded** | add same-session lane (roadmap #2) |
 | Mutation testing / blame / tx | built in (`mutate`, `blame`, `tx`, `slice`, `patch`) | no equivalent surface | **uncontested** | Blood/Rust/C++ don't offer the lane at all |
