@@ -1328,8 +1328,9 @@ fn main() !IO:
     s = s + x
   print(s)
 """)
-        self.assertIn("UL_u8 * slot_", c)
-        self.assertNotIn("UL_i64 * slot_", c)
+        # (the range-temp __arr slot is legitimately UL_i64)
+        self.assertIn("UL_u8 * slot_xs", c)
+        self.assertNotIn("UL_i64 * slot_xs", c)
 
     def test_narrow_u8_proven_parity(self):
         self._check("""fn main() !IO:
@@ -1369,8 +1370,8 @@ fn main() !IO:
     s = s + x
   print(s)
 """)
-        self.assertIn("UL_i32 * slot_", c)
-        self.assertNotIn("UL_i64 * slot_", c)
+        self.assertIn("UL_i32 * slot_xs", c)
+        self.assertNotIn("UL_i64 * slot_xs", c)
 
     def test_narrow_i32_parity_and_wide_value(self):
         self._check("""fn main() !IO:
