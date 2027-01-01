@@ -1222,7 +1222,7 @@ impl<'a> CGen<'a> {
                             changed = true;
                         }
                         if let Some(rv) = r {
-                            for e in &elems {
+                            for e in elems.iter() {
                                 if let Some(er) = e.as_int().map(|v| v as i64) {
                                     narrow_stores.push((rv, er));
                                     if let Some(&erg) = regrange.get(&er) {
