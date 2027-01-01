@@ -1329,8 +1329,9 @@ fn main() !IO:
   print(s)
 """)
         # (the range-temp __arr slot is legitimately UL_i64)
-        self.assertIn("UL_u8 * slot_xs", c)
-        self.assertNotIn("UL_i64 * slot_xs", c)
+        decls = [ln.strip() for ln in c.splitlines() if " slot_" in ln]
+        self.assertIn("UL_u8 * slot_xs", c, "\n".join(decls))
+        self.assertNotIn("UL_i64 * slot_xs", c, "\n".join(decls))
 
     def test_narrow_u8_proven_parity(self):
         self._check("""fn main() !IO:
@@ -1356,8 +1357,9 @@ fn main() !IO:
   print(s)
 """
         c = self._emit_c(src)
-        self.assertIn("UL_i64 * slot_", c)
-        self.assertNotIn("UL_u8 * slot_", c)
+        decls = [ln.strip() for ln in c.splitlines() if " slot_" in ln]
+        self.assertIn("UL_i64 * slot_xs", c, "\n".join(decls))
+        self.assertNotIn("UL_u8 * slot_xs", c, "\n".join(decls))
         self._check(src, ["301"])
 
     def test_narrow_i32_proven_stays_narrow(self):

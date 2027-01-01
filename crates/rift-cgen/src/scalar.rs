@@ -887,7 +887,24 @@ impl<'a> CGen<'a> {
                                 }
                                 Some(curk) => {
                                     if curk != k {
-                                        return None;
+                                        // Widening retry (bet 2): a
+                                        // Ty-narrow reg (e.g. a [u8]
+                                        // listlit) stored into a slot
+                                        // overridden to ul_i64 adopts
+                                        // the wide kind, so the emitter
+                                        // allocates wide storage.
+                                        if curk == "ul_i64"
+                                            && is_narrow_ul(k)
+                                            && overrides.contains_key(&slot)
+                                        {
+                                            if let Some(sr) = src {
+                                                regtypes
+                                                    .insert(sr, RegType::Kind("ul_i64"));
+                                                changed = true;
+                                            }
+                                        } else {
+                                            return None;
+                                        }
                                     }
                                 }
                             },
