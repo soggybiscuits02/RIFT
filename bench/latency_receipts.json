@@ -200,5 +200,131 @@
    "host_cpu": "INTEL(R) XEON(R) PLATINUM 8573C",
    "note": "First same-runner run (before COLDCHECK lane existed): DAEMONJSON check 1.40 / cycle 8.62; BLOODCMP check 328.91 / cycle 187.92 / fib 1759.71 / vec 1689.01 / map20k 1769.37; RIFT fib 2057 / vec 1304 / map20k 31ms. Same ordering as the canonical run (Blood fib ahead warm; RIFT ahead elsewhere) \u2014 recorded for variance honesty."
   }
+ },
+ "same_runner_ci_v2": {
+  "run_id": 53106181347,
+  "run_url": "https://github.com/soggybiscuits02/RIFT/actions/runs/53106181347",
+  "commit": "56f6e65",
+  "date": "2026-12-31",
+  "host_cpu": "Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz",
+  "jobs": {
+   "test": "success",
+   "rust": "success",
+   "windows-build": "success"
+  },
+  "note": "Canonical v2 dataset: adds the native lanes to the same-runner method. Blood 0.0.28 native linux-x86_64 tarball (sha256 6722f48e...365b, verified in-job), clang 21.1.8 in runner; Blood check lanes run in a scaffolded project (0.0.28 requires a workspace) \u2014 first = cold store, warm = warm-store median. Also includes the C-runtime dict index fix (native map20k 1005ms -> 17ms) and daemon RSS. Supersedes same_runner_ci (53004906863) as canonical; that run remains the variance record.",
+  "annotations": {
+   "BLOODNATIVE": {
+    "version": "blood 0.0.28 (#de7e0ab5, store vintage #b6a0044a)",
+    "clang": "Ubuntu clang version 21.1.8 (6ubuntu1)",
+    "fib_check_first_ms": 38,
+    "fib_check_warm_ms": 10,
+    "big10k_lines": 10001,
+    "big10k_check_first_ms": 576,
+    "big10k_check_warm_ms": 10,
+    "big50k_lines": 50001,
+    "big50k_check_first_ms": 1482,
+    "big50k_check_warm_ms": 10,
+    "fib_run_invoice_ms": 15,
+    "fib_invoice_out_ok": true,
+    "fib_build_ms": 255,
+    "fib_build_form": "project",
+    "fib_bin_bytes": 105576,
+    "fib_run_ms": 8,
+    "fib_run_out_ok": true,
+    "vec_run_invoice_ms": 16,
+    "vec_invoice_out_ok": true,
+    "vec_build_ms": 283,
+    "vec_build_form": "project",
+    "vec_bin_bytes": 115944,
+    "vec_run_ms": 11,
+    "vec_run_out_ok": true,
+    "map20k_run_invoice_ms": 11,
+    "map20k_invoice_out_ok": true,
+    "map20k_build_ms": 371,
+    "map20k_build_form": "project",
+    "map20k_bin_bytes": 125360,
+    "map20k_run_ms": 6,
+    "map20k_run_out_ok": true,
+    "check_form": "project"
+   },
+   "RIFTNATIVE": {
+    "version": "rift 0.5.1",
+    "fib_build_ms": 875,
+    "fib_bin_bytes": 25976,
+    "fib_run_ms": 5,
+    "fib_run_out_ok": true,
+    "vec_sum_build_ms": 355,
+    "vec_sum_bin_bytes": 26072,
+    "vec_sum_run_ms": 560,
+    "vec_sum_run_out_ok": true,
+    "map20k_build_ms": 314,
+    "map20k_bin_bytes": 26128,
+    "map20k_run_ms": 17,
+    "map20k_run_out_ok": true,
+    "hello_build_ms": 205,
+    "hello_bytes": 21536
+   },
+   "BLOODCMP": {
+    "blood_compare": {
+     "load_ms": 813,
+     "rss_mib_load": 522,
+     "check_same_median_ms": 411.57,
+     "cycle_median_ms": 236.85,
+     "rss_mib_after_checks": 614,
+     "fib_ms": 2263.35,
+     "fib_out_ok": true,
+     "vec_ms": 2126.77,
+     "vec_out_ok": true,
+     "map_ms": 2204.87,
+     "map_out": "199990000",
+     "map_out_ok": true,
+     "big10k_lines": 10002,
+     "big10k_check_ms": 858.23,
+     "big50k_lines": 50002,
+     "big50k_check_ms": 3501.31,
+     "rss_mib_after": 984,
+     "sanity_ok": true
+    }
+   },
+   "DAEMONJSON": {
+    "cycles": 15,
+    "median_check_ms": 1.62,
+    "median_test_ms": 2.73,
+    "median_cycle_ms": 8.79,
+    "phases_median_ms": {
+     "check_broken": 1.63,
+     "test_broken": 2.72,
+     "check_fixed": 1.6,
+     "test_fixed": 2.74
+    },
+    "sanity_ok": true,
+    "daemon_rss_mib_peak": 5.9,
+    "daemon_rss_mib_final": 5.9
+   },
+   "COLDCHECK big10k.rf": "lines=10004 rc=0 median_ms=66 runs_ms=68 65 66",
+   "COLDCHECK big50k.rf": "lines=50003 rc=0 median_ms=363 runs_ms=373 363 356",
+   "BENCH bench/fib.rf": "rc=0 wall_ms=2511",
+   "BENCH bench/vec_sum.rf": "rc=0 wall_ms=1404",
+   "MAPBENCH (100k str-key)": "rc=0 wall_ms=262 out=9999900000",
+   "DIAG bench/map20k.rf": "rc=0 wall_ms=38 out=199990000",
+   "DIAG bench/map_int.rf": "rc=0 wall_ms=186 out=9999900000",
+   "DIAG bench/str_loop.rf": "rc=0 wall_ms=197 out=1088890",
+   "BINBYTES": 6654832,
+   "VERSION": "rift 0.5.1",
+   "BLOODBIN": "path=/tmp/blood-dist/blood clang=Ubuntu clang version 21.1.8 (6ubuntu1)"
+  },
+  "prior_native_runs": [
+   {
+    "run_id": 53105447988,
+    "host_cpu": "AMD EPYC 9V74 80-Core Processor",
+    "note": "First native-lane run: RIFT native map20k 1005ms exposed the C-runtime linear-scan dict (fixed in 07dbae4; 16-17ms after). Blood check lanes errored (workspace required) and project builds hit the template-main bug \u2014 both fixed in f7e4b88/56f6e65. Daemon RSS first measured here: 5.8 MiB."
+   },
+   {
+    "run_id": 53105911313,
+    "host_cpu": "AMD EPYC 9V74 80-Core Processor",
+    "note": "Check/build lanes fixed (big10k first 543ms, big50k first 1296ms, warm 10ms; fib run 7ms, map run 6ms). Vec lane broken by filename typo (vec.blood vs vec_sum.blood), fixed in 56f6e65."
+   }
+  ]
  }
 }

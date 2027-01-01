@@ -32,15 +32,15 @@ latency, and startup are where it bleeds:
    language defaults to checked (`@overflow(wrap)` is the opt-in
    escape). No proof-based elision anywhere in the interpreter.
 4. **Check/rebuild latency is Blood's soft underbelly.** Warm wasm
-   check: 387 ms repeated-check median (same-runner CI run
-   53004906863; sandbox probes read ~410 ms). Their README touts
+   check: 412 ms repeated-check median (same-runner CI run
+   53106181347; range 293–412 ms across runners). Their README touts
    ~0.2 s to check a one-line change in their own tree (unverified
-   here). RIFT: 1.9 ms daemon warm median measured same-runner;
-   cold fresh-process 85 ms @10k lines / 472 ms @50k (Rust binary).
-   That is a ~200× warm win on the loop agents actually live in
+   here). RIFT: 1.62 ms daemon warm median measured same-runner;
+   cold fresh-process 66 ms @10k lines / 363 ms @50k (Rust binary).
+   That is a ~250× warm win on the loop agents actually live in
    ([`LATENCY.md`](LATENCY.md) §1).
-5. **Startup and size.** Wasm load 789 ms / 524 MiB RSS (same-runner
-   CI run 53004906863; sandbox read 1.19 s / 344 MiB); native tarball
+5. **Startup and size.** Wasm load 813 ms / 522 MiB RSS (same-runner
+   CI run 53106181347; sandbox read 1.19 s / 344 MiB); native tarball
    ~150 MB with a clang-23 hunt (`compiler/emit/cc.blood`). Their own
    CLI-suite notes admit sub-5 ms lanes are spawn-dominated — startup
    cost *is* the benchmark there, and RIFT's hello binary is 21.6 KB.
@@ -171,21 +171,27 @@ Rust) doesn't have.
 
 ### W6. Check/rebuild latency architecture
 Blood's incremental story (store_v2 + query DB + object cache) is
-real, but the numbers are what they are: ~410 ms warm in-process
-check (wasm), ~0.2 s claimed for a one-line incremental check in
+real, but the numbers are what they are: ~412 ms warm in-process
+check (wasm repeated-check median, CI v2), ~0.2 s claimed for a one-line incremental check in
 their tree (README), and a `rebuild` bench suite
 (`rebuild-http-sqlite`: cold/noop/edit_dep) whose existence signals
 "noop rebuild latency" is a known pain category. Native builds add
 shard planning + libLLVM/clang object compilation
-(`compiler/emit/cc.blood`, `libllvm.blood`). RIFT's daemon model —
-warm process, content-addressed caches, <1 ms round-trips — is
+(`compiler/emit/cc.blood`, `libllvm.blood`). Measured in CI
+(run 53106181347): native cold-store check 576 ms @10k lines /
+1482 ms @50k vs RIFT cold 66/363 ms; warm-store ~10 ms per
+invocation (spawn) vs RIFT daemon 1.62 ms persistent. RIFT's daemon
+model — warm process, content-addressed caches, ~1.6 ms round-trips
+(5.9 MiB resident) — is
 architecturally aimed at exactly this. For agent-driven development
 (the audience both projects are courting), check latency *is* the
 benchmark.
 
 ### W7. Startup, size, toolchain entanglement
-Wasm: 1.19 s load, 344 MiB. Native distribution: ~150 MB tarball;
-builds hunt for clang-23 (`/usr/lib/llvm-23/bin/clang`,
+Wasm: 813 ms load, 522 MiB RSS (same-runner CI v2; sandbox read
+1.19 s / 344 MiB). Native distribution: ~150 MB tarball; native
+builds in CI 231–371 ms post-warm-up (first-ever ~3.6 s store
+init), artifacts 106–125 KB vs RIFT ~26 KB; builds hunt for clang-23 (`/usr/lib/llvm-23/bin/clang`,
 Homebrew paths) or drive in-process libLLVM FFI. Their CLI-suite
 README explicitly warns sub-5 ms workloads are spawn-dominated —
 in their flagship "beats `wc`/`rg`" lanes, process spawn + startup
@@ -212,13 +218,13 @@ screenshot set: fib, mandelbrot, vec/loop kernels, sort, hashmap.
 |---|---|---|---|
 | fib (interp) | VM 1816 ms | Python 10862 ms; Rust TBD | lose until Phase 2 |
 | fib (native) | unknown (LLVM) | 6.2 ms | likely competitive |
-| mandelbrot (interp) | VM 2270 ms (250²) | Python ~too slow to cite | lose until Phase 2 floats |
+| mandelbrot (interp) | VM 2270 ms (250²) | Rust interp not run same-session here (native 0.24 s sandbox) | sandbox/native context only |
 | mandelbrot (native) | unknown | 0.24 s user (250²) | win vs VM; vs native TBD |
 | vec push/index | VM 1.2 µs / 0.75 µs per op | direct stores (Rust) | **structural edge** |
-| hashmap | VM ~24 µs/lookup | host dict | **win (interp)** |
+| hashmap | VM ~24 µs/lookup | host dict | **win (interp)**; native: Blood 6 ms vs RIFT 17 ms @20k (CI v2) |
 | sort 200k | VM > budget | Rust std sort | **win (interp)**, add lane |
-| loop/arith (interp) | VM 0.50/0.74 µs | Python 6.9/8.2 µs; Rust TBD | lose until Phase 2 |
-| check latency | 387 ms warm (CI same-runner) / ~200 ms incr. (README claim, unverified) | 1.9 ms daemon warm; 85 ms @10k cold | **win ~200× warm** |
+| loop/arith (interp) | VM 0.50/0.74 µs | Python 6.9/8.2 µs (sandbox); Rust: see LATENCY.md §1 | mixed — fib Blood ~1.1× ahead warm (CI v2) |
+| check latency | 412 ms wasm warm (CI v2) / native cold-store 576 ms @10k, warm ~10 ms spawn / ~200 ms incr. claim | 1.62 ms daemon warm (5.9 MiB); 66 ms @10k cold | **win ~250× warm-wasm; ~9× cold native** |
 | hello build+size | unknown; 150 MB dist | 0.39 s incl. Python; 21.6 KB | **win on size/startup** |
 | CLI micro-tools | spawn-dominated lanes | 21.6 KB binary | winnable lanes |
 | 1BRC / jsonbench | planned (not yet run!) | nothing yet | open lane — first mover wins the screenshot |

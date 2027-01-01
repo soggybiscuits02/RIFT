@@ -34,15 +34,15 @@ guaranteed. And unlike a tuning win, these compound.
 
 | Lane | RIFT | Blood | Multiple | Honest label |
 |---|---|---|---|---|
-| Warm check latency | 1.9 ms daemon warm; cold fresh-process 85 ms @10k lines, 472 ms @50k (Rust binary) | ~387 ms warm floor at *every* size (wasm); whole-file @10k 963 ms, @50k 4011 ms warm | **~200× warm small-file; ~11× cold @10k; ~8.5× @50k** | same-runner CI run 53004906863; full table `bench/LATENCY.md` §1 |
-| Agent edit→check→test cycle | 10.86 ms full cycle incl. 2 test runs (median ×15, sanity-verified); daemon RSS not sampled same-runner | 225.53 ms check-only cycle (no tests run); 524 MiB post-load RSS → 941 MiB after benches | **~21× vs check-only, RIFT doing more work** | `bench/AGENT_LOOP.md` (CI run 53004906863) |
-| Map 20k insert + 20k lookup (interp, checksum-verified both sides) | 41 ms (wall incl. startup) | 2219.39 ms warm (stdlib Map = interpreted Blood) | **~54×** | same-runner CI lane; sandbox micro-probe: Blood ~24 µs/lookup (different host — receipts only) |
+| Warm check latency | 1.6 ms daemon warm; cold fresh-process 66 ms @10k lines, 363 ms @50k (Rust binary) | wasm: ~412 ms warm floor; native cold-store 576 ms @10k / 1482 ms @50k, warm-store ~10 ms per invocation (spawn) | **~250× warm (wasm); ~9× cold @10k vs native; ~4× @50k** | same-runner CI run 53106181347; full tables `bench/LATENCY.md` §1/§1b |
+| Agent edit→check→test cycle | 8.79 ms full cycle incl. 2 test runs (median ×15, sanity-verified); daemon RSS 5.9 MiB | 236.85 ms wasm check-only cycle (no tests run); 522 MiB post-load RSS → 984 MiB after benches | **~27× vs wasm check-only, RIFT doing more work** | `bench/AGENT_LOOP.md` (CI run 53106181347) |
+| Map 20k insert + 20k lookup (checksum-verified both sides) | interp 38 ms (wall incl. startup); native 17 ms | interp (wasm) 2204.87 ms; native 6 ms | **interp ~58×; native Blood ~2.8× ahead** | same-runner CI v2, `bench/LATENCY.md` §1/§1b |
 | Sort 200k (interp) | n/a — lane not yet run same-session | exceeds VM step budget (sandbox session) | — | roadmap: publish same-session row |
 | Mutation testing / blame / tx | built in (`mutate`, `blame`, `tx`, `slice`, `patch`) | no equivalent surface | **uncontested** | Blood/Rust/C++ don't offer the lane at all |
 | Deterministic replay + fuel | seeded, fuel-bounded execution | partial (SimClock exists) | qualitative | RIFT: every run replayable/budgeted by default |
-| Output binary size (hello, native) | 21,624 bytes (measured) | unmeasured (native binary unreachable) | — | output vs output only |
-| Toolchain footprint | 6,647,280 B static binary (or 1.58 MB Python `src/` + 280 B launcher) | 149,681,457-byte release tarball (measured) | **~23× (binary) / ~95× (Python src)** | toolchain vs toolchain, never crossed |
-| fib (native vs Blood VM) | 6.2 ms | 1816 ms (sandbox session) | ~290× | **unfair lane** (native vs interpreter) — don't headline it |
+| Output binary size (native) | 21,536 bytes (hello, --release, CI-measured); workloads ~26 KB | 105,576–125,360 B (workload artifacts, CI-measured); hello not built | **RIFT ~5× smaller** | output vs output only |
+| Toolchain footprint | 6,654,832 B static binary (or 1.58 MB Python `src/` + 280 B launcher) | 149,681,457-byte release tarball (measured) | **~22× (binary) / ~95× (Python src)** | toolchain vs toolchain, never crossed |
+| fib (native vs native) | 5 ms | 8 ms | parity | same-runner CI v2; interp lane: Blood ~1.1× ahead warm (`bench/LATENCY.md` §1) |
 | mandelbrot 250² (native vs Blood VM) | 0.24 s user | 2.27 s (sandbox session) | ~9× | honesty anchor: not every lane is 100× |
 
 The pattern: **wherever the competitors pay per-operation taxes —
@@ -172,7 +172,9 @@ claiming that is selling. What compounds over a decade is:
 ## What we will not claim
 
 - Native throughput superiority over Rust/C++/Blood-LLVM without
-  same-session numbers (Blood native is still unmeasured here).
+  same-session numbers (Blood native now measured same-runner in CI:
+  fib parity, Blood ahead on compiled vec/Map — `bench/LATENCY.md` §1b;
+  no superiority claimed in either direction beyond those rows).
 - Unfair lanes as headlines (native-vs-interpreter fib).
 - "100× at everything." The claim is narrower and stronger:
   **100× in the lanes agent-driven development feels, compounding

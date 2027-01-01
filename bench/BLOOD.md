@@ -119,16 +119,18 @@ Reading it honestly:
   Blood's (wasm-hosted, compiled from Rust) interpreter was ~6–7×
   faster than RIFT's Python interpreter and ~7× faster than the
   then-current Rust VM on vec. **Superseded for the shipped
-  binary:** same-runner CI (run 53004906863) puts the Phase-2a Rust
-  interpreter at fib 2816 ms vs Blood 2475.54 ms (Blood ~1.14× warm)
-  and vec_sum 1790 ms vs 2286.7 ms (RIFT ~1.28×) — LATENCY.md §1.
+  binary:** same-runner CI (run 53106181347) puts the Phase-2a Rust
+  interpreter at fib 2511 ms vs Blood 2263.35 ms (Blood ~1.1× warm)
+  and vec_sum 1404 ms vs 2126.77 ms (RIFT ~1.5×) — LATENCY.md §1.
 - **Compiled tier:** RIFT native/release (1.1 ms fib, 4.4 ms vec)
   is 30–400× faster than Blood *interpreted* — expected,
   interpreted vs compiled is not a language contest. Blood native
-  (LLVM -O3 + ThinLTO, x86-64-v3) remains **unmeasured** — the
-  binary could not enter this sandbox. It should land in the same
-  ms class as RIFT native; `blood run bench/blood/fib.blood` on a
-  machine with native Blood closes the cell.
+  (LLVM -O3) is now **measured in CI** (run 53106181347,
+  `bench/blood/native_bench.sh`): fib run 8 ms vs RIFT native 5 ms
+  (parity), vec 11 ms vs RIFT boxed 560 ms, Map 6 ms vs 17 ms —
+  Blood ahead compiled on vec/Map; builds 231–371 ms post-warm-up
+  vs RIFT 171–875 ms; artifacts 106–125 KB vs RIFT ~26 KB.
+  See [`LATENCY.md`](LATENCY.md) §1b.
 - **Coincidence worth noting:** Blood interpreted vec (1.64 s) ≈
   RIFT boxed WASI (1.73 s) — both are "everything boxed" tiers.
   RIFT's unboxed `~[T]` path (4.4 ms) is the thing Blood's LLVM
@@ -162,18 +164,21 @@ where both release artifacts are reachable.
 
 | path | fib-class / corpus workload | notes |
 |---|---:|---|
-| Blood wasm `check()` (in-process, warm) | 386.58 ms median (small file); 962.64 ms @10k lines; 4010.8 ms @50k | CI run 53004906863 (2026-12-31), medians of 3–9; 789 ms load excluded |
-| RIFT Rust binary daemon `check` | **1.90 ms** median | same run; fresh CLI process per call, warm daemon |
-| RIFT Rust binary cold `check` (`--no-daemon`) | 85 ms @10k lines; 472 ms @50k | same run, fresh process, median of 3 |
+| Blood wasm `check()` (in-process, warm) | 411.57 ms median (small file); 858.23 ms @10k; 3501.31 ms @50k | CI run 53106181347, medians of 3–9; 813 ms load excluded |
+| Blood native `check` (project, warm store) | ~10 ms per invocation (all sizes) | same run; spawn + store hit; cold-store first check 576 ms @10k, 1482 ms @50k |
+| RIFT Rust binary daemon `check` | **1.62 ms** median | same run; fresh CLI process per call, warm daemon (RSS 5.9 MiB) |
+| RIFT Rust binary cold `check` (`--no-daemon`) | 66 ms @10k lines; 363 ms @50k | same run, fresh process, median of 3 |
 | RIFT Python `rift check` (subprocess, sandbox) | 66–88 ms wall | historical: ~80 ms is interpreter startup; internal 2.3–4.0 ms |
 
 Blood's headline claim — ~0.2 s incremental check of a one-line
 change across its 3.6M-line codebase — rests on its store-backed
 incremental DB, which the wasm build does not exercise the same
 way; still unverified here. RIFT's comparable daemon number is now
-measured same-runner (1.90 ms warm median vs Blood's 386.58 ms
-repeated-check median ≈ 200×, CI run 53004906863). A fully fair race
-still needs Blood's native binary on a real machine.
+measured same-runner (1.62 ms warm median vs Blood wasm 411.57 ms
+repeated-check median, CI run 53106181347). Blood native is measured
+in the same run (LATENCY.md §1b): warm-store check ~10 ms/invocation
+vs RIFT daemon 1.62 ms; cold-store whole-file checks 576 ms @10k /
+1482 ms @50k vs RIFT cold 66/363 ms.
 
 ## Token economy (where RIFT's bet shows)
 
@@ -287,7 +292,9 @@ the harness in the language.
 ## Next measurements (need a machine with both toolchains)
 
 ```sh
-# native Blood vs RIFT --release (fills the compiled-tier cell)
+# native Blood vs RIFT --release — automated in CI (.github/workflows/ci.yml
+# rust job -> bench/blood/native_bench.sh; canonical numbers LATENCY.md §1b).
+# Manual equivalent on a machine with both toolchains:
 curl -fsSL https://blood-lang.org/install.sh | sh
 cargo build --release            # in a RIFT checkout
 blood run bench/blood/fib.blood  # LLVM -O3
@@ -348,11 +355,12 @@ and sort lanes, proof-elided checks, latency table).
 ## Latency receipts
 
 [`LATENCY.md`](LATENCY.md) (+ [`latency_receipts.json`](latency_receipts.json)):
-**same-runner** check-latency curves (CI run 53004906863, 2026-12-31 —
-one run, one host: RIFT daemon 1.90 ms warm vs Blood 386.58 ms; cold
-big10k 85 ms vs 962.64 ms; cold big50k 472 ms vs 4010.8 ms), split
-output-binary vs toolchain-footprint sizes, and the paired 20k Map
-row (41 ms vs 2219.39 ms). Corpora regenerate via
+**same-runner** check-latency curves (CI run 53106181347, 2026-12-31 —
+one run, one host: RIFT daemon 1.62 ms warm vs Blood wasm 411.57 ms;
+cold big10k 66 ms vs 858.23 ms; cold big50k 363 ms vs 3501.31 ms;
+**native** cold-store 576/1482 ms vs RIFT cold 66/363 ms), split
+output-binary vs toolchain-footprint sizes, and paired 20k Map rows
+(interp 38 vs 2204.87 ms; native 17 vs 6 ms). Corpora regenerate via
 `bench/gen_latency_corpus.py`.
 
 ## Agent-loop benchmark (speed · size · RAM)
@@ -360,9 +368,9 @@ row (41 ms vs 2219.39 ms). Corpora regenerate via
 [`AGENT_LOOP.md`](AGENT_LOOP.md) (+ [`agentloop_receipts.json`](agentloop_receipts.json),
 harnesses `agentloop_bench.py` / `blood/agentloop.mjs`): the
 edit→check→test→verify cycle measured end-to-end, same-runner
-(CI run 53004906863) — RIFT binary+daemon full cycle 10.86 ms (incl.
-2 test runs) vs Blood wasm check-only cycle 225.53 ms (~21× doing
-more work; ~59× per check, ~200× steady-state check), RAM 524 MiB
-Blood post-load same-runner (RIFT daemon RSS not yet sampled in the
-CI lane), and split toolchain/output sizes. This is the benchmark
-the wedge advertises; caveats labelled inside.
+(CI run 53106181347) — RIFT binary+daemon full cycle 8.79 ms (incl.
+2 test runs) vs Blood wasm check-only cycle 236.85 ms (~27× doing
+more work; ~73× per in-cycle check, ~250× steady-state check),
+RAM 5.9 MiB RIFT daemon vs 522 MiB Blood wasm post-load (same-runner),
+and split toolchain/output sizes. This is the benchmark the wedge
+advertises; caveats labelled inside.

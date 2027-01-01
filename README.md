@@ -49,10 +49,10 @@ The edit→check→test→verify cycle, measured end-to-end on one CI runner in 
 
 | Lane | one cycle | 100 cycles |
 |---|---|---|
-| **RIFT binary + auto-daemon** | **10.9 ms** (2 checks + 2 test runs) | **~1.1 s** |
-| Blood wasm check-only (same run) | 226 ms (checks only) | ~23 s |
+| **RIFT binary + auto-daemon** | **8.8 ms** (2 checks + 2 test runs) | **~0.9 s** |
+| Blood wasm check-only (same run) | 237 ms (checks only) | ~24 s |
 
-Check alone: 1.9 ms daemon vs 387 ms Blood warm (~200×). RAM (same run): Blood wasm 524 MiB after load → 941 MiB after benches; RIFT daemon RSS not yet sampled in the CI lane (historical Python-engine peaks: 24 MB warm, 171 MB at a 50k-line check — labelled in the receipts). Footprint: 6.6 MB static binary (hello native binary 21,624 bytes) vs 39.8 MB wasm package / 150 MB native tarball. Every number labelled by lane and host in the receipts — including the lane where we're slower (fib interpreter-vs-VM, warm). This loop is the product: agents get ~10 ms iteration with machine-checked correctness on every edit.
+Check alone: 1.6 ms daemon vs 412 ms Blood wasm warm (~250×); Blood native warm-store check ~10 ms per invocation (spawn) vs RIFT's persistent daemon. RAM (same run): RIFT daemon 5.9 MiB resident vs Blood wasm 522 MiB after load → 984 MiB after benches. Footprint: 6.65 MB static binary (hello native binary 21,536 bytes) vs 39.8 MB wasm package / 150 MB native tarball; compiled outputs ~26 KB vs Blood's 106–125 KB. Every number labelled by lane and host in the receipts — including lanes where Blood is ahead (compiled vec/Map; fib interpreter warm). This loop is the product: agents get ~10 ms iteration with machine-checked correctness on every edit.
 
 ## Features
 
