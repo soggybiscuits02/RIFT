@@ -256,10 +256,22 @@ def main() -> int:
                     return ctext[max(0, i - 350):i + 350].replace("\n", " ")
 
                 diag_row["emit_push"] = excerpt("ul_push_i64(")
+                _od = subprocess.run(["objdump", "-d", os.path.join(td, "vec_i64_after_rel")],
+                                     capture_output=True, text=True)
+                _txt = _od.stdout or ""
+                diag_row["ul_push_calls"] = _txt.count("call") and _txt.count("ul_push")
+                diag_row["idiv_in_bin"] = _txt.count("idiv")
                 diag_row["emit_sum"] = excerpt("elems[(uint64_t)", last=True)
+                push_raw = """fn main() !IO:
+  mut xs: [i64] = []
+  for i in 0..""" + str(N) + """:
+    xs.push(i)
+  print(xs.len())
+"""
                 for label, srcx, rel in (
                     ("pushonly", rift_src("i64", "i % 1000", 0), False),
                     ("pushonly_rel", rift_src("i64", "i % 1000", 0), True),
+                    ("pushraw_rel", push_raw, True),
                     ("rangeonly_rel", RANGE_ONLY_SRC, True),
                 ):
                     pf = os.path.join(td, f"{label}.rf")
