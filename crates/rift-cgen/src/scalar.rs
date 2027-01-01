@@ -981,12 +981,17 @@ impl<'a> CGen<'a> {
                                     }
                                     _ => None,
                                 },
-                                "%" => match rb {
-                                    Some(y) if y.0 == y.1 && y.0 > 0 => {
+                                "%" => match (ra, rb) {
+                                    // Only once the dividend range is
+                                    // known: guessing a wide hull from
+                                    // a missing operand would poison
+                                    // the reg (joins never shrink).
+                                    (Some(x), Some(y)) if y.0 == y.1 && y.0 > 0 => {
                                         let m = y.0 - 1;
-                                        match ra {
-                                            Some(x) if x.0 >= 0 => Some((0, m)),
-                                            _ => Some((-m, m)),
+                                        if x.0 >= 0 {
+                                            Some((0, m))
+                                        } else {
+                                            Some((-m, m))
                                         }
                                     }
                                     _ => None,
@@ -1637,19 +1642,6 @@ impl<'a> CGen<'a> {
                     Some(k) if is_narrow_ul(k) => k,
                     _ => continue,
                 };
-                if std::env::var_os("RIFT_DEBUG_SCALAR").is_some() {
-                    eprintln!(
-                        "NARROWDBG store treg={} src={} tk={} slot={:?} proven={} srcrange={:?} srckind={:?} slotprev={:?}",
-                        treg,
-                        src,
-                        tk,
-                        slot_of,
-                        store_proven(*src, ul_elem(tk), &regtypes, &regrange),
-                        regrange.get(src),
-                        regtypes.get(src),
-                        slot_of.as_ref().and_then(|sl| slotrange_prev.get(sl))
-                    );
-                }
                 if store_proven(*src, ul_elem(tk), &regtypes, &regrange) {
                     continue;
                 }

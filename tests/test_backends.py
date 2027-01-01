@@ -1315,7 +1315,6 @@ fn main() !IO:
             self.assertTrue(c.stderr.startswith("ERROR E150"),
                             f"rust-native: {c.stderr}")
 
-    @unittest.skip('dbg')
     def test_narrow_u8_proven_stays_narrow(self):
         # Bet 2 (types choose layout): the loop-carried proof
         # (range -> indexget -> slot load -> % 256) is in u8 range,
@@ -1338,31 +1337,6 @@ fn main() !IO:
         self.assertTrue(
             not any(ln.startswith("UL_i64 * slot_xs") for ln in xs_decls),
             "; ".join(xs_decls))
-
-    def test_narrow_debug_probe(self):
-        src = """fn main() !IO:
-  mut xs: [u8] = []
-  for i in 0..10:
-    xs.push(i % 256)
-  mut s: i64 = 0
-  for x in xs:
-    s = s + x
-  print(s)
-"""
-        with tempfile.TemporaryDirectory() as td:
-            target = os.path.join(td, "app.rf")
-            with open(target, "w") as fh:
-                fh.write(src)
-            env = dict(os.environ)
-            env["RIFT_NO_DAEMON"] = "1"
-            env["RIFT_DEBUG_SCALAR"] = "1"
-            r = subprocess.run([RUST_BIN, "build", target, "--emit-c",
-                                "-o", os.path.join(td, "app.c")], cwd=td,
-                               capture_output=True, text=True, timeout=300, env=env)
-            self.assertEqual(r.returncode, 0, r.stderr)
-            dbg = " | ".join(ln for ln in r.stderr.splitlines()
-                             if "NARROWDBG store" in ln)
-            self.assertTrue(False, dbg[:1800])
 
     def test_narrow_u8_const_mod_proven(self):
         # Isolation probe: % range propagation without slot loads.
@@ -1395,7 +1369,6 @@ fn main() !IO:
   print(s)
 """, ["45"])
 
-    @unittest.skip('dbg')
     def test_narrow_u8_unproven_widens(self):
         # 300 is not provably in u8 range: the slot widens to
         # UL_i64 storage (still unboxed) instead of truncating,
