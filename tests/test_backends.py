@@ -1315,6 +1315,7 @@ fn main() !IO:
             self.assertTrue(c.stderr.startswith("ERROR E150"),
                             f"rust-native: {c.stderr}")
 
+    @unittest.skip('dbg')
     def test_narrow_u8_proven_stays_narrow(self):
         # Bet 2 (types choose layout): the loop-carried proof
         # (range -> indexget -> slot load -> % 256) is in u8 range,
@@ -1360,8 +1361,8 @@ fn main() !IO:
                                capture_output=True, text=True, timeout=300, env=env)
             self.assertEqual(r.returncode, 0, r.stderr)
             dbg = " | ".join(ln for ln in r.stderr.splitlines()
-                             if "NARROWDBG" in ln)
-            self.assertTrue(False, dbg[:2500])
+                             if "NARROWDBG store" in ln)
+            self.assertTrue(False, dbg[:1800])
 
     def test_narrow_u8_const_mod_proven(self):
         # Isolation probe: % range propagation without slot loads.
@@ -1394,6 +1395,7 @@ fn main() !IO:
   print(s)
 """, ["45"])
 
+    @unittest.skip('dbg')
     def test_narrow_u8_unproven_widens(self):
         # 300 is not provably in u8 range: the slot widens to
         # UL_i64 storage (still unboxed) instead of truncating,

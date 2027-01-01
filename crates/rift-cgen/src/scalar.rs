@@ -1616,15 +1616,6 @@ impl<'a> CGen<'a> {
                 _ => {}
             }
         }
-        if std::env::var_os("RIFT_DEBUG_SCALAR").is_some() {
-            let mut rr: Vec<(i64, (i128, i128))> =
-                regrange.iter().map(|(k, v)| (*k, *v)).collect();
-            rr.sort();
-            eprintln!("NARROWDBG regrange={:?}", rr);
-            eprintln!("NARROWDBG slotrange_prev={:?}", slotrange_prev);
-            eprintln!("NARROWDBG narrow_stores={:?}", narrow_stores);
-            eprintln!("NARROWDBG regslot={:?}", regslot);
-        }
         // Narrow-storage proof (bet 2): every recorded store into a
         // narrow list must be provably in-range (the emitter drops
         // the range check for proven stores; an unproven cast would
@@ -1648,13 +1639,15 @@ impl<'a> CGen<'a> {
                 };
                 if std::env::var_os("RIFT_DEBUG_SCALAR").is_some() {
                     eprintln!(
-                        "NARROWDBG store treg={} src={} tk={} slot={:?} proven={} srckind={:?}",
+                        "NARROWDBG store treg={} src={} tk={} slot={:?} proven={} srcrange={:?} srckind={:?} slotprev={:?}",
                         treg,
                         src,
                         tk,
                         slot_of,
                         store_proven(*src, ul_elem(tk), &regtypes, &regrange),
-                        regtypes.get(src)
+                        regrange.get(src),
+                        regtypes.get(src),
+                        slot_of.as_ref().and_then(|sl| slotrange_prev.get(sl))
                     );
                 }
                 if store_proven(*src, ul_elem(tk), &regtypes, &regrange) {
