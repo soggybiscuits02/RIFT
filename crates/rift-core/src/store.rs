@@ -1,4 +1,4 @@
-//! Content-addressed item store (RUST_PORT.md §3.6) — transcription
+//! Content-addressed item store (docs/rust-port.md §3.6) — transcription
 //! of `store.py`. Top-level items start at column 0 in canonical
 //! RIFT, so symbol byte-spans are exact and patching by symbol with
 //! an expected-hash guard (E090) avoids line/indentation corruption.

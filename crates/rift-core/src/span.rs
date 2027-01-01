@@ -1,4 +1,4 @@
-//! Byte spans (RUST_PORT.md §3.1): UTF-8 byte offsets everywhere.
+//! Byte spans (docs/rust-port.md §3.1): UTF-8 byte offsets everywhere.
 //!
 //! `start`/`end` are byte offsets into the UTF-8 source, `line` is
 //! 1-based, and `col` is a *byte* column (bytes from line start + 1) —

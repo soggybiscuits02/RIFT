@@ -60,7 +60,7 @@ backends agree byte-for-byte; the interpreter is unchanged.
 
 ## Agent eval (tooling differential, v3)
 
-`bench/agent_eval.py` runs the same scripted editor strategy through
+`bench/comparisons/agent_eval.py` runs the same scripted editor strategy through
 four tracks: warm `rift daemon` (scoped map + `patch verify_mode=test/
 prove` + `include_slice`), cold whole-file baseline, live Python
 (`unittest` subprocesses), and a Rust structural floor (no rustc in
@@ -70,4 +70,4 @@ tokens / 37 turns / 366ms** vs baseline **8695 / 70 / 1527ms**
 (3.84x fewer tokens, 1.9x fewer turns, 4.2x faster), both 9/9.
 Multi-file subset: 9.0x fewer tokens (scoped map), single-file:
 2.73x tokens / 9.3x wall. Full tables, methodology, and caveats:
-`bench/AGENT_EVAL.md`; raw data in `bench/agent_eval_results.json`.
+`bench/comparisons/AGENT_EVAL.md`; raw data in `bench/comparisons/agent_eval_results.json`.

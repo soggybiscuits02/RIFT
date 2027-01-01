@@ -452,7 +452,7 @@
    "rust": "success",
    "windows-build": "success"
   },
-  "note": "Canonical same-runner dataset: every RIFT and Blood number in bench/LATENCY.md / bench/AGENT_LOOP.md headline tables comes from this one run on this one host. RIFT workload rows are single-run wall times incl. process startup; Blood rows are warm medians (load excluded) \u2014 asymmetry favours Blood. Blood = @sigmasd/blood-wasm@0.0.28 interpreted in Node; the native blood binary was not measurable (sandbox egress blocks the release download), so native lanes are n/a.",
+  "note": "Canonical same-runner dataset: every RIFT and Blood number in bench/comparisons/LATENCY.md / bench/comparisons/AGENT_LOOP.md headline tables comes from this one run on this one host. RIFT workload rows are single-run wall times incl. process startup; Blood rows are warm medians (load excluded) \u2014 asymmetry favours Blood. Blood = @sigmasd/blood-wasm@0.0.28 interpreted in Node; the native blood binary was not measurable (sandbox egress blocks the release download), so native lanes are n/a.",
   "annotations": {
    "BLOODCMP": {
     "blood_compare": {

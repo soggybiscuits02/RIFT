@@ -1,5 +1,5 @@
 // Blood agent-loop lane: edit -> check cycle (blood-wasm check) plus an
-// evaluate test-call lane. Mirrors bench/agentloop_bench.py's protocol:
+// evaluate test-call lane. Mirrors bench/comparisons/agentloop_bench.py's protocol:
 // alternate a broken variant (`n < 2` -> `n <= 2`, check-clean) and the
 // fixed variant, timing each check. RSS recorded at each stage.
 //   cd bench/blood && npm install && node agentloop.mjs [cycles]

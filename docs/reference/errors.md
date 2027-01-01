@@ -2,7 +2,7 @@
 
 Every diagnostic carries a stable `E###` code (agent rows expose
 it as `id`). Codes are grouped by phase; the table lists every
-code with defined semantics in SPEC.md §7 and the implementations.
+code with defined semantics in ../spec.md §7 and the implementations.
 Treat unknown codes in a range by the range's family.
 
 ## E000–E099 — lex / parse / editing guards

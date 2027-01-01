@@ -17,8 +17,8 @@ the engines differ, the docs say so.
 Option A — static binary (recommended, no Python required):
 
 ```sh
-./scripts/install-rust.sh    # pinned Rust 1.88.0 -> ~/.local/rust-1.88.0 (skip if cargo exists)
-./scripts/build-rift.sh      # -> target/release/rift (~6 MB, cold start ~2 ms)
+# install Rust 1.88+ first (rustup: https://rustup.rs), then:
+./tools/build-rift.sh      # -> target/release/rift (~6 MB, cold start ~2 ms)
 cp target/release/rift ~/.local/bin/
 rift --version               # rift 0.5.0
 ```

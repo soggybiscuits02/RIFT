@@ -1895,7 +1895,7 @@ fn main() !IO:
             self.assertTrue(r["ok"], r)
 
 
-@unittest.skipUnless(os.path.exists(RIFT_BIN), "native rift binary required (scripts/build-rift.sh)")
+@unittest.skipUnless(os.path.exists(RIFT_BIN), "native rift binary required (tools/build-rift.sh)")
 class TestRiftCli(unittest.TestCase):
     """v0.4 #1: the single static `rift` binary mirrors the Python
     CLI (run/check/test/equiv/build/fmt/eval) with byte-identical

@@ -302,10 +302,10 @@ blood run bench/blood/fib.blood  # LLVM -O3
 target/release/rift run bench/fib.rf   # Rust interp (the missing fib number)
 target/release/rift build --release bench/vec_sum.rf -o /tmp/vec_rel && /tmp/vec_rel
 
-# Track 3: LLM eval (bench/llm_eval.py)
-python3 bench/llm_eval.py --self-test        # 35/35 expected once the Rust binary exists
+# Track 3: LLM eval (bench/comparisons/llm_eval.py)
+python3 bench/comparisons/llm_eval.py --self-test        # 35/35 expected once the Rust binary exists
 export ANTHROPIC_API_KEY=...                  # or OPENAI_API_KEY
-python3 bench/llm_eval.py --live --provider anthropic --model <model> \
+python3 bench/comparisons/llm_eval.py --live --provider anthropic --model <model> \
     --track rift-devmcp,python,rust --tasks gen-sumlist --keep \
     --out bench/llm_eval_results.json        # 1-task sanity first; --keep preserves raw turns/workdirs
 ```
@@ -324,7 +324,7 @@ every instruction from string-keyed JSON per step. Full research,
 cost catalogue, and the phased fix (Phase 1 micro-fixes landed;
 Phase 2 = decode-once typed instructions with a slow-path
 fallback, targeting ≤ Blood's 1.7 s in native code):
-[`INTERP_SPEEDUP.md`](INTERP_SPEEDUP.md).
+the interp-speedup research note (preserved in `rift-benchmarks`).
 
 ## Verdict
 
@@ -355,7 +355,7 @@ and sort lanes, proof-elided checks, latency table).
 
 ## Latency receipts
 
-[`LATENCY.md`](LATENCY.md) (+ [`latency_receipts.json`](latency_receipts.json)):
+[`LATENCY.md`](LATENCY.md) (+ [`latency_receipts.json`](../latency_receipts.json)):
 **same-runner** check-latency curves (CI run 53106181347, 2026-12-31 —
 one run, one host: RIFT daemon 1.62 ms warm vs Blood wasm 411.57 ms;
 cold big10k 66 ms vs 858.23 ms; cold big50k 363 ms vs 3501.31 ms;
@@ -366,7 +366,7 @@ output-binary vs toolchain-footprint sizes, and paired 20k Map rows
 
 ## Agent-loop benchmark (speed · size · RAM)
 
-[`AGENT_LOOP.md`](AGENT_LOOP.md) (+ [`agentloop_receipts.json`](agentloop_receipts.json),
+[`AGENT_LOOP.md`](AGENT_LOOP.md) (+ [`agentloop_receipts.json`](../agentloop_receipts.json),
 harnesses `agentloop_bench.py` / `blood/agentloop.mjs`): the
 edit→check→test→verify cycle measured end-to-end, same-runner
 (CI run 53106181347) — RIFT binary+daemon full cycle 8.79 ms (incl.

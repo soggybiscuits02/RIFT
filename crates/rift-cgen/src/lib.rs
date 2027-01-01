@@ -1,5 +1,5 @@
 //! RIFT RIR -> C code generation: byte-parity port of
-//! `src/rift/cgen.py` (RUST_PORT.md M4c).
+//! `src/rift/cgen.py` (docs/rust-port.md M4c).
 //!
 //! `generate_c` emits the same single C source the Python emitter
 //! produces from the same lowered RIR (runtime blob + struct

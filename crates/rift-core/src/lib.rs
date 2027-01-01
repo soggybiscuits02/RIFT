@@ -1,4 +1,4 @@
-//! rift-core: the RIFT hot path in Rust (RUST_PORT.md M0–M2).
+//! rift-core: the RIFT hot path in Rust (docs/rust-port.md M0–M2).
 //!
 //! Modules mirror the Python packages one-to-one: `span`/`lexer`
 //! (§3.1), `ast` + `projection` (§3.2), `parser` (§3.3), `fmt` (§3.4),

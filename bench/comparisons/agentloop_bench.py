@@ -20,7 +20,7 @@ Also records peak RSS (ru_maxrss) for both lanes. Results are appended
 to bench/agentloop_receipts.json (RIFT lanes; Blood lane is
 bench/blood/agentloop.mjs, merged by hand).
 
-Usage: python3 bench/agentloop_bench.py [cycles]
+Usage: python3 bench/comparisons/agentloop_bench.py [cycles]
 """
 import json
 import os
@@ -30,7 +30,7 @@ import sys
 import tempfile
 import time
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "src"))
 
 FIXED = '''fn fib(n: u64) -> u64:
   if n < 2:
@@ -116,7 +116,7 @@ def run_cli_lane(path):
     phases = {k: [] for k in ("check_broken", "test_broken", "check_fixed", "test_fixed")}
     sane = True
     root = os.path.dirname(os.path.abspath(__file__))
-    rift = os.path.join(root, "..", "rift")
+    rift = os.path.join(root, "..", "..", "rift")
 
     def cli(*args):
         t = time.perf_counter()
@@ -163,7 +163,7 @@ def main():
         "cli_child_baseline": child0,
     }
     print(json.dumps(out, indent=2))
-    with open(os.path.join(os.path.dirname(__file__), "agentloop_receipts.json"), "w") as fh:
+    with open(os.path.join(os.path.dirname(__file__), "..", "agentloop_receipts.json"), "w") as fh:
         json.dump(out, fh, indent=2)
 
 

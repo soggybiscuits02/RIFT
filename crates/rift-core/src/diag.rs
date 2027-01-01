@@ -1,4 +1,4 @@
-//! Tier-0 diagnostics (RUST_PORT.md §3.5) — transcription of the
+//! Tier-0 diagnostics (docs/rust-port.md §3.5) — transcription of the
 //! Python `Diagnostic` dataclass in `types.py`.
 //!
 //! NDJSON serialization matches `Diagnostic.to_agent(file)`: keys

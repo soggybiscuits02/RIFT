@@ -1,6 +1,6 @@
 //! Minimal JSON value, parser and Python-compatible writer.
 //!
-//! Replaces serde_json (RUST_PORT.md §3.8.3) with an in-tree equivalent so
+//! Replaces serde_json (docs/rust-port.md §3.8.3) with an in-tree equivalent so
 //! the crate stays zero-dependency: the daemon socket protocol, MCP
 //! transport, NDJSON diagnostics and the AST shadow-diff projection all
 //! speak JSON, and the writer mirrors Python `json.dumps` formatting —

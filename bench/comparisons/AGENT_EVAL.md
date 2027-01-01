@@ -5,7 +5,7 @@ Same scripted competent-editor strategy on every track (gather context
 only the tooling differs. Agents are scripted, so this isolates the
 *tooling* differential (context size, verify placement, process
 model), not LLM capability. Drop a real model into
-`bench/agent_eval.py` by replacing the agents' tool calls with LLM
+`bench/comparisons/agent_eval.py` by replacing the agents' tool calls with LLM
 turns; the task set, meter, and goal checks stay the same.
 
 Tracks:
@@ -46,8 +46,8 @@ Tracks:
 Tokens = ceil(chars/4) of everything crossing the agent context
 (reads, map, slices, diagnostics, test output, text written).
 Turns = tool calls. Wall = real socket/subprocess time.
-Raw data: `bench/agent_eval_results.json`
-(`python3 bench/agent_eval.py --json out.json`; `--quick` skips the
+Raw data: `bench/comparisons/agent_eval_results.json`
+(`python3 bench/comparisons/agent_eval.py --json out.json`; `--quick` skips the
 Python/Rust tracks). Tier-2 prove needs a solver (z3 binary or the
 Python `z3` package); absent one, the daemon Tier-2 task reports
 solver-missing honestly instead of passing.

@@ -1,4 +1,4 @@
-"""Indentation-aware Pratt parser for RIFT v0.1 (see SPEC.md).
+"""Indentation-aware Pratt parser for RIFT v0.1 (see docs/spec.md).
 
 Contracts (req/ens) are the first indented lines of a function body.
 Effect sets (!IO, !FS) live on the signature line. Top-level items

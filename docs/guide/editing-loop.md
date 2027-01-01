@@ -93,6 +93,6 @@ codes (0 clean / 1 diagnostics / 2 usage / 3 no solver).
 
 Warm daemon vs cold CLI on 9 scripted agent tasks: **3.84× fewer
 tokens, 1.9× fewer turns, 4.2× faster wall** — same pass rate
-([bench/AGENT_EVAL.md](../../bench/AGENT_EVAL.md), 2026-12-29
+([bench/comparisons/AGENT_EVAL.md](../../bench/comparisons/AGENT_EVAL.md), 2026-12-29
 sandbox methodology). The wins come from `map`/`slice` context
 budgeting and verify-in-call (no separate fix-up round-trips).

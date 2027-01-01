@@ -2,7 +2,7 @@
 
 This is the Python half of the Rust port's shadow-diff: the Rust
 `#[serde(tag = "kind")]` AST serializer must produce a structurally
-identical projection (see RUST_PORT.md §3.8). The projection is for
+identical projection (see docs/rust-port.md §3.8). The projection is for
 *diffing only* — never hashed (hash inputs are canonical source
 bytes). Spans are [start, end, line, col] UTF-8 byte offsets,
 matching the lexer/store parity rules.

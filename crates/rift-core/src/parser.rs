@@ -1,4 +1,4 @@
-//! Indentation-aware Pratt parser (RUST_PORT.md §3.3) — transcription
+//! Indentation-aware Pratt parser (docs/rust-port.md §3.3) — transcription
 //! of `parser.py`. Contracts (req/ens) are the first indented lines of
 //! a function body; `async`/`extern`/`verify`/`par`/`old` are
 //! contextual idents resolved here, not in the lexer.

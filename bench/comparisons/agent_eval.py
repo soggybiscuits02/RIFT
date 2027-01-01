@@ -25,9 +25,9 @@ Turns = tool calls. Wall includes real socket/subprocess time.
 
 Tasks: 6 single-file fix-its, 1 Tier-2 @verify(bv) task, 2 multi-file
 projects (5 modules, ~70 functions each). Narrative + tables:
-bench/AGENT_EVAL.md. Raw data: bench/agent_eval_results.json.
+bench/comparisons/AGENT_EVAL.md. Raw data: bench/comparisons/agent_eval_results.json.
 
-Usage: python3 bench/agent_eval.py [--json out.json] [--quick]
+Usage: python3 bench/comparisons/agent_eval.py [--json out.json] [--quick]
 """
 import json
 import math
@@ -37,7 +37,7 @@ import sys
 import tempfile
 import time
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.join(ROOT, "src"))
 LAUNCHER = os.path.join(ROOT, "rift")
 
@@ -1065,7 +1065,7 @@ def _start_daemon():
         pass
     riftd_bin = env.get("RIFT_DAEMON_BIN")
     if riftd_bin:
-        # Rust daemon (RUST_PORT.md §5) in front, hidden Python daemon
+        # Rust daemon (docs/rust-port.md §5) in front, hidden Python daemon
         # behind it for test/prove/mutate proxying (§5.3).
         proxy_sock = os.path.join(d, "python-proxy.sock")
         proxy = subprocess.Popen([sys.executable, LAUNCHER, "daemon", proxy_sock, "."],

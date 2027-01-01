@@ -52,9 +52,9 @@ external crates — BLAKE2b and JSON are in-tree) transcribes it
 module-for-module; parity is enforced by the golden corpus, the
 cross-backend suite (Python interp ≡ Rust interp ≡ native ≡ WASI),
 binary-level CLI parity tests, and byte-identical generated C.
-`scripts/build-rift.sh` produces the single static `rift` binary
+`tools/build-rift.sh` produces the single static `rift` binary
 (cold start ~2 ms, no interpreter); `rift build --zipapp` packages
-the Python toolchain the other way. See [RUST_PORT.md](RUST_PORT.md).
+the Python toolchain the other way. See [rust-port.md](rust-port.md).
 
 | Python module | Rust crate | Responsibility |
 |---|---|---|
@@ -76,7 +76,7 @@ consume the *same* IR.
 ValIds; named locals are explicit slots. This avoids Phi-node
 machinery at branch merges (a slot store *is* the merge) while
 keeping the passes that matter (Perceus, fuel, elision) exact.
-Documented in SPEC.md §9 / rir.py docstring.
+Documented in spec.md §9 / rir.py docstring.
 
 **One `Ctx*` indirection.** All effects dispatch through
 `runtime.Ctx` (fuel, mem accounting, capability vtable, trace
@@ -121,10 +121,10 @@ and shrinks those to a minimal counterexample.
 Native codegen: RIR -> C -> gcc (native) and the same C via
 `zig cc` (WASI) — `cgen.py` / `rift-cgen`, byte-identical output.
 Measured on `bench/fib.rf` (30 x fib(22), best of 5, this sandbox;
-see `bench/RESULTS.md`): interpreter 10184.4 ms, native 5.6 ms,
+see `bench/comparisons/RESULTS.md`): interpreter 10184.4 ms, native 5.6 ms,
 native `--release` 1.0 ms (process-start floor), WASI under Node
 37.2 ms (scalar-specialized codegen; raw C ≈2 ms) — identical
-output on all backends, and identical trap behaviour per SPEC.md
+output on all backends, and identical trap behaviour per spec.md
 "Cross-backend semantics". The static Rust binary itself starts
 cold in ~2 ms and `check` auto-daemonizes to ~1 ms warm
 round-trips, removing interpreter startup from the agent loop. The same harness (`bench/bench.py`)
@@ -132,7 +132,7 @@ also tracks the agent metrics: context tokens for an edit task
 (raw file vs `rift slice` vs `rift map`, chars as the exact proxy)
 and edit-to-diagnosis latency via `rift patch --verify --agent`
 (bad edit rejected in ~73ms, file untouched — measured in
-`bench/RESULTS.md`).
+`bench/comparisons/RESULTS.md`).
 
 ## Roadmap (in order)
 
@@ -145,7 +145,7 @@ re-raised at join), the complete Rust port with zero-Python parity
 `@verify`/`@verify(bv)`/`@total` over the modelled subset plus
 compositional callee summaries with fuzz fallback, `@equiv`
 differential equivalence, and transactional `rift_tx` patching with
-spec locking. (Historical detail: `RUST_PORT.md`.)
+spec locking. (Historical detail: `rust-port.md`.)
 
 Remaining, in order:
 

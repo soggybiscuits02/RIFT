@@ -10,7 +10,7 @@ Prior same-runner runs (53004906863 EPYC 7763; 53105447988/53105911313
 EPYC 9V74) show the same ordering on every row and are recorded in the
 receipts. RIFT = `rift 0.5.1` binary (6,654,832 B). Blood = v0.0.28:
 wasm via `@sigmasd/blood-wasm` (interpreted) and the native LLVM build.
-Raw annotations: [`latency_receipts.json`](latency_receipts.json)
+Raw annotations: [`latency_receipts.json`](../latency_receipts.json)
 (`same_runner_ci_v2`). Full audit: [`BLOOD_WEAKPOINTS.md`](BLOOD_WEAKPOINTS.md)._
 
 ## 1. Same-runner table — interpreters (one run, one host, output-verified)

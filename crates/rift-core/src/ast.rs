@@ -1,4 +1,4 @@
-//! AST nodes (RUST_PORT.md §3.2) — 1:1 mirror of `ast_nodes.py`
+//! AST nodes (docs/rust-port.md §3.2) — 1:1 mirror of `ast_nodes.py`
 //! dataclass shapes, including Python's tagged-struct layout
 //! (`Expr { kind, span, value, args, a, b, items, params, body }`)
 //! rather than idiomatic per-variant payloads. The checker and

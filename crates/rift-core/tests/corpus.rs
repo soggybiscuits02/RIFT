@@ -1,4 +1,4 @@
-//! Golden-corpus parity (RUST_PORT.md §7.1/§7.2): token streams,
+//! Golden-corpus parity (docs/rust-port.md §7.1/§7.2): token streams,
 //! canonical fmt output, and BLAKE2b-16 source hashes must match
 //! `tests/golden/corpus.json` (the Python oracle export) exactly.
 //! AST-projection and diagnostic parity live in `golden_ast.rs`

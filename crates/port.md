@@ -5,7 +5,7 @@ Python reference (`../src/rift/`) with zero-Python parity: the
 static `rift` binary and `riftd` daemon produce byte-identical
 diagnostics, caches, generated C, and execution results to the
 Python toolchain on every surface. Status, parity contract, and
-history live in [`../RUST_PORT.md`](../RUST_PORT.md); this file is
+history live in [`../docs/rust-port.md`](../docs/rust-port.md); this file is
 the practical map — what each crate owns, how to build and test,
 and the rules that keep the two engines from drifting apart.
 
@@ -48,10 +48,8 @@ Key files when you need them:
 ## Build & test
 
 ```sh
-./scripts/install-rust.sh     # once, if cargo is absent (pinned 1.88.0 -> ~/.local/rust-1.88.0)
-export PATH="$HOME/.local/rust-1.88.0/bin:$PATH"
-
-./scripts/build-rift.sh       # static glibc binary (falls back to dynamic) -> target/release/rift
+# Rust 1.88+ on PATH (install via rustup: https://rustup.rs)
+./tools/build-rift.sh       # static glibc binary (falls back to dynamic) -> target/release/rift
 cargo build --release -p rift-cli -p riftd    # just the two binaries, dynamic
 cargo test --release                          # whole workspace
 cargo test -p rift-core                       # one crate
@@ -106,7 +104,7 @@ cargo test -p rift-core                       # one crate
    `python3 tests/export_golden.py` and commit the regenerated
    `tests/golden/corpus.json` (Rust `corpus.rs` reads the same file).
 6. **Accepted divergences** (do not "fix" without updating
-   `../RUST_PORT.md`): `import-py` on a missing file (Python
+   `../docs/rust-port.md`): `import-py` on a missing file (Python
    traceback vs clean error); zipapp archive bytes (entries,
    bundle, and behavior identical); z3 counterexample *values*
    for underdetermined models (statuses agree); Rust-only v0.5
@@ -123,7 +121,7 @@ cargo test -p rift-core                       # one crate
    scalar-path fns; emitted C differs from the Python emitter
    only for programs engaging it — feature-gated UL runtime
    section, behavior identical, adapter copy-back preserves
-   mutation visibility; see SPEC.md sec.11); native
+   mutation visibility; see docs/spec.md sec.11); native
    object-cache keys (Rust mixes `CGEN_EPOCH` — currently `cg2` —
    into `compile_c`'s `.o` key and the `run --native` binary tag
    — the frozen Python key has no epoch, so crossing engines
@@ -161,8 +159,8 @@ All of these carry the release version — update together:
 
 ## See also
 
-`../RUST_PORT.md` (status + parity contract + history) ·
-`../SPEC.md` (language definition) · `../ARCHITECTURE.md`
+`../docs/rust-port.md` (status + parity contract + history) ·
+`../docs/spec.md` (language definition) · `../docs/architecture.md`
 (design) · `../AGENTS.md` (invariants, incl. Rust parity) ·
 `../README.md` §"Integrating into your harness" (how agents and
 harnesses consume all of this).

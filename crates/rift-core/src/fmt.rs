@@ -1,4 +1,4 @@
-//! Canonical formatter (RUST_PORT.md §3.4) — transcription of
+//! Canonical formatter (docs/rust-port.md §3.4) — transcription of
 //! `fmt.py`. One byte-exact text per AST: `content_hash(format_item)`
 //! keys the store, so output must be byte-identical to Python's
 //! `format_source` on the golden corpus.

@@ -1,7 +1,7 @@
 # Backends & builds
 
 One program, four execution routes — **locked cross-backend
-semantics** (SPEC.md "Cross-backend semantics"): the same program
+semantics** (../spec.md "Cross-backend semantics"): the same program
 produces the same output (modulo timing/non-determinism sources
 themselves, e.g. `clock.now`) on every backend.
 

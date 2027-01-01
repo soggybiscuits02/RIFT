@@ -1,12 +1,14 @@
 # RIFT v0.4 — Locked Specification
 
+Status: normative (v0.4 language definition; v0.5.x Rust-only divergences in §11).
+
 RIFT is a programming language optimized for AI coding agents: minimal
 tokens, canonical byte-exact formatting, explicit effects/contracts,
 tiered verification, and a single-binary toolchain (`rift`).
 
 This document is the normative v0.4 spec for the implementations in
 `src/rift/` (Python reference) and `crates/` (Rust port) — both
-byte-identical on every shared surface (see RUST_PORT.md). Where the
+byte-identical on every shared surface (see rust-port.md). Where the
 implementation is a deliberate subset, it says so under
 *limitations* (§10). **v0.5** (Rust binary `0.5.0`; the Python engine
 stays frozen at v0.4) adds Rust-only surfaces — the
@@ -223,7 +225,7 @@ capabilities available through the sandbox harness.
 in O(1). `print` is never
 mock-intercepted: it always reaches the real output channel, so
 output inside a mock scope still prints. All capability calls dispatch through the pinned `Ctx`
-vtable (see ARCHITECTURE.md), which is also what makes sandboxed
+vtable (see architecture.md), which is also what makes sandboxed
 denial (`E903`), deterministic `record`/`replay` (`.rlog`), and
 MCP `@tool` firewalls possible without recompiling.
 
@@ -352,7 +354,7 @@ v0.5 Rust binary adds `refactor` — 26).
 
 Two entry points ship with identical agent/human rendering:
 `python3 -m rift` (the full surface) and the single static native
-binary `rift` (`crates/rift-cli`, built by `scripts/build-rift.sh`;
+binary `rift` (`crates/rift-cli`, built by `tools/build-rift.sh`;
 ~6 MB, no interpreter startup — cold start ~2 ms). The native
 binary implements the full surface — including the `mcp` public
 `@tool` server, `tools`, `bindgen`, `migrate`, `import-py`/
@@ -506,7 +508,7 @@ All three backends (interpreter, native, WASI) agree exactly:
   (`i64/u64/f64/bool` params+return, scalar-only bodies) compile to
   unboxed C helpers behind the usual `Val*` wrapper — semantics
   identical, measured native fib22×30 ≈ 5.6ms vs raw C ≈ 2ms
-  (sandbox, best-of-5 incl. startup; see bench/RESULTS.md).
+  (sandbox, best-of-5 incl. startup; see bench/comparisons/RESULTS.md).
 
 `tests/test_backends.py` runs the same programs on every available
 backend and asserts byte-identical stdout and trap lines.
@@ -629,7 +631,7 @@ that path; plain scalar void helpers stay boxed)). Everything in §§1–10 appl
   instead of boxed `Val`s — `indexget`/`indexset`/`len`/`push`/
   `slice`/`range`/for-iteration become raw pointer ops, so
   1M-element loops run at hand-written-C speed (`bench/vec_ul_sum.rf`:
-  native 4.4 ms vs 531 ms boxed; `bench/RESULTS.md`). The `Val*`
+  native 4.4 ms vs 531 ms boxed; `bench/comparisons/RESULTS.md`). The `Val*`
   adapter converts at the boundary and copies back mutations
   (push/indexset) a callee makes to `~[T]` params, preserving
   caller-visible mutation semantics (two aliased mutable params
