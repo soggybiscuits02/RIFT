@@ -71,37 +71,49 @@ static UL_f64 *ul_from_val_f64(Val *v, const char *sym) {
         u->elems[k] = v->elems[k]->tag == T_FLOAT ? v->elems[k]->f : (double)v->elems[k]->i;
     return u;
 }
-/* Narrow conversions range-check: out-of-range boxed values trap
-   E152 instead of silently truncating (layout selection, bet 2). */
+/* Narrow conversions are plain value-preserving widenings into
+   narrow storage only when the source is already narrow-typed
+   storage; adapters never emit these for params (narrow params
+   use UL_i64 storage — see scalar.rs), so no range trap exists
+   on this path: interpreter values are preserved exactly. */
 static UL_u8 *ul_from_val_u8(Val *v, const char *sym) {
+    (void)sym;
     if (!v || v->tag != T_LIST) return ul_new_u8(0);
     UL_u8 *u = ul_new_u8((uint64_t)v->len);
-    for (long k = 0; k < v->len; k++) {
-        long long x = (long long)v->elems[k]->i;
-        if (x < 0 || x > 255) trap_now("E152", "integer overflow", sym);
-        u->elems[k] = (uint8_t)x;
-    }
+    for (long k = 0; k < v->len; k++) u->elems[k] = (uint8_t)v->elems[k]->i;
     return u;
 }
 static UL_i32 *ul_from_val_i32(Val *v, const char *sym) {
+    (void)sym;
     if (!v || v->tag != T_LIST) return ul_new_i32(0);
     UL_i32 *u = ul_new_i32((uint64_t)v->len);
-    for (long k = 0; k < v->len; k++) {
-        long long x = (long long)v->elems[k]->i;
-        if (x < INT32_MIN || x > INT32_MAX) trap_now("E152", "integer overflow", sym);
-        u->elems[k] = (int32_t)x;
-    }
+    for (long k = 0; k < v->len; k++) u->elems[k] = (int32_t)v->elems[k]->i;
     return u;
 }
 static UL_u32 *ul_from_val_u32(Val *v, const char *sym) {
+    (void)sym;
     if (!v || v->tag != T_LIST) return ul_new_u32(0);
     UL_u32 *u = ul_new_u32((uint64_t)v->len);
-    for (long k = 0; k < v->len; k++) {
-        long long x = (long long)v->elems[k]->i;
-        if (x < 0 || x > 4294967295LL) trap_now("E152", "integer overflow", sym);
-        u->elems[k] = (uint32_t)x;
-    }
+    for (long k = 0; k < v->len; k++) u->elems[k] = (uint32_t)v->elems[k]->i;
     return u;
+}
+/* Widen a narrow list to UL_i64 storage (exact: narrow values are
+   in-range by construction). Used at scalar call sites passing a
+   narrow local to a ~[narrow] param (wide UL_i64 storage). */
+static UL_i64 *ul_widen_u8(UL_u8 *u) {
+    UL_i64 *r = ul_new_i64(u ? u->len : 0);
+    if (u) for (uint64_t k = 0; k < u->len; k++) r->elems[k] = (int64_t)u->elems[k];
+    return r;
+}
+static UL_i64 *ul_widen_i32(UL_i32 *u) {
+    UL_i64 *r = ul_new_i64(u ? u->len : 0);
+    if (u) for (uint64_t k = 0; k < u->len; k++) r->elems[k] = (int64_t)u->elems[k];
+    return r;
+}
+static UL_i64 *ul_widen_u32(UL_u32 *u) {
+    UL_i64 *r = ul_new_i64(u ? u->len : 0);
+    if (u) for (uint64_t k = 0; k < u->len; k++) r->elems[k] = (int64_t)u->elems[k];
+    return r;
 }
 
 static void ul_writeback_i64(Val *l, UL_i64 *u) {

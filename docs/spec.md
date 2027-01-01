@@ -643,12 +643,16 @@ that path; plain scalar void helpers stay boxed)). Everything in §§1–10 appl
   unproven store widens to `UL_i64` storage — identical semantics,
   never a silent truncation. Narrow-element arithmetic promotes
   to `i64` (runtime integers are i64-domain; narrow types are
-  range hints and never wrap, matching the interpreter). One
-  documented divergence: converting a boxed list that holds an
-  out-of-range element into narrow unboxed storage at the `Val*`
-  adapter traps `E152` (integer overflow) instead of truncating;
-  the interpreter runs the same program (widths are
-  checker-level there). `CGEN_EPOCH` `cg3` -> `cg4`.
+  range hints and never wrap, matching the interpreter). Narrow
+  **params** (`~[u8]`/`~[i32]`/`~[u32]`) always ride `UL_i64`
+  storage: boxed callers may hold out-of-range values (widths
+  are checker-level there), and wide storage plus exact
+  writeback preserves them — no boundary trap and no truncation
+  anywhere. A scalar caller passing a narrow local to a narrow
+  param widens a copy at the call site (`ul_widen_*`); when the
+  callee mutates that param the caller leaves the scalar path
+  instead, since mutation into narrow storage could not be
+  written back exactly. `CGEN_EPOCH` `cg3` -> `cg4`.
   Limits: heap `[T]` params stay boxed; list concatenation,
   `len` returned as `u64`, closures/captures, and
   non-scalar elements stay on the boxed path; `req`/`ens` fns

@@ -140,7 +140,15 @@ pub fn ul_sig_kind(p: &(String, Ty, String, bool)) -> Option<&'static str> {
         return None;
     }
     match &p.1 {
-        Ty::List(e) => ul_elem_kind_of_ty(e).and_then(ul_kind_of_elem),
+        // Narrow elem params (~[u8]/~[i32]/~[u32]) use wide UL_i64
+        // storage: boxed callers may legitimately hold out-of-range
+        // values (widths are checker-level), and wide storage (plus
+        // exact writeback) preserves them — narrow param storage
+        // would truncate or trap where the interpreter runs fine.
+        // Narrow locals keep narrow storage via proven stores.
+        Ty::List(e) => ul_elem_kind_of_ty(e)
+            .and_then(ul_kind_of_elem)
+            .map(|k| if is_narrow_ul(k) { "ul_i64" } else { k }),
         _ => None,
     }
 }
@@ -173,7 +181,9 @@ pub fn param_sig_kind(
         return None;
     }
     match &p.1 {
-        Ty::List(e) => ul_elem_kind_of_ty(e).and_then(ul_kind_of_elem),
+        Ty::List(e) => ul_elem_kind_of_ty(e)
+            .and_then(ul_kind_of_elem)
+            .map(|k| if is_narrow_ul(k) { "ul_i64" } else { k }),
         _ => None,
     }
 }
@@ -913,6 +923,13 @@ impl<'a> CGen<'a> {
                                                     changed = true;
                                                 }
                                                 regtypes.insert(sr, RegType::Kind(curk));
+                                                // Wide list arriving in a
+                                                // narrow slot (slice/range/
+                                                // load): validate its elem
+                                                // hull like any other store.
+                                                if is_narrow_ul(curk) {
+                                                    narrow_stores.push((sr, sr));
+                                                }
                                             }
                                         } else {
                                             return None;
@@ -1117,7 +1134,7 @@ impl<'a> CGen<'a> {
                             return None;
                         }
                         let mut ready = true;
-                        for (av, want) in args.iter().zip(cpk.iter()) {
+                        for (j, (av, want)) in args.iter().zip(cpk.iter()).enumerate() {
                             let ta = av.as_int().map(|v| v as i64).and_then(|x| regtypes.get(&x));
                             let ta = match ta {
                                 Some(x) => x,
@@ -1134,7 +1151,34 @@ impl<'a> CGen<'a> {
                                 }
                                 RegType::Kind(k) => {
                                     if k != want {
-                                        return None;
+                                        // Narrow arg to wide param: the
+                                        // emitter widens a copy
+                                        // (ul_widen_*). Sound only when
+                                        // the callee does not mutate that
+                                        // param — mutations must remain
+                                        // visible in the caller's storage,
+                                        // which a widened copy cannot
+                                        // write back exactly. Unknown
+                                        // callee meta: wait (`ready=false`).
+                                        let widenable =
+                                            *want == "ul_i64" && is_narrow_ul(k);
+                                        if !widenable {
+                                            return None;
+                                        }
+                                        match metas.get(&callee) {
+                                            Some(cm) => {
+                                                if cm.mutates
+                                                    .get(j)
+                                                    .cloned()
+                                                    .unwrap_or(false)
+                                                {
+                                                    return None;
+                                                }
+                                            }
+                                            None => {
+                                                ready = false;
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -2006,7 +2050,22 @@ impl<'a> CGen<'a> {
                 let args: Vec<String> = crate::iarr(inst, "args")
                     .iter()
                     .zip(cpk.iter())
-                    .map(|(av, k)| format!("({})v{}", scalar_ctype(k), av.as_int().map(|v| v as i64).unwrap_or(0)))
+                    .map(|(av, k)| {
+                        let r = av.as_int().map(|v| v as i64).unwrap_or(0);
+                        let ak = match regtypes.get(&r) {
+                            Some(RegType::Kind(kk)) => Some(*kk),
+                            _ => None,
+                        };
+                        match ak {
+                            // Narrow arg -> wide param: widen a copy
+                            // (callers reaching here proved the callee
+                            // does not mutate this param).
+                            Some(ak) if ak != *k && is_narrow_ul(ak) && *k == "ul_i64" => {
+                                format!("ul_widen_{}(v{})", ul_elem(ak), r)
+                            }
+                            _ => format!("({})v{}", scalar_ctype(k), r),
+                        }
+                    })
                     .collect();
                 if scalar_sig_type(&csig.ret) == Some("void") {
                     l.push(format!("    {}_s({});", sy(&callee), args.join(", ")));

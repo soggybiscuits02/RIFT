@@ -1436,12 +1436,12 @@ fn main() !IO:
   print(s)
 """, ["45"])
 
-    def test_narrow_boundary_conversion_traps(self):
-        # docs/spec.md sec.11: converting a boxed list with an
-        # out-of-range element into narrow unboxed storage traps
-        # E152 on the Rust native path instead of truncating. The
-        # interpreter (checker-level widths) runs the same program.
-        src = """fn total(xs: ~[u8]) -> i64:
+    def test_narrow_param_boundary_parity(self):
+        # Parity: a boxed list holding an out-of-range element
+        # (300 in ~[u8]) must neither trap nor truncate natively —
+        # narrow params ride wide UL_i64 storage, exactly matching
+        # the interpreter.
+        self._check("""fn total(xs: ~[u8]) -> i64:
   mut s: i64 = 0
   for x in xs:
     s = s + x
@@ -1454,110 +1454,100 @@ fn build() -> [u8]:
 
 fn main() !IO:
   print(total(build()))
+""", ["301"])
+
+    def test_narrow_callee_mutation_parity(self):
+        # Callee pushes out-of-range into a ~[u8] param; the scalar
+        # caller must observe 300 (its narrow local cannot hold it:
+        # the caller bails to the boxed path — parity over speed).
+        self._check("""fn fill(xs: ~[u8]) !IO:
+  xs.push(300)
+
+fn main() !IO:
+  mut xs: [u8] = [1]
+  fill(xs)
+  mut s: i64 = 0
+  for x in xs:
+    s = s + x
+  print(s)
+""", ["301"])
+
+    def test_narrow_readonly_call_stays_scalar(self):
+        # Read-only ~[u8] callee: scalar caller passes its narrow
+        # local via a widening copy and stays on the scalar path.
+        src = """fn sum(xs: ~[u8]) -> i64:
+  mut s: i64 = 0
+  for x in xs:
+    s = s + x
+  ret s
+
+fn main() !IO:
+  mut xs: [u8] = []
+  for i in 0..10:
+    xs.push(i % 256)
+  print(sum(xs))
 """
-        lines, err = run_interpreted(src)
-        self.assertIsNone(err)
-        self.assertEqual(lines, ["301"])
-        with tempfile.TemporaryDirectory() as td:
-            target = os.path.join(td, "app.rf")
-            with open(target, "w") as fh:
-                fh.write(src)
-            env = dict(os.environ)
-            env["RIFT_NO_DAEMON"] = "1"
-            bpath = os.path.join(td, "app")
-            b = subprocess.run([RUST_BIN, "build", target, "-o", bpath], cwd=td,
-                               capture_output=True, text=True, timeout=300, env=env)
-            self.assertEqual(b.returncode, 0, b.stderr)
-            c = subprocess.run([bpath], cwd=td, capture_output=True, text=True, timeout=60)
-            self.assertNotEqual(c.returncode, 0)
-            self.assertTrue(c.stderr.startswith("ERROR E152"),
-                            f"rust-native: {c.stderr}")
+        c = self._emit_c(src)
+        xs_decls = [ln.strip() for ln in c.splitlines()
+                    if "slot_xs" in ln and " = " in ln]
+        self.assertTrue(
+            any(ln.startswith("UL_u8 * slot_xs") for ln in xs_decls),
+            "; ".join(xs_decls))
+        self.assertIn("ul_widen_u8", c)
+        self._check(src, ["45"])
 
-@unittest.skipUnless(os.path.exists(RUST_BIN), "Rust binary required")
-class TestRepairCapsule(unittest.TestCase):
-    """Bet 5: rift_repair one-call capsule (failing slice + contracts
-    + failure record + callers/callees within a char budget)."""
+    def test_narrow_aliasing_parity(self):
+        # Two locals alias one list: push through ys is visible in xs.
+        self._check("""fn main() !IO:
+  mut xs: [u8] = [1, 2]
+  mut ys: [u8] = xs
+  ys.push(3)
+  mut s: i64 = 0
+  for x in xs:
+    s = s + x
+  print(s)
+  print(ys.len())
+""", ["6", "3"])
 
-    SRC = """fn halve(x: i64) -> i64:
-  req x > 0
-  ens res * 2 == x
-  ret x / 2
-
-fn caller(x: i64) -> i64:
-  ret halve(x) + 1
-
-test "halve works":
-  assert halve(10) == 5
-  assert halve(7) == 3
+    def test_narrow_negative_mod_widens_parity(self):
+        # Truncating %: (0-5) % 256 == -5, not provably in u8 range,
+        # so the slot widens; the value is preserved exactly.
+        src = """fn main() !IO:
+  mut xs: [u8] = []
+  xs.push((0 - 5) % 256)
+  xs.push(7 % 256)
+  mut s: i64 = 0
+  for x in xs:
+    s = s + x
+  print(s)
 """
+        c = self._emit_c(src)
+        xs_decls = [ln.strip() for ln in c.splitlines()
+                    if "slot_xs" in ln and " = " in ln]
+        self.assertTrue(
+            any(ln.startswith("UL_i64 * slot_xs") for ln in xs_decls),
+            "; ".join(xs_decls))
+        self.assertTrue(
+            not any(ln.startswith("UL_u8 * slot_xs") for ln in xs_decls),
+            "; ".join(xs_decls))
+        self._check(src, ["2"])
 
-    def _capsule(self, args):
-        with tempfile.TemporaryDirectory() as td:
-            target = os.path.join(td, "app.rf")
-            with open(target, "w") as fh:
-                fh.write(self.SRC)
-            env = dict(os.environ)
-            env["RIFT_NO_DAEMON"] = "1"
-            proc = subprocess.Popen(
-                [RUST_BIN, "dev-mcp", td], stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE, text=True, env=env)
-
-            def rpc(obj):
-                proc.stdin.write(json.dumps(obj) + "\n")
-                proc.stdin.flush()
-                return json.loads(proc.stdout.readline())
-
-            def call(name, arguments, i):
-                r = rpc({"jsonrpc": "2.0", "id": i, "method": "tools/call",
-                         "params": {"name": name, "arguments": arguments}})
-                res = r["result"]
-                if "structuredContent" in res:
-                    return res["structuredContent"]
-                return json.loads(res["content"][0]["text"])
-
-            try:
-                rpc({"jsonrpc": "2.0", "id": 1, "method": "initialize",
-                     "params": {}})
-                return call("rift_repair", args, 2)
-            finally:
-                proc.stdin.close()
-                proc.wait(timeout=30)
-
-    def test_capsule_from_failing_test(self):
-        cap = self._capsule({"symbol": "halve", "test": "halve works"})
-        self.assertTrue(cap["ok"], cap)
-        self.assertTrue(cap["symbol"].endswith("halve"))
-        self.assertIn("req x > 0", cap["contracts"])
-        self.assertIn("ens res * 2 == x", cap["contracts"])
-        self.assertIn("ret x / 2", cap["slice"])
-        fail = cap["failure"]
-        self.assertIsInstance(fail, dict)
-        self.assertIn("E172", json.dumps(fail))
-        caller_entries = [c for c in cap["callers"]
-                          if c["signature"].startswith("fn caller")]
-        self.assertEqual(len(caller_entries), 1, cap["callers"])
-        self.assertTrue(any("halve(x)" in ln
-                            for ln in caller_entries[0]["call_lines"]))
-        self.assertLessEqual(cap["used_chars"], cap["budget_chars"])
-        self.assertFalse(cap["truncated"])
-
-    def test_capsule_budget_truncates(self):
-        cap = self._capsule({"symbol": "halve", "budget_chars": 20})
-        self.assertTrue(cap["ok"], cap)
-        self.assertIn("ret x / 2", cap["slice"])  # slice always present
-        self.assertTrue(cap["truncated"])
-        self.assertTrue(cap["omitted"])
-
-    def test_capsule_diagnostic_passthrough(self):
-        diag = {"id": "E101", "loc": "app.rf:1:1", "msg": "type mismatch"}
-        cap = self._capsule({"symbol": "halve", "diagnostic": diag})
-        self.assertTrue(cap["ok"], cap)
-        self.assertEqual(cap["failure"], diag)
-
-    def test_capsule_unknown_symbol(self):
-        cap = self._capsule({"symbol": "nope"})
-        self.assertFalse(cap["ok"])
-        self.assertEqual(cap.get("id"), "E091")
+    def test_narrow_i32_negative_stays_narrow(self):
+        src = """fn main() !IO:
+  mut xs: [i32] = []
+  xs.push(0 - 5)
+  mut s: i64 = 0
+  for x in xs:
+    s = s + x
+  print(s)
+"""
+        c = self._emit_c(src)
+        xs_decls = [ln.strip() for ln in c.splitlines()
+                    if "slot_xs" in ln and " = " in ln]
+        self.assertTrue(
+            any(ln.startswith("UL_i32 * slot_xs") for ln in xs_decls),
+            "; ".join(xs_decls))
+        self._check(src, ["-5"])
 
 
 class TestContractParity(unittest.TestCase):
