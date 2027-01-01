@@ -704,15 +704,12 @@ impl DevMcp {
                         Ok(t) => t,
                         Err(_) => continue,
                     };
-                    let signature = cslice
-                        .lines()
-                        .next()
-                        .unwrap_or("")
-                        .trim()
-                        .to_string();
+                    let signature = slice_signature(&cslice);
                     let call_lines: Vec<String> = cslice
                         .lines()
-                        .filter(|ln| ln.contains(&needle))
+                        .filter(|ln| {
+                            !ln.trim_start().starts_with('#') && ln.contains(&needle)
+                        })
                         .map(|ln| ln.trim().to_string())
                         .collect();
                     let entry = obj(vec![
@@ -738,7 +735,7 @@ impl DevMcp {
                 let sig = match self.with_store(&target, |store| {
                     store.slice(&callee).map_err(|e| CallErr::Key(e.0))
                 }) {
-                    Ok(t) => t.lines().next().unwrap_or("").trim().to_string(),
+                    Ok(t) => slice_signature(&t),
                     Err(_) => continue,
                 };
                 let entry = obj(vec![("symbol", js(&callee)), ("signature", js(&sig))]);
@@ -2866,6 +2863,18 @@ fn collect_callees_stmts(
             }
         }
     }
+}
+
+/// Signature line of a slice: slices carry `# SLICE`/`# sig`
+/// header lines before the source, so take the first `fn ` line.
+fn slice_signature(slice_text: &str) -> String {
+    for ln in slice_text.lines() {
+        let t = ln.trim_start();
+        if t.starts_with("fn ") {
+            return t.trim().to_string();
+        }
+    }
+    slice_text.lines().next().unwrap_or("").trim().to_string()
 }
 
 fn compute_impact(target: &str, symbol: &str) -> Result<Json, ImpactErr> {
