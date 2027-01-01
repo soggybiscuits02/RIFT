@@ -1329,9 +1329,26 @@ fn main() !IO:
   print(s)
 """)
         # (the range-temp __arr slot is legitimately UL_i64)
-        decls = [ln.strip() for ln in c.splitlines() if " slot_" in ln]
-        self.assertIn("UL_u8 * slot_xs", c, "\n".join(decls))
-        self.assertNotIn("UL_i64 * slot_xs", c, "\n".join(decls))
+        xs_lines = "; ".join(ln.strip() for ln in c.splitlines()
+                             if "slot_xs" in ln)
+        self.assertIn("UL_u8 * slot_xs", c, xs_lines)
+        self.assertNotIn("UL_i64 * slot_xs", c, xs_lines)
+
+    def test_narrow_u8_const_mod_proven(self):
+        # Isolation probe: % range propagation without slot loads.
+        c = self._emit_c("""fn main() !IO:
+  mut xs: [u8] = []
+  xs.push(200 % 256)
+  xs.push(3)
+  mut s: i64 = 0
+  for x in xs:
+    s = s + x
+  print(s)
+""")
+        xs_lines = "; ".join(ln.strip() for ln in c.splitlines()
+                             if "slot_xs" in ln)
+        self.assertIn("UL_u8 * slot_xs", c, xs_lines)
+        self.assertNotIn("UL_i64 * slot_xs", c, xs_lines)
 
     def test_narrow_u8_proven_parity(self):
         self._check("""fn main() !IO:
