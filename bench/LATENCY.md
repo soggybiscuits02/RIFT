@@ -17,7 +17,7 @@ Raw annotations: [`latency_receipts.json`](latency_receipts.json)
 
 | Lane | Workload | RIFT interp/binary | Blood (wasm, interpreted) | Verdict |
 |---|---|---|---|---|
-| Warm check | small file, repeated (median) | **1.62 ms** (daemon) | 411.57 ms | **RIFT ~250×** |
+| Warm check | small file, repeated (median) | **1.62 ms** (daemon) | 411.57 ms | RIFT ahead (wasm lane — see §1b for the native cold-check comparison, ~9×) |
 | Edit→verify cycle | broken↔fixed edit, check (+test) | **8.79 ms** incl. 2 test runs (median of 15) | 236.85 ms, checks only (median of 9) | **RIFT ~27× doing more work** |
 | Whole-file check ~10k lines | generated corpus | **66 ms** cold, fresh process (10,004 lines, median of 3) | 858.23 ms warm (10,002 lines, median of 3) | **RIFT ~13×** |
 | Whole-file check ~50k lines | generated corpus | **363 ms** cold, fresh process (50,003 lines, median of 3) | 3501.31 ms warm (50,002 lines, median of 3) | **RIFT ~9.6×** |
@@ -36,6 +36,8 @@ Blood 293–412 ms; fib interp Blood ahead warm on all three runs
 
 ## 1b. Native vs native (same run — the fair compiled tier)
 
+Canonical v2 run 53106181347 except the vec_sum row (³ above).
+
 Blood native = `blood build --release` (project form; 0.0.28 requires a
 workspace for build/check) then run the artifact; RIFT native =
 `rift build --release`. Harness: `bench/blood/native_bench.sh`. Build
@@ -48,16 +50,18 @@ toolchain-store init in a fresh environment).
 | Cold check ~50k | whole file, cold | **363 ms** fresh process | 1482 ms first check (cold store) | **RIFT ~4.1×** |
 | Warm check | small file | **1.62 ms** daemon (persistent, no spawn) | ~10 ms warm-store (spawn + store hit, size-independent) | **RIFT ~6×** |
 | fib run | 30 × fib(22) | **5 ms** | 8 ms | parity class |
-| vec_sum run | 1M pushes + sum | 560 ms (boxed lists) | **11 ms** | **Blood ~51× on this workload**¹ |
+| vec_sum run | 1M pushes + sum | **17 ms** (automatic unboxing³) | 11 ms | parity class (~1.5×; both near spawn floor) |
 | Map run | 20k + 20k, Σ-verified | 17 ms | **6 ms** | **Blood ~2.8×** |
 | Build time | per workload | 171–875 ms² | 231–371 ms | comparable class |
 | Output binary | per workload | 25,976–26,128 B | 105,576–125,360 B | **RIFT ~4–5× smaller** |
 | `blood run` invoice | compile(cached)+run | n/a (explicit build model) | 11–16 ms | Blood dev-loop lane |
 
-¹ Disclosure: `bench/vec_sum.rf` uses boxed lists; RIFT's unboxed `~[T]`
-path (`vec_ul_sum.rf`) measured 4.4 ms in the sandbox (RESULTS.md) but
-was **not** re-run same-runner — the row above is the boxed workload as
-written, published as-is. ² RIFT fib build ranged 309–875 ms across the
+³ Automatic unboxing (2027-01-01, run 53142863912, Xeon Platinum
+8573C): Rust cgen now unboxes plain homogeneous numeric locals in
+void helpers that engage the unboxed-list path — `vec_sum.rf` as
+written went from 560 ms boxed (run 53106181347) to 17 ms, traps
+(E152 overflow / E150 index) preserved and parity-tested. Explicit
+`~[T]` sandbox appendix unchanged. ² RIFT fib build ranged 309–875 ms across the
 three native-lane runs (runner variance); hello build 171–205 ms.
 
 Reading the native check lanes honestly: Blood's warm-store check is

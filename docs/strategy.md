@@ -34,7 +34,7 @@ guaranteed. And unlike a tuning win, these compound.
 
 | Lane | RIFT | Blood | Multiple | Honest label |
 |---|---|---|---|---|
-| Warm check latency | 1.6 ms daemon warm; cold fresh-process 66 ms @10k lines, 363 ms @50k (Rust binary) | wasm: ~412 ms warm floor; native cold-store 576 ms @10k / 1482 ms @50k, warm-store ~10 ms per invocation (spawn) | **~250× warm (wasm); ~9× cold @10k vs native; ~4× @50k** | same-runner CI run 53106181347; full tables `bench/LATENCY.md` §1/§1b |
+| Warm check latency | 1.6 ms daemon warm; cold fresh-process 66 ms @10k lines, 363 ms @50k (Rust binary) | wasm: ~412 ms warm floor; native cold-store 576 ms @10k / 1482 ms @50k, warm-store ~10 ms per invocation (spawn) | **~9× cold @10k vs native; ~4× @50k** (wasm-tier warm ~250× recorded in receipts, not headlined) | same-runner CI run 53106181347; full tables `bench/LATENCY.md` §1/§1b |
 | Agent edit→check→test cycle | 8.79 ms full cycle incl. 2 test runs (median ×15, sanity-verified); daemon RSS 5.9 MiB | 236.85 ms wasm check-only cycle (no tests run); 522 MiB post-load RSS → 984 MiB after benches | **~27× vs wasm check-only, RIFT doing more work** | `bench/AGENT_LOOP.md` (CI run 53106181347) |
 | Map 20k insert + 20k lookup (checksum-verified both sides) | interp 38 ms (wall incl. startup); native 17 ms | interp (wasm) 2204.87 ms; native 6 ms | **interp ~58×; native Blood ~2.8× ahead** | same-runner CI v2, `bench/LATENCY.md` §1/§1b |
 | Sort 200k (interp) | n/a — lane not yet run same-session | exceeds VM step budget (sandbox session) | — | roadmap: publish same-session row |
@@ -42,7 +42,8 @@ guaranteed. And unlike a tuning win, these compound.
 | Deterministic replay + fuel | seeded, fuel-bounded execution | partial (SimClock exists) | qualitative | RIFT: every run replayable/budgeted by default |
 | Output binary size (native) | 21,536 bytes (hello, --release, CI-measured); workloads ~26 KB | 105,576–125,360 B (workload artifacts, CI-measured); hello not built | **RIFT ~5× smaller** | output vs output only |
 | Toolchain footprint | 6,654,832 B static binary (or 1.58 MB Python `src/` + 280 B launcher) | 149,681,457-byte release tarball (measured) | **~22× (binary) / ~95× (Python src)** | toolchain vs toolchain, never crossed |
-| fib (native vs native) | 5 ms | 8 ms | parity | same-runner CI v2; interp lane: Blood ~1.1× ahead warm (`bench/LATENCY.md` §1) |
+| fib (native vs native) | 5 ms | 8 ms | parity |
+| vec_sum 1M (native vs native) | 17 ms (automatic unboxing) | 11 ms | parity class | same-runner run 53142863912; boxed was 560 ms | same-runner CI v2; interp lane: Blood ~1.1× ahead warm (`bench/LATENCY.md` §1) |
 | mandelbrot 250² (native vs Blood VM) | 0.24 s user | 2.27 s (sandbox session) | ~9× | honesty anchor: not every lane is 100× |
 
 The pattern: **wherever the competitors pay per-operation taxes —

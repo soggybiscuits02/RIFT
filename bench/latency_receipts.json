@@ -326,5 +326,35 @@
     "note": "Check/build lanes fixed (big10k first 543ms, big50k first 1296ms, warm 10ms; fib run 7ms, map run 6ms). Vec lane broken by filename typo (vec.blood vs vec_sum.blood), fixed in 56f6e65."
    }
   ]
+ },
+ "same_runner_ci_v3": {
+  "run_id": 53142863912,
+  "run_url": "https://github.com/soggybiscuits02/RIFT/actions/runs/53142863912",
+  "commit": "04feb40",
+  "date": "2027-01-01",
+  "host_cpu": "INTEL(R) XEON(R) PLATINUM 8573C",
+  "jobs": {
+   "test": "success",
+   "rust": "success",
+   "windows-build": "success"
+  },
+  "note": "Automatic unboxing: vec_sum.rf (plain [i64] local in main) 17ms native same-runner vs Blood native 11ms (boxed was 560ms in v2). Scalar indexget/indexset always bounds-check now (elision unsound after slice assign).",
+  "rift_native": {
+   "fib_run_ms": 6,
+   "vec_sum_run_ms": 17,
+   "vec_sum_bin_bytes": 21520,
+   "map20k_run_ms": 17,
+   "hello_bytes": 21536
+  },
+  "blood_native": {
+   "fib_run_ms": 8,
+   "vec_run_ms": 11,
+   "map20k_run_ms": 7
+  },
+  "daemon_rss_mib": 5.5,
+  "cold_check_ms": {
+   "big10k": 70,
+   "big50k": 391
+  }
  }
 }
