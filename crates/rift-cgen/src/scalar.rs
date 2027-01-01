@@ -1663,15 +1663,17 @@ impl<'a> CGen<'a> {
                 }
             }
             "indexget" => {
+                // Always bounds-check in the scalar path (the boxed
+                // runtime index_get does too): Tier-0 elision proofs
+                // (the RIR `elided` flag) are not invalidated by a
+                // later slice assignment, so trusting them here
+                // would read out of bounds.
                 let arr = ii(inst, "arr");
                 let idx = ii(inst, "idx");
-                let elided = matches!(ig(inst, "elided"), Some(Json::Bool(true)));
-                if !elided {
-                    l.push(format!(
-                        "    {{ long long __i = (long long)v{}; if (__i < 0 || __i >= (long long)v{}->len) {{ char m[128]; snprintf(m, sizeof(m), \"index out of bounds: %lld (len %lld)\", __i, (long long)v{}->len); trap_now(\"E150\", m, {}); }} }}",
-                        idx, arr, arr, sym
-                    ));
-                }
+                l.push(format!(
+                    "    {{ long long __i = (long long)v{}; if (__i < 0 || __i >= (long long)v{}->len) {{ char m[128]; snprintf(m, sizeof(m), \"index out of bounds: %lld (len %lld)\", __i, (long long)v{}->len); trap_now(\"E150\", m, {}); }} }}",
+                    idx, arr, arr, sym
+                ));
                 l.push(format!(
                     "    v{} = v{}->elems[(uint64_t)v{}];",
                     dst, arr, idx
@@ -1685,13 +1687,10 @@ impl<'a> CGen<'a> {
                     Some(RegType::Kind(k)) => *k,
                     _ => "ul_i64",
                 };
-                let elided = matches!(ig(inst, "elided"), Some(Json::Bool(true)));
-                if !elided {
-                    l.push(format!(
-                        "    {{ long long __i = (long long)v{}; if (__i < 0 || __i >= (long long)v{}->len) {{ char m[128]; snprintf(m, sizeof(m), \"index out of bounds: %lld (len %lld)\", __i, (long long)v{}->len); trap_now(\"E150\", m, {}); }} }}",
-                        idx, arr, arr, sym
-                    ));
-                }
+                l.push(format!(
+                    "    {{ long long __i = (long long)v{}; if (__i < 0 || __i >= (long long)v{}->len) {{ char m[128]; snprintf(m, sizeof(m), \"index out of bounds: %lld (len %lld)\", __i, (long long)v{}->len); trap_now(\"E150\", m, {}); }} }}",
+                    idx, arr, arr, sym
+                ));
                 l.push(format!(
                     "    v{}->elems[(uint64_t)v{}] = ({})v{};",
                     arr,
