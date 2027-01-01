@@ -168,7 +168,8 @@ def main() -> int:
                     ("c", c_src(ctype, cfill, 40), "gcc", row["c_ms"]),
                     ("rust", rust_src(rtype, rsfill, 40), "rustc", row["rust_ms"]),
                 ):
-                    f40 = os.path.join(td, f"vec_{key}_{label}40.src")
+                    ext = "c" if cc == "gcc" else "rs"
+                    f40 = os.path.join(td, f"vec_{key}_{label}40.{ext}")
                     x40 = os.path.join(td, f"vec_{key}_{label}40")
                     with open(f40, "w") as fh:
                         fh.write(src40)
@@ -178,8 +179,11 @@ def main() -> int:
                     else:
                         subprocess.run(["rustc", "-O", "-o", x40, f40],
                                        check=True, capture_output=True, text=True)
-                    t40, _, _ = best_wall([x40])
-                    row["slope"][label] = round((t40 - base) / 36.0, 3)
+                    try:
+                        t40, _, _ = best_wall([x40])
+                        row["slope"][label] = round((t40 - base) / 36.0, 3)
+                    except Exception as e:
+                        row["slope"][label] = f"err:{e}"
                 rf40 = os.path.join(td, f"vec_{key}_after40.rf")
                 ax40 = os.path.join(td, f"vec_{key}_after40")
                 with open(rf40, "w") as fh:
@@ -187,9 +191,12 @@ def main() -> int:
                 subprocess.run([after_bin, "build", rf40, "-o", ax40],
                                check=True, capture_output=True, text=True,
                                env=dict(os.environ, RIFT_NO_DAEMON="1"))
-                t40, _, _ = best_wall([ax40])
-                row["slope"]["rift_after"] = round(
-                    (t40 - row["rift_after_ms"]) / 36.0, 3)
+                try:
+                    t40, _, _ = best_wall([ax40])
+                    row["slope"]["rift_after"] = round(
+                        (t40 - row["rift_after_ms"]) / 36.0, 3)
+                except Exception as e:
+                    row["slope"]["rift_after"] = f"err:{e}"
         # Startup row: hello-world process wall (best of 9).
         startups = {}
         h_rf = os.path.join(td, "hello.rf")
