@@ -95,7 +95,7 @@ check_lane() { # $1=prefix $2=srcfile
     local rel
     rel=$(python3 -c "import os,sys;print(os.path.relpath(sys.argv[1],sys.argv[2]))" "$CMAIN" "$CPROOT" 2>/dev/null)
     res=$(time_run_in "$CPROOT" 1 /tmp/nb_out "$BLOOD" check "$rel"); first_ms=${res%% *}; first_rc=${res##* }
-    if [ "$first_rc" = 0 ]; then js check_form "project-path"; fi
+    if [ "$first_rc" = 0 ]; then CHECKFORM="project-path"; fi
   fi
   if [ "$first_rc" != 0 ]; then
     js ${pre}_check_error "$(san "$(err1_in "$CPROOT" "$BLOOD" check)")"; return
@@ -105,7 +105,7 @@ check_lane() { # $1=prefix $2=srcfile
   jf ${pre}_check_warm_ms "${res%% *}"
   if [ "${res##* }" != 0 ]; then js ${pre}_check_error "$(san "$(err1_in "$CPROOT" "$BLOOD" check)")"; fi
 }
-if [ -n "$CPROOT" ]; then js check_form "project"; fi
+CHECKFORM="project"
 check_lane fib bench/blood/fib.blood
 for spec in big10k big50k; do
   f="$LATCORPUS/$spec.blood"
@@ -118,8 +118,9 @@ for spec in big10k big50k; do
 done
 
 declare -A BWANT=( [fib]=531330 [vec]=499500000 [map20k]=199990000 )
+declare -A BSRC=( [fib]=fib [vec]=vec_sum [map20k]=map20k )
 for w in fib vec map20k; do
-  src="bench/blood/$w.blood"; want=${BWANT[$w]}; out="/tmp/blood_native_$w"
+  src="bench/blood/${BSRC[$w]}.blood"; want=${BWANT[$w]}; out="/tmp/blood_native_$w"
   # blood run invoice (compile+run; warm cache after warm-up build)
   res=$(time_run 3 /tmp/nb_out "$BLOOD" run --release "$src")
   if [ "${res##* }" != 0 ]; then res=$(time_run 3 /tmp/nb_out "$BLOOD" run "$src"); fi
@@ -159,6 +160,7 @@ for w in fib vec map20k; do
     js ${w}_build_error "$(san "$(err1 "$BLOOD" build --release "$src" -o "$out")")"
   fi
 done
+js check_form "$CHECKFORM"
 echo "{\"blood_native\": {$J}}"
 
 # ---------------- RIFT native ----------------
