@@ -20,10 +20,14 @@ pub fn scalar_ctype(kind: &str) -> &'static str {
         "f64" => "double",
         "bool" => "int",
         "u8" => "uint8_t",
+        "i32" => "int32_t",
+        "u32" => "uint32_t",
         "ul_i64" => "UL_i64 *",
         "ul_u64" => "UL_u64 *",
         "ul_f64" => "UL_f64 *",
         "ul_u8" => "UL_u8 *",
+        "ul_i32" => "UL_i32 *",
+        "ul_u32" => "UL_u32 *",
         "void" => "void",
         _ => "int64_t",
     }
@@ -88,6 +92,8 @@ pub fn ul_elem_kind_of_ty(ty: &Ty) -> Option<&'static str> {
         Ty::Int(false, 64) => Some("u64"),
         Ty::Float(64) => Some("f64"),
         Ty::Int(false, 8) => Some("u8"),
+        Ty::Int(true, 32) => Some("i32"),
+        Ty::Int(false, 32) => Some("u32"),
         _ => None,
     }
 }
@@ -98,6 +104,8 @@ pub fn ul_kind_of_elem(ek: &str) -> Option<&'static str> {
         "u64" => Some("ul_u64"),
         "f64" => Some("ul_f64"),
         "u8" => Some("ul_u8"),
+        "i32" => Some("ul_i32"),
+        "u32" => Some("ul_u32"),
         _ => None,
     }
 }
@@ -113,6 +121,8 @@ pub fn ul_elem(ulk: &'static str) -> &'static str {
         "ul_u64" => "u64",
         "ul_f64" => "f64",
         "ul_u8" => "u8",
+        "ul_i32" => "i32",
+        "ul_u32" => "u32",
         _ => "i64",
     }
 }
@@ -174,6 +184,8 @@ pub fn ul_const_fits(cv: &Json, ek: &str) -> bool {
         "u64" => matches!(cv, Json::Int(i) if sc_fits(*i, "u64")),
         "f64" => matches!(cv, Json::Int(_) | Json::Float(_)),
         "u8" => matches!(cv, Json::Int(i) if *i >= 0 && *i <= 255),
+        "i32" => matches!(cv, Json::Int(i) if *i >= -2147483648 && *i <= 2147483647),
+        "u32" => matches!(cv, Json::Int(i) if *i >= 0 && *i <= 4294967295),
         _ => false,
     }
 }
@@ -189,7 +201,7 @@ pub fn ul_elem_ok(t: &RegType, ek: &str) -> bool {
 /// Index/length register: i64/u64/u8 kind or an int const.
 pub fn int_reg_ok(t: &RegType) -> bool {
     match t {
-        RegType::Kind(k) => matches!(*k, "i64" | "u64" | "u8"),
+        RegType::Kind(k) => matches!(*k, "i64" | "u64" | "u8" | "i32" | "u32"),
         RegType::Const(cv) => matches!(cv, Json::Int(_)),
     }
 }
@@ -310,7 +322,123 @@ pub fn sc_unify_kind(kind: &str, v: &Json) -> Option<&'static str> {
             Json::Bool(_) => Some("bool"),
             _ => None,
         },
+        "u8" => match v {
+            Json::Int(i) if *i >= 0 && *i <= 255 => Some("u8"),
+            _ => None,
+        },
+        "i32" => match v {
+            Json::Int(i) if *i >= -2147483648 && *i <= 2147483647 => Some("i32"),
+            _ => None,
+        },
+        "u32" => match v {
+            Json::Int(i) if *i >= 0 && *i <= 4294967295 => Some("u32"),
+            _ => None,
+        },
         _ => None,
+    }
+}
+
+/// Narrow elem kinds promote to i64 in scalar arithmetic: RIFT
+/// runtime integers are i64-domain (narrow types are range hints,
+/// values are not masked), so `u8 + u8` must not wrap at 8 bits.
+pub fn sc_promote(k: &'static str) -> &'static str {
+    match k {
+        "u8" | "i32" | "u32" => "i64",
+        _ => k,
+    }
+}
+
+/// Unboxed-list kind backed by narrow storage (vs i64/u64/f64 wide).
+pub fn is_narrow_ul(k: &str) -> bool {
+    matches!(k, "ul_u8" | "ul_i32" | "ul_u32")
+}
+
+/// Inclusive value range of an elem kind.
+pub fn elem_range(ek: &str) -> (i128, i128) {
+    match ek {
+        "u8" => (0, 255),
+        "i32" => (-2147483648, 2147483647),
+        "u32" => (0, 4294967295),
+        "u64" => (0, (1i128 << 64) - 1),
+        "f64" => (i128::MIN, i128::MAX),
+        _ => (-(1i128 << 63), (1i128 << 63) - 1),
+    }
+}
+
+/// Hull-join a register range; true when it grew.
+pub fn range_join(map: &mut HashMap<i64, (i128, i128)>, k: i64, r: (i128, i128)) -> bool {
+    match map.get_mut(&k) {
+        Some(cur) => {
+            let lo = cur.0.min(r.0);
+            let hi = cur.1.max(r.1);
+            if lo != cur.0 || hi != cur.1 {
+                *cur = (lo, hi);
+                true
+            } else {
+                false
+            }
+        }
+        None => {
+            map.insert(k, r);
+            true
+        }
+    }
+}
+
+/// Hull-join a slot range; true when it grew.
+pub fn range_join_slot(
+    map: &mut HashMap<String, (i128, i128)>,
+    k: &str,
+    r: (i128, i128),
+) -> bool {
+    match map.get_mut(k) {
+        Some(cur) => {
+            let lo = cur.0.min(r.0);
+            let hi = cur.1.max(r.1);
+            if lo != cur.0 || hi != cur.1 {
+                *cur = (lo, hi);
+                true
+            } else {
+                false
+            }
+        }
+        None => {
+            map.insert(k.to_string(), r);
+            true
+        }
+    }
+}
+
+/// Integer-typed source that may feed a widened (ul_i64) slot.
+pub fn int_source_ok(t: &RegType) -> bool {
+    match t {
+        RegType::Kind(k) => matches!(*k, "i64" | "u64" | "u8" | "i32" | "u32"),
+        RegType::Const(cv) => matches!(cv, Json::Int(_)),
+    }
+}
+
+/// A store into narrow storage is proven when the source is a
+/// same-kind register, an in-range const, or a tracked range fully
+/// inside the elem range. Anything else widens the slot to ul_i64.
+pub fn store_proven(
+    src: i64,
+    ek: &str,
+    regtypes: &HashMap<i64, RegType>,
+    regrange: &HashMap<i64, (i128, i128)>,
+) -> bool {
+    match regtypes.get(&src) {
+        Some(RegType::Kind(k)) if *k == ek => true,
+        Some(RegType::Const(Json::Int(v))) => {
+            let (lo, hi) = elem_range(ek);
+            *v >= lo && *v <= hi
+        }
+        _ => match regrange.get(&src) {
+            Some(&(lo, hi)) => {
+                let (elo, ehi) = elem_range(ek);
+                lo >= elo && hi <= ehi
+            }
+            None => false,
+        },
     }
 }
 
@@ -339,7 +467,14 @@ pub fn sc_unify(ta: &RegType, tb: &RegType) -> Option<&'static str> {
             if a == b {
                 Some(a)
             } else {
-                None
+                // Narrow kinds promote to i64 in arithmetic, so
+                // i32/u32/u8 unify with i64 (result kind i64).
+                let (pa, pb) = (sc_promote(a), sc_promote(b));
+                if pa == pb && pa == "i64" {
+                    Some("i64")
+                } else {
+                    None
+                }
             }
         }
     }
@@ -369,15 +504,17 @@ pub fn sc_literal(v: &Json) -> String {
 }
 
 /// `_sc_unbox`
-pub fn sc_unbox(v: &str, kind: &str) -> String {
+pub fn sc_unbox(v: &str, kind: &str, sym: &str) -> String {
     match kind {
         "i64" => format!("(int64_t){}->i", v),
         "u64" => format!("(uint64_t){}->i", v),
         "f64" => format!("({}->tag == T_FLOAT ? {}->f : (double){}->i)", v, v, v),
-        "ul_i64" => format!("ul_from_val_i64({})", v),
-        "ul_u64" => format!("ul_from_val_u64({})", v),
-        "ul_f64" => format!("ul_from_val_f64({})", v),
-        "ul_u8" => format!("ul_from_val_u8({})", v),
+        "ul_i64" => format!("ul_from_val_i64({}, {})", v, sym),
+        "ul_u64" => format!("ul_from_val_u64({}, {})", v, sym),
+        "ul_f64" => format!("ul_from_val_f64({}, {})", v, sym),
+        "ul_u8" => format!("ul_from_val_u8({}, {})", v, sym),
+        "ul_i32" => format!("ul_from_val_i32({}, {})", v, sym),
+        "ul_u32" => format!("ul_from_val_u32({}, {})", v, sym),
         _ => format!("({}->i != 0)", v),
     }
 }
@@ -389,6 +526,8 @@ pub fn sc_box(v: &str, kind: &str) -> String {
         "u64" => format!("mk_int((int64_t)(uint64_t)({}))", v),
         "f64" => format!("mk_float((double)({}))", v),
         "u8" => format!("mk_int((int64_t)({}))", v),
+        "i32" => format!("mk_int((int64_t)({}))", v),
+        "u32" => format!("mk_int((int64_t)({}))", v),
         _ => format!("mk_bool({})", v),
     }
 }
@@ -487,6 +626,36 @@ impl<'a> CGen<'a> {
         eligible: &HashSet<String>,
         metas: &HashMap<String, ScalarMeta>,
     ) -> Option<ScalarMeta> {
+        // Narrow-storage widening retry (bet 2): when a narrow seeded
+        // slot has a store that is not provably in-range, re-analyse
+        // with that slot widened to ul_i64 storage (still unboxed,
+        // always value-correct). Bounded by the number of slots.
+        let mut overrides: HashMap<String, &'static str> = HashMap::new();
+        for _ in 0..16 {
+            let mut invalid: Vec<String> = Vec::new();
+            match self.scalar_check_inner(qname, eligible, metas, &overrides, &mut invalid) {
+                Some(meta) => return Some(meta),
+                None => {
+                    if invalid.is_empty() {
+                        return None;
+                    }
+                    for slot in invalid {
+                        overrides.insert(slot, "ul_i64");
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn scalar_check_inner(
+        &self,
+        qname: &str,
+        eligible: &HashSet<String>,
+        metas: &HashMap<String, ScalarMeta>,
+        overrides: &HashMap<String, &'static str>,
+        invalid: &mut Vec<String>,
+    ) -> Option<ScalarMeta> {
         let sig = self.prog.fns.get(qname)?;
         let fn_ = self.fn_get(qname)?;
         if fn_.extern_sym.is_some() {
@@ -523,7 +692,8 @@ impl<'a> CGen<'a> {
                     continue;
                 }
                 if let Some(k) = seedmap.get(name) {
-                    slottypes.entry(slot.clone()).or_insert(*k);
+                    let kk = overrides.get(slot).cloned().unwrap_or(*k);
+                    slottypes.entry(slot.clone()).or_insert(kk);
                     seeded_slots.push(slot.clone());
                 }
             }
@@ -543,6 +713,19 @@ impl<'a> CGen<'a> {
         }
         let mut mutates = vec![false; np];
         let mut regtypes: HashMap<i64, RegType> = HashMap::new();
+        // Range tracking for narrow-storage proofs (bet 2): reg/slot
+        // hulls over i128 (see range_join).
+        let mut regrange: HashMap<i64, (i128, i128)> = HashMap::new();
+        let mut regslot: HashMap<i64, String> = HashMap::new();
+        // (target reg, source reg) for every list store, resolved to
+        // slots at validation time via regslot.
+        let mut narrow_stores: Vec<(i64, i64)> = Vec::new();
+        // Slot hulls for load ranges: loads copy the PREVIOUS pass's
+        // snapshot (chaotic iteration; every snapshot is a sound
+        // over-approx, unlike a within-pass copy).
+        let mut slotrange_prev: HashMap<String, (i128, i128)> = HashMap::new();
+        let mut slotrange_cur: HashMap<String, (i128, i128)> = HashMap::new();
+        let mut slot_poison: HashSet<String> = HashSet::new();
 
         fn set_reg(regtypes: &mut HashMap<i64, RegType>, r: Option<i64>, t: RegType) -> bool {
             let r = match r {
@@ -576,6 +759,8 @@ impl<'a> CGen<'a> {
         let npass = insts.len() + fn_.blocks.len() + 4;
         for _pass in 0..npass {
             let mut changed = false;
+            slotrange_cur.clear();
+            slot_poison.clear();
             for inst in insts.iter() {
                 let op = match ig(inst, "op") {
                     Some(Json::Str(s)) => s.as_str(),
@@ -596,6 +781,11 @@ impl<'a> CGen<'a> {
                         }
                         if set_reg(&mut regtypes, r, t) {
                             changed = true;
+                        }
+                        if let (Some(rv), Json::Int(iv)) = (r, &v) {
+                            if range_join(&mut regrange, rv, (*iv, *iv)) {
+                                changed = true;
+                            }
                         }
                     }
                     "load" => {
@@ -618,6 +808,14 @@ impl<'a> CGen<'a> {
                         if set_reg(&mut regtypes, r, t) {
                             changed = true;
                         }
+                        if let Some(rv) = r {
+                            regslot.insert(rv, slot.clone());
+                            if let Some(&rg) = slotrange_prev.get(&slot) {
+                                if range_join(&mut regrange, rv, rg) {
+                                    changed = true;
+                                }
+                            }
+                        }
                     }
                     "store" => {
                         let src = ii_opt(inst, "src");
@@ -625,6 +823,17 @@ impl<'a> CGen<'a> {
                             Some(Json::Str(s)) => s.clone(),
                             _ => String::new(),
                         };
+                        if let Some(sr) = src {
+                            regslot.insert(sr, slot.clone());
+                            if slot_poison.contains(&slot) {
+                                // poisoned this pass: stays out of the snapshot
+                            } else if let Some(&rg) = regrange.get(&sr) {
+                                range_join_slot(&mut slotrange_cur, &slot, rg);
+                            } else {
+                                slot_poison.insert(slot.clone());
+                                slotrange_cur.remove(&slot);
+                            }
+                        }
                         if let Some(srcreg) = src {
                             if let Some(t) = reg_taint.get(&srcreg).cloned() {
                                 let e = slot_taint
@@ -722,7 +931,7 @@ impl<'a> CGen<'a> {
                             "bool"
                         } else if ["+", "-", "*", "/", "%"].contains(&bop.as_str()) {
                             match sc_unify(&ta, &tb) {
-                                Some(k) if ["i64", "u64", "f64"].contains(&k) => k,
+                                Some(k) if ["i64", "u64", "f64", "i32", "u32", "u8"].contains(&k) => sc_promote(k),
                                 _ => return None,
                             }
                         } else {
@@ -735,6 +944,43 @@ impl<'a> CGen<'a> {
                         }
                         if set_reg(&mut regtypes, r, rt) {
                             changed = true;
+                        }
+                        if let Some(rv) = r {
+                            let ra = a.and_then(|x| regrange.get(&x)).cloned();
+                            let rb = b.and_then(|x| regrange.get(&x)).cloned();
+                            let rr: Option<(i128, i128)> = match bop.as_str() {
+                                "+" => match (ra, rb) {
+                                    (Some(x), Some(y)) => Some((x.0 + y.0, x.1 + y.1)),
+                                    _ => None,
+                                },
+                                "-" => match (ra, rb) {
+                                    (Some(x), Some(y)) => Some((x.0 - y.1, x.1 - y.0)),
+                                    _ => None,
+                                },
+                                "*" => match (ra, rb) {
+                                    (Some(x), Some(y)) => {
+                                        let p = [x.0 * y.0, x.0 * y.1, x.1 * y.0, x.1 * y.1];
+                                        Some((*p.iter().min().unwrap(), *p.iter().max().unwrap()))
+                                    }
+                                    _ => None,
+                                },
+                                "%" => match rb {
+                                    Some(y) if y.0 == y.1 && y.0 > 0 => {
+                                        let m = y.0 - 1;
+                                        match ra {
+                                            Some(x) if x.0 >= 0 => Some((0, m)),
+                                            _ => Some((-m, m)),
+                                        }
+                                    }
+                                    _ => None,
+                                },
+                                _ => None,
+                            };
+                            if let Some(rr) = rr {
+                                if range_join(&mut regrange, rv, rr) {
+                                    changed = true;
+                                }
+                            }
                         }
                     }
                     "unop" => {
@@ -760,10 +1006,13 @@ impl<'a> CGen<'a> {
                             }
                             "bool"
                         } else if un == "-" {
-                            if k != "i64" && k != "f64" {
+                            if k == "i64" || k == "f64" {
+                                k
+                            } else if matches!(k, "i32" | "u32" | "u8") {
+                                "i64"
+                            } else {
                                 return None;
                             }
-                            k
                         } else {
                             return None;
                         };
@@ -972,6 +1221,18 @@ impl<'a> CGen<'a> {
                         if set_reg(&mut regtypes, r, rt) {
                             changed = true;
                         }
+                        if let Some(rv) = r {
+                            for e in &elems {
+                                if let Some(er) = e.as_int().map(|v| v as i64) {
+                                    narrow_stores.push((rv, er));
+                                    if let Some(&erg) = regrange.get(&er) {
+                                        if range_join(&mut regrange, rv, erg) {
+                                            changed = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                     "indexget" => {
                         let arr = ii_opt(inst, "arr");
@@ -1001,6 +1262,13 @@ impl<'a> CGen<'a> {
                         if set_reg(&mut regtypes, r, rt) {
                             changed = true;
                         }
+                        if let Some(rv) = r {
+                            if let Some(arr_r) = arr.and_then(|x| regrange.get(&x)).cloned() {
+                                if range_join(&mut regrange, rv, arr_r) {
+                                    changed = true;
+                                }
+                            }
+                        }
                     }
                     "indexset" => {
                         let arr = ii_opt(inst, "arr");
@@ -1029,7 +1297,14 @@ impl<'a> CGen<'a> {
                             Some(t) => t,
                             None => continue,
                         };
-                        if !ul_elem_ok(&vt, ul_elem(ak)) {
+                        if let Some(ar2) = arr {
+                            if let Some(vr) = ii_opt(inst, "val") {
+                                narrow_stores.push((ar2, vr));
+                            }
+                        }
+                        if !ul_elem_ok(&vt, ul_elem(ak))
+                            && !(is_narrow_ul(ak) && int_source_ok(&vt))
+                        {
                             return None;
                         }
                         if let Some(ar) = arr {
@@ -1105,7 +1380,14 @@ impl<'a> CGen<'a> {
                                     Some(t) => t,
                                     None => continue,
                                 };
-                                if !ul_elem_ok(&at, ul_elem(ak)) {
+                                if let (Some(o), Some(sv)) =
+                                    (obj, args[0].as_int().map(|v| v as i64))
+                                {
+                                    narrow_stores.push((o, sv));
+                                }
+                                if !ul_elem_ok(&at, ul_elem(ak))
+                                    && !(is_narrow_ul(ak) && int_source_ok(&at))
+                                {
                                     return None;
                                 }
                                 if let Some(oregs) = obj {
@@ -1183,11 +1465,27 @@ impl<'a> CGen<'a> {
                         if set_reg(&mut regtypes, r, rt) {
                             changed = true;
                         }
+                        if let Some(rv) = r {
+                            let lo_r = ii_opt(inst, "lo").and_then(|x| regrange.get(&x)).cloned();
+                            let hi_r = ii_opt(inst, "hi").and_then(|x| regrange.get(&x)).cloned();
+                            if let (Some(l), Some(h)) = (lo_r, hi_r) {
+                                let incl = matches!(ig(inst, "incl"), Some(Json::Bool(true)));
+                                let hi = if incl { h.1 } else { h.1 - 1 };
+                                if range_join(&mut regrange, rv, (l.0, hi)) {
+                                    changed = true;
+                                }
+                            }
+                        }
                     }
                     "fueltick" | "drop" | "dup" => {}
                     _ => return None,
                 }
             }
+            slotrange_prev = slotrange_cur
+                .iter()
+                .filter(|(sl, _)| !slot_poison.contains(*sl))
+                .map(|(sl, rg)| (sl.clone(), *rg))
+                .collect();
             if !changed {
                 break;
             }
@@ -1295,6 +1593,44 @@ impl<'a> CGen<'a> {
                     }
                 }
                 _ => {}
+            }
+        }
+        // Narrow-storage proof (bet 2): every recorded store into a
+        // narrow list must be provably in-range (the emitter drops
+        // the range check for proven stores; an unproven cast would
+        // silently truncate). Slot-backed lists widen to ul_i64 via
+        // the wrapper retry; reg-kind lists (params, temps) bail the
+        // scalar path for this function.
+        {
+            let mut bad: Vec<String> = Vec::new();
+            for (treg, src) in &narrow_stores {
+                let (tk, slot_of): (Option<&'static str>, Option<String>) =
+                    match regslot.get(treg) {
+                        Some(sl) => (slottypes.get(sl).cloned(), Some(sl.clone())),
+                        None => match regtypes.get(treg) {
+                            Some(RegType::Kind(k)) if is_ul_kind(k) => (Some(*k), None),
+                            _ => (None, None),
+                        },
+                    };
+                let tk = match tk {
+                    Some(k) if is_narrow_ul(k) => k,
+                    _ => continue,
+                };
+                if store_proven(*src, ul_elem(tk), &regtypes, &regrange) {
+                    continue;
+                }
+                match slot_of {
+                    Some(sl) => {
+                        if !bad.contains(&sl) {
+                            bad.push(sl);
+                        }
+                    }
+                    None => return None,
+                }
+            }
+            if !bad.is_empty() {
+                *invalid = bad;
+                return None;
             }
         }
         // Void-returning fns enter the scalar path only when they
@@ -1534,8 +1870,9 @@ impl<'a> CGen<'a> {
                     l.push(format!("    v{} = (v{} {} v{});", dst, a, cop, b));
                     return l;
                 }
-                let common = sc_unify(&regtypes[&a], &regtypes[&b])
-                    .expect("scalar binop kinds unify");
+                let common = sc_promote(
+                    sc_unify(&regtypes[&a], &regtypes[&b]).expect("scalar binop kinds unify"),
+                );
                 let ct = scalar_ctype(common);
                 let va = format!("({})v{}", ct, a);
                 let vb = format!("({})v{}", ct, b);
@@ -1762,6 +2099,7 @@ impl<'a> CGen<'a> {
     }
 
     pub fn scalar_adapter(&self, qname: &str, _fn: &RirFn, meta: &ScalarMeta) -> String {
+        let sym = c_str(qname);
         let pk = &meta.params;
         let rk = meta.ret;
         let params: Vec<String> = (0..pk.len()).map(|i| format!("Val *a{}", i)).collect();
@@ -1774,11 +2112,11 @@ impl<'a> CGen<'a> {
                     "    {} __u{} = {};",
                     scalar_ctype(k),
                     i,
-                    sc_unbox(&format!("a{}", i), k)
+                    sc_unbox(&format!("a{}", i), k, &sym)
                 ));
                 args.push(format!("__u{}", i));
             } else {
-                args.push(sc_unbox(&format!("a{}", i), k));
+                args.push(sc_unbox(&format!("a{}", i), k, &sym));
             }
         }
         if rk == "void" {

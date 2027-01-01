@@ -626,7 +626,7 @@ that path; plain scalar void helpers stay boxed)). Everything in §§1–10 appl
 - **Unboxed `~[T]` native codegen** (Rust cgen only; behavior
   identical on every backend): when a scalar-path function (the
   scalar fast path: scalar params/return) takes `~[T]` params or
-  declares `[i64|u64|f64|u8]` / `~[i64|u64|f64|u8]` locals, native
+  declares `[i64|u64|f64|u8|i32|u32]` / `~[i64|u64|f64|u8|i32|u32]` locals, native
   code lowers the list to a flat `(elems, len, cap)` C array
   instead of boxed `Val`s — `indexget`/`indexset`/`len`/`push`/
   `slice`/`range`/for-iteration become raw pointer ops, so
@@ -636,8 +636,22 @@ that path; plain scalar void helpers stay boxed)). Everything in §§1–10 appl
   (push/indexset) a callee makes to `~[T]` params, preserving
   caller-visible mutation semantics (two aliased mutable params
   to one call: last copy-back wins — pathological, documented).
-  Limits: heap `[T]` params stay boxed; list concatenation, `u8`
-  arithmetic, `len` returned as `u64`, closures/captures, and
+  Element types also choose storage width (**layout selection**):
+  `[u8]`/`[i32]`/`[u32]` lists use narrow flat arrays
+  (`uint8_t`/`int32_t`/`uint32_t`) only when every store into the
+  list is provably in-range (constant/range/`%` hull analysis over
+  the function, flowing through locals/slots); a list with any
+  unproven store widens to `UL_i64` storage — identical semantics,
+  never a silent truncation. Narrow-element arithmetic promotes
+  to `i64` (runtime integers are i64-domain; narrow types are
+  range hints and never wrap, matching the interpreter). One
+  documented divergence: converting a boxed list that holds an
+  out-of-range element into narrow unboxed storage at the `Val*`
+  adapter traps `E152` (integer overflow) instead of truncating;
+  the interpreter runs the same program (widths are
+  checker-level there). `CGEN_EPOCH` `cg3` -> `cg4`.
+  Limits: heap `[T]` params stay boxed; list concatenation,
+  `len` returned as `u64`, closures/captures, and
   non-scalar elements stay on the boxed path; `req`/`ens` fns
   never take the scalar path (pre-existing). Feature-gated UL
   runtime section; `CGEN_EPOCH` bumped `cg1` -> `cg2`.

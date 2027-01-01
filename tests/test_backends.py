@@ -1315,6 +1315,131 @@ fn main() !IO:
             self.assertTrue(c.stderr.startswith("ERROR E150"),
                             f"rust-native: {c.stderr}")
 
+    def test_narrow_u8_proven_stays_narrow(self):
+        # Bet 2 (types choose layout): the loop-carried proof
+        # (range -> indexget -> slot load -> % 256) is in u8 range,
+        # so the local keeps narrow UL_u8 storage.
+        c = self._emit_c("""fn main() !IO:
+  mut xs: [u8] = []
+  for i in 0..10:
+    xs.push(i % 256)
+  mut s: i64 = 0
+  for x in xs:
+    s = s + x
+  print(s)
+""")
+        self.assertIn("UL_u8 * slot_", c)
+        self.assertNotIn("UL_i64 * slot_", c)
+
+    def test_narrow_u8_proven_parity(self):
+        self._check("""fn main() !IO:
+  mut xs: [u8] = []
+  for i in 0..10:
+    xs.push(i % 256)
+  mut s: i64 = 0
+  for x in xs:
+    s = s + x
+  print(s)
+""", ["45"])
+
+    def test_narrow_u8_unproven_widens(self):
+        # 300 is not provably in u8 range: the slot widens to
+        # UL_i64 storage (still unboxed) instead of truncating,
+        # matching the interpreter's 300 exactly.
+        src = """fn main() !IO:
+  mut xs: [u8] = [1]
+  xs.push(300)
+  mut s: i64 = 0
+  for x in xs:
+    s = s + x
+  print(s)
+"""
+        c = self._emit_c(src)
+        self.assertIn("UL_i64 * slot_", c)
+        self.assertNotIn("UL_u8 * slot_", c)
+        self._check(src, ["301"])
+
+    def test_narrow_i32_proven_stays_narrow(self):
+        c = self._emit_c("""fn main() !IO:
+  mut xs: [i32] = []
+  for i in 0..10:
+    xs.push(i)
+  mut s: i64 = 0
+  for x in xs:
+    s = s + x
+  print(s)
+""")
+        self.assertIn("UL_i32 * slot_", c)
+        self.assertNotIn("UL_i64 * slot_", c)
+
+    def test_narrow_i32_parity_and_wide_value(self):
+        self._check("""fn main() !IO:
+  mut xs: [i32] = []
+  for i in 0..10:
+    xs.push(i)
+  mut s: i64 = 0
+  for x in xs:
+    s = s + x
+  print(s)
+""", ["45"])
+        # Out-of-i32-range value: widened slot, interpreter-exact.
+        self._check("""fn main() !IO:
+  mut xs: [i32] = []
+  xs.push(3000000000)
+  mut s: i64 = 0
+  for x in xs:
+    s = s + x
+  print(s)
+""", ["3000000000"])
+
+    def test_narrow_u32_parity(self):
+        self._check("""fn main() !IO:
+  mut xs: [u32] = []
+  for i in 0..10:
+    xs.push(i % 100000)
+  mut s: i64 = 0
+  for x in xs:
+    s = s + x
+  print(s)
+""", ["45"])
+
+    def test_narrow_boundary_conversion_traps(self):
+        # docs/spec.md sec.11: converting a boxed list with an
+        # out-of-range element into narrow unboxed storage traps
+        # E152 on the Rust native path instead of truncating. The
+        # interpreter (checker-level widths) runs the same program.
+        src = """fn total(xs: ~[u8]) -> i64:
+  mut s: i64 = 0
+  for x in xs:
+    s = s + x
+  ret s
+
+fn build() -> [u8]:
+  mut ys: [u8] = [1]
+  ys.push(300)
+  ret ys
+
+fn main() !IO:
+  print(total(build()))
+"""
+        lines, err = run_interpreted(src)
+        self.assertIsNone(err)
+        self.assertEqual(lines, ["301"])
+        with tempfile.TemporaryDirectory() as td:
+            target = os.path.join(td, "app.rf")
+            with open(target, "w") as fh:
+                fh.write(src)
+            env = dict(os.environ)
+            env["RIFT_NO_DAEMON"] = "1"
+            bpath = os.path.join(td, "app")
+            b = subprocess.run([RUST_BIN, "build", target, "-o", bpath], cwd=td,
+                               capture_output=True, text=True, timeout=300, env=env)
+            self.assertEqual(b.returncode, 0, b.stderr)
+            c = subprocess.run([bpath], cwd=td, capture_output=True, text=True, timeout=60)
+            self.assertNotEqual(c.returncode, 0)
+            self.assertTrue(c.stderr.startswith("ERROR E152"),
+                            f"rust-native: {c.stderr}")
+
 
 class TestContractParity(unittest.TestCase):
     """req/ens/old() lowered to native guards: identical traps and
