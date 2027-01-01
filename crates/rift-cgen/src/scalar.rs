@@ -2376,7 +2376,9 @@ impl<'a> CGen<'a> {
                         loads.entry(sl.clone()).or_default().push((*bid, d));
                     }
                 }
-                if op != "const" {
+                // drop/dup are emission no-ops in the scalar path;
+                // their reg mentions must not count as uses.
+                if op != "const" && op != "drop" && op != "dup" {
                     if let Json::Object(pairs) = inst {
                         for (k, v) in pairs.iter() {
                             if USE_KEYS.contains(&k.as_str()) {

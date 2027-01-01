@@ -256,6 +256,7 @@ def main() -> int:
                     return ctext[max(0, i - 350):i + 350].replace("\n", " ")
 
                 diag_row["emit_push"] = excerpt("ul_push_i64(")
+                diag_row["ul_range_calls"] = ctext.count("ul_range_i64(")
                 _od = subprocess.run(["objdump", "-d", os.path.join(td, "vec_i64_after_rel")],
                                      capture_output=True, text=True)
                 _txt = _od.stdout or ""
