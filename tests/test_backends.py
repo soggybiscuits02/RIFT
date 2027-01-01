@@ -1315,6 +1315,90 @@ fn main() !IO:
             self.assertTrue(c.stderr.startswith("ERROR E150"),
                             f"rust-native: {c.stderr}")
 
+    def _rust_build_run(self, src, td):
+        target = os.path.join(td, "app.rf")
+        with open(target, "w") as fh:
+            fh.write(src)
+        env = dict(os.environ)
+        env["RIFT_NO_DAEMON"] = "1"
+        bpath = os.path.join(td, "app")
+        b = subprocess.run([RUST_BIN, "build", target, "-o", bpath], cwd=td,
+                           capture_output=True, text=True, timeout=300, env=env)
+        self.assertEqual(b.returncode, 0, b.stderr)
+        return subprocess.run([bpath], cwd=td, capture_output=True,
+                              text=True, timeout=60)
+
+    def test_negative_guarded_index_traps(self):
+        # `i < xs.len()` proves no lower bound: a negative guarded
+        # index must trap E150 on every backend. The checker marks
+        # it elided (lt_len_of); the interp must not wrap
+        # Python-style, and the scalar emitter's sound elision
+        # additionally requires a nonneg proof for the idx slot.
+        src = """fn main() !IO:
+  mut xs: [i64] = [10, 20, 30]
+  mut i: i64 = 0 - 1
+  if i < xs.len():
+    print(xs[i])
+"""
+        _lines, err = run_interpreted(src)
+        self.assertTrue(err is not None and err.code == "E150", f"interp: {err}")
+        path = _build(src, "native")
+        _l2, err2, rc = run_native(path)
+        self.assertEqual(rc, 1)
+        self.assertTrue(err2 and err2.startswith("ERROR E150"), f"native: {err2}")
+        with tempfile.TemporaryDirectory() as td:
+            c = self._rust_build_run(src, td)
+            self.assertNotEqual(c.returncode, 0)
+            self.assertTrue(c.stderr.startswith("ERROR E150"),
+                            f"rust-native: {c.stderr}")
+
+    def test_negative_guarded_indexset_traps(self):
+        # Same negative-index trap for indexset (interp must not
+        # wrap-assign Python-style).
+        src = """fn main() !IO:
+  mut xs: [i64] = [10, 20, 30]
+  mut i: i64 = 0 - 1
+  if i < xs.len():
+    xs[i] = 99
+  print(xs[0])
+"""
+        _lines, err = run_interpreted(src)
+        self.assertTrue(err is not None and err.code == "E150", f"interp: {err}")
+        path = _build(src, "native")
+        _l2, err2, rc = run_native(path)
+        self.assertEqual(rc, 1)
+        self.assertTrue(err2 and err2.startswith("ERROR E150"), f"native: {err2}")
+        with tempfile.TemporaryDirectory() as td:
+            c = self._rust_build_run(src, td)
+            self.assertNotEqual(c.returncode, 0)
+            self.assertTrue(c.stderr.startswith("ERROR E150"),
+                            f"rust-native: {c.stderr}")
+
+    def test_while_guarded_index_sum(self):
+        # Positive control for scalar bounds-check elision: a
+        # while-loop guard plus a nonneg induction variable makes
+        # the check redundant; semantics must match interpreted.
+        src = """fn main() !IO:
+  mut xs: [i64] = [10, 20, 30, 40]
+  mut s: i64 = 0
+  mut i: i64 = 0
+  while i < xs.len():
+    s = s + xs[i]
+    i = i + 1
+  print(s)
+"""
+        lines, err = run_interpreted(src)
+        self.assertTrue(err is None, f"interp: {err}")
+        self.assertEqual(lines, ["100"])
+        path = _build(src, "native")
+        lines2, err2, rc2 = run_native(path)
+        self.assertEqual(rc2, 0, f"native: {err2}")
+        self.assertEqual(lines2, ["100"])
+        with tempfile.TemporaryDirectory() as td:
+            c = self._rust_build_run(src, td)
+            self.assertEqual(c.returncode, 0, c.stderr)
+            self.assertEqual(c.stdout, "100\n")
+
     def test_narrow_u8_proven_stays_narrow(self):
         # Bet 2 (types choose layout): the loop-carried proof
         # (range -> indexget -> slot load -> % 256) is in u8 range,

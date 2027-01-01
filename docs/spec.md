@@ -652,7 +652,16 @@ that path; plain scalar void helpers stay boxed)). Everything in §§1–10 appl
   param widens a copy at the call site (`ul_widen_*`); when the
   callee mutates that param the caller leaves the scalar path
   instead, since mutation into narrow storage could not be
-  written back exactly. `CGEN_EPOCH` `cg3` -> `cg4`.
+  written back exactly. `CGEN_EPOCH` `cg3` -> `cg4`. The scalar
+  emitter also elides the runtime bounds check at an
+  indexget/indexset when its own path-sensitive guard analysis
+  proves `idx < len(arr)` from a dominating branch (killed by any
+  intervening slot rebind or call) and a must-analysis proves the
+  index slot is never negative — the RIR `elided` flag is never
+  trusted (checker proofs go stale after a slice rebind, and
+  `idx < len` alone does not prove `0 <= idx`; a negative guarded
+  index still traps `E150` on every backend). `CGEN_EPOCH`
+  `cg4` -> `cg5`.
   Limits: heap `[T]` params stay boxed; list concatenation,
   `len` returned as `u64`, closures/captures, and
   non-scalar elements stay on the boxed path; `req`/`ens` fns

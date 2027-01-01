@@ -433,6 +433,11 @@ class Machine:
                         idx = regs.get(inst["idx"])
                         if isinstance(arr, dict):
                             arr[_freeze(idx)] = regs.get(inst["val"])
+                        elif isinstance(arr, (list, str, bytes, range)) \
+                                and isinstance(idx, int) and idx < 0:
+                            raise RiftTrap("E150",
+                                           f"index out of bounds: {idx} (len {len(arr)})",
+                                           sym, detail={"index": idx, "len": len(arr)})
                         else:
                             try:
                                 arr[idx] = regs.get(inst["val"])
@@ -665,7 +670,10 @@ class Machine:
         except Exception:
             raise RiftTrap("E150", f"index is not an integer: {fmt_value(idx)!r}", sym)
         if isinstance(arr, (list, str, bytes, range)):
-            if not inst.get("elided") and not (0 <= i < len(arr)):
+            # Negative indices trap E150 even when the checker marked
+            # the index elided (`i < len` proves no lower bound);
+            # never fall through to Python's wrap-around semantics.
+            if i < 0 or (not inst.get("elided") and i >= len(arr)):
                 raise RiftTrap("E150", f"index out of bounds: {i} (len {len(arr)})", sym,
                                detail={"index": i, "len": len(arr)})
             try:

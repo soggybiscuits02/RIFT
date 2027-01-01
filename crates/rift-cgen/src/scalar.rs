@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use rift_core::ast::{CasePayload, Stmt, TyArg};
 use rift_core::json::{py_float_repr, Json};
 use rift_core::types::{FnSig, Ty};
-use rift_rir::RirFn;
+use rift_rir::{RirBlock, RirFn};
 
 use crate::{c_str, ig, ii, ii_opt, term_get, term_kind, CGen};
 use crate::sy;
@@ -551,6 +551,180 @@ pub fn sc_zero(kind: &str) -> &'static str {
     } else {
         "0"
     }
+}
+
+/// One-block transfer for the scalar bounds-check elision analyses
+/// (see `CGen::elided_insts`). Threads the guard set — `(arr_slot,
+/// idx_slot)` pairs proven `idx < len(arr)` on entry — and the
+/// nonneg-slot must-set through a block's insts, applying kills at
+/// stores (slot rebind), calls (callee may mutate lists), and
+/// unknown methods. List `push`/`slice`/`len` methods never shrink
+/// a list or rebind a slot, so they preserve guards. Optionally
+/// collects positions of indexget/indexset insts whose E150 check
+/// is provably redundant (guard live + idx slot proven >= 0).
+/// Returns (fallthrough guards, pending then-edge guards keyed by
+/// cond reg, exit nonneg slots, elided inst positions).
+#[allow(clippy::too_many_arguments)]
+fn scan_elision_block(
+    blk: &RirBlock,
+    bid: i64,
+    g_entry: &HashSet<(String, String)>,
+    nn_entry: &HashSet<String>,
+    reg_slot: &HashMap<i64, String>,
+    reg_lenobj: &HashMap<i64, i64>,
+    reg_binop: &HashMap<i64, (String, i64, i64)>,
+    def_pos: &HashMap<i64, (i64, i64)>,
+    collect: bool,
+) -> (
+    HashSet<(String, String)>,
+    HashMap<i64, (String, String)>,
+    HashSet<String>,
+    Vec<usize>,
+) {
+    let mut guards: HashSet<(String, String)> = g_entry.clone();
+    let mut pending: HashMap<i64, (String, String)> = HashMap::new();
+    let mut kill_pos: HashMap<String, i64> = HashMap::new();
+    let mut kill_all_pos: i64 = -1;
+    let mut nn_cur: HashSet<String> = nn_entry.clone();
+    let mut reg_nn: HashSet<i64> = HashSet::new();
+    let mut positions: Vec<usize> = Vec::new();
+    for (pos, inst) in blk.insts.iter().enumerate() {
+        let op = match ig(inst, "op") {
+            Some(Json::Str(s)) => s.as_str(),
+            _ => "",
+        };
+        let posi = pos as i64;
+        match op {
+            "store" => {
+                if let Some(Json::Str(s)) = ig(inst, "slot") {
+                    let s = s.as_str();
+                    guards.retain(|(a, i)| a.as_str() != s && i.as_str() != s);
+                    pending.retain(|_, g| g.0.as_str() != s && g.1.as_str() != s);
+                    kill_pos.insert(s.to_string(), posi);
+                    match ii_opt(inst, "src") {
+                        Some(src) if reg_nn.contains(&src) => {
+                            nn_cur.insert(s.to_string());
+                        }
+                        _ => {
+                            nn_cur.remove(s);
+                        }
+                    }
+                }
+            }
+            "call" => {
+                guards.clear();
+                pending.clear();
+                kill_all_pos = posi;
+            }
+            "method" => {
+                let mname = match ig(inst, "method") {
+                    Some(Json::Str(s)) => s.as_str(),
+                    _ => "",
+                };
+                if mname == "len" {
+                    if let Some(d) = ii_opt(inst, "dst") {
+                        reg_nn.insert(d);
+                    }
+                }
+                if mname != "len" && mname != "push" && mname != "slice" {
+                    guards.clear();
+                    pending.clear();
+                    kill_all_pos = posi;
+                }
+            }
+            "const" => {
+                if let Some(d) = ii_opt(inst, "dst") {
+                    if matches!(ig(inst, "val"), Some(Json::Int(v)) if *v >= 0) {
+                        reg_nn.insert(d);
+                    }
+                }
+            }
+            "load" => {
+                if let (Some(d), Some(Json::Str(s))) =
+                    (ii_opt(inst, "dst"), ig(inst, "slot"))
+                {
+                    if nn_cur.contains(s.as_str()) {
+                        reg_nn.insert(d);
+                    }
+                }
+            }
+            "len" => {
+                if let Some(d) = ii_opt(inst, "dst") {
+                    reg_nn.insert(d);
+                }
+            }
+            "binop" => {
+                if let Some(d) = ii_opt(inst, "dst") {
+                    let bin = match ig(inst, "bin") {
+                        Some(Json::Str(s)) => s.as_str(),
+                        _ => "",
+                    };
+                    if (bin == "+" || bin == "*")
+                        && ii_opt(inst, "a").map(|a| reg_nn.contains(&a)).unwrap_or(false)
+                        && ii_opt(inst, "b").map(|b| reg_nn.contains(&b)).unwrap_or(false)
+                    {
+                        reg_nn.insert(d);
+                    }
+                    if let Some((bbin, a, b)) = reg_binop.get(&d) {
+                        let pair = if bbin.as_str() == "<" {
+                            Some((*a, *b))
+                        } else if bbin.as_str() == ">" {
+                            Some((*b, *a))
+                        } else {
+                            None
+                        };
+                        if let Some((idx_reg, len_reg)) = pair {
+                            if let (Some(s_idx), Some(len_obj)) =
+                                (reg_slot.get(&idx_reg), reg_lenobj.get(&len_reg))
+                            {
+                                if let Some(s_arr) = reg_slot.get(len_obj) {
+                                    let dpos = |r: i64| -> i64 {
+                                        match def_pos.get(&r) {
+                                            Some((db, dp)) if *db == bid => *dp,
+                                            _ => -1,
+                                        }
+                                    };
+                                    let k_arr = std::cmp::max(
+                                        kill_all_pos,
+                                        kill_pos.get(s_arr.as_str()).cloned().unwrap_or(-1),
+                                    );
+                                    let k_idx = std::cmp::max(
+                                        kill_all_pos,
+                                        kill_pos.get(s_idx.as_str()).cloned().unwrap_or(-1),
+                                    );
+                                    let ok_arr = (k_arr < 0 || k_arr < dpos(*len_obj))
+                                        && (k_arr < 0 || k_arr < dpos(len_reg));
+                                    let ok_idx = k_idx < 0 || k_idx < dpos(idx_reg);
+                                    if ok_arr && ok_idx {
+                                        pending.insert(d, (s_arr.clone(), s_idx.clone()));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            "indexget" | "indexset" => {
+                if collect {
+                    if let (Some(arr), Some(idx)) =
+                        (ii_opt(inst, "arr"), ii_opt(inst, "idx"))
+                    {
+                        if let (Some(s_arr), Some(s_idx)) =
+                            (reg_slot.get(&arr), reg_slot.get(&idx))
+                        {
+                            if nn_cur.contains(s_idx.as_str())
+                                && guards.contains(&(s_arr.clone(), s_idx.clone()))
+                            {
+                                positions.push(pos);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    (guards, pending, nn_cur, positions)
 }
 
 pub struct ScalarMeta {
@@ -1740,6 +1914,296 @@ impl<'a> CGen<'a> {
         })
     }
 
+    /// Sound scalar bounds-check elision (see `scan_elision_block`).
+    ///
+    /// Recomputes, per indexget/indexset inst, whether its E150
+    /// check is redundant: a dominating branch proved
+    /// `idx_slot < len(arr_slot)` (guard dataflow, killed by any
+    /// intervening store/call) and a must-analysis proves the idx
+    /// slot is never negative. The RIR `elided` flag is ignored —
+    /// checker proofs go stale when a slot is rebound between guard
+    /// and index (see 04feb40), and `< len` alone does not prove
+    /// `0 <= idx`. Returns (bid, inst_idx) positions allowed to
+    /// skip the check.
+    fn elided_insts(
+        &self,
+        fn_: &RirFn,
+        reach: &HashSet<i64>,
+        entry_bid: i64,
+    ) -> HashSet<(i64, usize)> {
+        let mut bids: Vec<i64> = reach.iter().cloned().collect();
+        bids.sort();
+        let mut succs: HashMap<i64, Vec<i64>> = HashMap::new();
+        for bid in &bids {
+            let blk = fn_.block(*bid).expect("reachable block");
+            let mut ss: Vec<i64> = Vec::new();
+            match term_kind(&blk.term) {
+                "jump" => {
+                    if let Some(to) = term_get(&blk.term, "to").and_then(json_int) {
+                        ss.push(to);
+                    }
+                }
+                "branch" => {
+                    for k in ["then", "else"] {
+                        if let Some(to) = term_get(&blk.term, k).and_then(json_int) {
+                            ss.push(to);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            ss.retain(|b| reach.contains(b));
+            succs.insert(*bid, ss);
+        }
+        // blocks actually reachable from the analysis entry
+        let mut entry_reach: HashSet<i64> = HashSet::new();
+        let mut stack: Vec<i64> = vec![entry_bid];
+        while let Some(b) = stack.pop() {
+            if !entry_reach.insert(b) {
+                continue;
+            }
+            if let Some(ss) = succs.get(&b) {
+                for s in ss {
+                    stack.push(*s);
+                }
+            }
+        }
+        let mut slot_universe: HashSet<String> = HashSet::new();
+        for s in fn_.slots.iter().chain(fn_.param_slots.iter()) {
+            slot_universe.insert(s.clone());
+        }
+        // fn-wide single-def maps (regs are defined once)
+        let mut reg_slot: HashMap<i64, String> = HashMap::new();
+        let mut reg_lenobj: HashMap<i64, i64> = HashMap::new();
+        let mut reg_binop: HashMap<i64, (String, i64, i64)> = HashMap::new();
+        let mut def_pos: HashMap<i64, (i64, i64)> = HashMap::new();
+        for bid in &bids {
+            let blk = fn_.block(*bid).expect("reachable block");
+            for (idx, inst) in blk.insts.iter().enumerate() {
+                let op = match ig(inst, "op") {
+                    Some(Json::Str(s)) => s.as_str(),
+                    _ => "",
+                };
+                if let Some(d) = ii_opt(inst, "dst") {
+                    reg_slot.remove(&d);
+                    reg_lenobj.remove(&d);
+                    reg_binop.remove(&d);
+                    def_pos.insert(d, (*bid, idx as i64));
+                    match op {
+                        "load" => {
+                            if let Some(Json::Str(s)) = ig(inst, "slot") {
+                                reg_slot.insert(d, s.clone());
+                            }
+                        }
+                        "len" => {
+                            if let Some(o) = ii_opt(inst, "obj") {
+                                reg_lenobj.insert(d, o);
+                            }
+                        }
+                        "method" => {
+                            if matches!(ig(inst, "method"), Some(Json::Str(m)) if m.as_str() == "len")
+                            {
+                                if let Some(o) = ii_opt(inst, "obj") {
+                                    reg_lenobj.insert(d, o);
+                                }
+                            }
+                        }
+                        "binop" => {
+                            let bin = match ig(inst, "bin") {
+                                Some(Json::Str(s)) => s.clone(),
+                                _ => String::new(),
+                            };
+                            if let (Some(a), Some(b)) =
+                                (ii_opt(inst, "a"), ii_opt(inst, "b"))
+                            {
+                                reg_binop.insert(d, (bin, a, b));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let empty_g: HashSet<(String, String)> = HashSet::new();
+        let empty_s: HashSet<String> = HashSet::new();
+        // nonneg must-analysis fixpoint (entry: nothing proven)
+        let mut nn_entry: HashMap<i64, HashSet<String>> = HashMap::new();
+        for bid in &bids {
+            nn_entry.insert(
+                *bid,
+                if *bid == entry_bid {
+                    HashSet::new()
+                } else {
+                    slot_universe.clone()
+                },
+            );
+        }
+        for _ in 0..10000 {
+            let mut changed = false;
+            let mut new_entry: HashMap<i64, HashSet<String>> = HashMap::new();
+            for bid in &bids {
+                let blk = fn_.block(*bid).expect("reachable block");
+                let entry = nn_entry.get(bid).unwrap_or(&empty_s);
+                let (_, _, exit_nn, _) = scan_elision_block(
+                    blk,
+                    *bid,
+                    &empty_g,
+                    entry,
+                    &reg_slot,
+                    &reg_lenobj,
+                    &reg_binop,
+                    &def_pos,
+                    false,
+                );
+                if let Some(ss) = succs.get(bid) {
+                    for s in ss {
+                        match new_entry.get_mut(s) {
+                            Some(e) => {
+                                e.retain(|x| exit_nn.contains(x));
+                            }
+                            None => {
+                                new_entry.insert(*s, exit_nn.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            for bid in &bids {
+                let ne = if *bid == entry_bid {
+                    HashSet::new()
+                } else {
+                    new_entry
+                        .get(bid)
+                        .cloned()
+                        .unwrap_or_else(|| nn_entry.get(bid).unwrap_or(&empty_s).clone())
+                };
+                if ne != *nn_entry.get(bid).unwrap_or(&empty_s) {
+                    nn_entry.insert(*bid, ne);
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        // guard fixpoint (entry: no guards; then-edge gains the
+        // branch cond's pending guard)
+        let mut all_guards: HashSet<(String, String)> = HashSet::new();
+        for a in &slot_universe {
+            for i in &slot_universe {
+                all_guards.insert((a.clone(), i.clone()));
+            }
+        }
+        let mut g_entry: HashMap<i64, HashSet<(String, String)>> = HashMap::new();
+        for bid in &bids {
+            g_entry.insert(
+                *bid,
+                if *bid == entry_bid {
+                    HashSet::new()
+                } else {
+                    all_guards.clone()
+                },
+            );
+        }
+        for _ in 0..10000 {
+            let mut changed = false;
+            let mut new_entry: HashMap<i64, HashSet<(String, String)>> = HashMap::new();
+            for bid in &bids {
+                let blk = fn_.block(*bid).expect("reachable block");
+                let entry = g_entry.get(bid).unwrap_or(&empty_g);
+                let (fall, pending, _, _) = scan_elision_block(
+                    blk,
+                    *bid,
+                    entry,
+                    &empty_s,
+                    &reg_slot,
+                    &reg_lenobj,
+                    &reg_binop,
+                    &def_pos,
+                    false,
+                );
+                let mut edges: Vec<(i64, HashSet<(String, String)>)> = Vec::new();
+                match term_kind(&blk.term) {
+                    "jump" => {
+                        if let Some(to) = term_get(&blk.term, "to").and_then(json_int) {
+                            edges.push((to, fall.clone()));
+                        }
+                    }
+                    "branch" => {
+                        let mut then_set = fall.clone();
+                        if let Some(c) = term_get(&blk.term, "cond").and_then(json_int) {
+                            if let Some(g) = pending.get(&c) {
+                                then_set.insert(g.clone());
+                            }
+                        }
+                        if let Some(to) = term_get(&blk.term, "then").and_then(json_int) {
+                            edges.push((to, then_set));
+                        }
+                        if let Some(to) = term_get(&blk.term, "else").and_then(json_int) {
+                            edges.push((to, fall));
+                        }
+                    }
+                    _ => {}
+                }
+                for (to, set) in edges {
+                    if !reach.contains(&to) {
+                        continue;
+                    }
+                    match new_entry.get_mut(&to) {
+                        Some(e) => {
+                            e.retain(|g| set.contains(g));
+                        }
+                        None => {
+                            new_entry.insert(to, set);
+                        }
+                    }
+                }
+            }
+            for bid in &bids {
+                let ne = if *bid == entry_bid {
+                    HashSet::new()
+                } else {
+                    new_entry
+                        .get(bid)
+                        .cloned()
+                        .unwrap_or_else(|| g_entry.get(bid).unwrap_or(&empty_g).clone())
+                };
+                if ne != *g_entry.get(bid).unwrap_or(&empty_g) {
+                    g_entry.insert(*bid, ne);
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        // final collect pass over entry-reachable blocks
+        let mut out: HashSet<(i64, usize)> = HashSet::new();
+        for bid in &bids {
+            if !entry_reach.contains(bid) {
+                continue;
+            }
+            let blk = fn_.block(*bid).expect("reachable block");
+            let ge = g_entry.get(bid).unwrap_or(&empty_g);
+            let ne = nn_entry.get(bid).unwrap_or(&empty_s);
+            let (_, _, _, positions) = scan_elision_block(
+                blk,
+                *bid,
+                ge,
+                ne,
+                &reg_slot,
+                &reg_lenobj,
+                &reg_binop,
+                &def_pos,
+                true,
+            );
+            for p in positions {
+                out.insert((*bid, p));
+            }
+        }
+        out
+    }
+
     pub fn scalar_impl(&self, qname: &str, fn_: &RirFn, meta: &ScalarMeta) -> String {
         let sym = c_str(qname);
         let regtypes = &meta.regtypes;
@@ -1805,6 +2269,12 @@ impl<'a> CGen<'a> {
         let mut reach_sorted: Vec<i64> = reach.iter().cloned().collect();
         reach_sorted.sort();
         let entry_bid = reach_sorted.first().cloned().unwrap_or(0);
+        let data_entry = if reach.contains(&fn_.entry) {
+            fn_.entry
+        } else {
+            entry_bid
+        };
+        let elided = self.elided_insts(fn_, &reach, data_entry);
         let dec = if meter_off { "" } else { "call_depth--; " };
         for bid in &reach_sorted {
             let blk = fn_.block(*bid).expect("reachable block");
@@ -1852,7 +2322,7 @@ impl<'a> CGen<'a> {
                     lines.push(format!("    goto L{};", entry_bid));
                     break;
                 }
-                lines.extend(self.scalar_inst(qname, inst, meta));
+                lines.extend(self.scalar_inst(qname, inst, meta, elided.contains(&(*bid, idx))));
             }
             if tail_idx.is_some() {
                 continue;
@@ -1895,7 +2365,13 @@ impl<'a> CGen<'a> {
         lines.join("\n")
     }
 
-    pub fn scalar_inst(&self, qname: &str, inst: &Json, meta: &ScalarMeta) -> Vec<String> {
+    pub fn scalar_inst(
+        &self,
+        qname: &str,
+        inst: &Json,
+        meta: &ScalarMeta,
+        elide: bool,
+    ) -> Vec<String> {
         let sym = c_str(qname);
         let regtypes = &meta.regtypes;
         let slottypes = &meta.slottypes;
@@ -2099,17 +2575,19 @@ impl<'a> CGen<'a> {
                 }
             }
             "indexget" => {
-                // Always bounds-check in the scalar path (the boxed
-                // runtime index_get does too): Tier-0 elision proofs
-                // (the RIR `elided` flag) are not invalidated by a
-                // later slice assignment, so trusting them here
-                // would read out of bounds.
+                // Bounds-check unless `elided_insts` proved it
+                // redundant from a dominating guard. The RIR
+                // `elided` flag is never trusted: checker proofs go
+                // stale when a slot is rebound (slice) between guard
+                // and index, which would read out of bounds.
                 let arr = ii(inst, "arr");
                 let idx = ii(inst, "idx");
-                l.push(format!(
-                    "    {{ long long __i = (long long)v{}; if (__i < 0 || __i >= (long long)v{}->len) {{ char m[128]; snprintf(m, sizeof(m), \"index out of bounds: %lld (len %lld)\", __i, (long long)v{}->len); trap_now(\"E150\", m, {}); }} }}",
-                    idx, arr, arr, sym
-                ));
+                if !elide {
+                    l.push(format!(
+                        "    {{ long long __i = (long long)v{}; if (__i < 0 || __i >= (long long)v{}->len) {{ char m[128]; snprintf(m, sizeof(m), \"index out of bounds: %lld (len %lld)\", __i, (long long)v{}->len); trap_now(\"E150\", m, {}); }} }}",
+                        idx, arr, arr, sym
+                    ));
+                }
                 l.push(format!(
                     "    v{} = v{}->elems[(uint64_t)v{}];",
                     dst, arr, idx
@@ -2123,10 +2601,12 @@ impl<'a> CGen<'a> {
                     Some(RegType::Kind(k)) => *k,
                     _ => "ul_i64",
                 };
-                l.push(format!(
-                    "    {{ long long __i = (long long)v{}; if (__i < 0 || __i >= (long long)v{}->len) {{ char m[128]; snprintf(m, sizeof(m), \"index out of bounds: %lld (len %lld)\", __i, (long long)v{}->len); trap_now(\"E150\", m, {}); }} }}",
-                    idx, arr, arr, sym
-                ));
+                if !elide {
+                    l.push(format!(
+                        "    {{ long long __i = (long long)v{}; if (__i < 0 || __i >= (long long)v{}->len) {{ char m[128]; snprintf(m, sizeof(m), \"index out of bounds: %lld (len %lld)\", __i, (long long)v{}->len); trap_now(\"E150\", m, {}); }} }}",
+                        idx, arr, arr, sym
+                    ));
+                }
                 l.push(format!(
                     "    v{}->elems[(uint64_t)v{}] = ({})v{};",
                     arr,

@@ -159,6 +159,15 @@ def main() -> int:
                 row["outputs_equal"] = (cout == rsout == aout)
             row["output"] = cout
             row["after_vs_c"] = round(row["rift_after_ms"] / row["c_ms"], 3)
+            # RIFT after, --release (metering elided; the optimized
+            # configuration, comparable to the -O2/-O rows above).
+            axr = os.path.join(td, f"vec_{key}_after_rel")
+            subprocess.run([after_bin, "build", rf, "--release", "-o", axr],
+                           check=True, capture_output=True, text=True, env=env)
+            row["rift_after_release_ms"], _, arout = best_wall([axr])
+            row["after_release_vs_c"] = round(
+                row["rift_after_release_ms"] / row["c_ms"], 3)
+            row["release_output_equal"] = (arout == cout)
             results["rows"][key] = row
             if key == "i64":
                 # Phase split: PASSES=40 slope isolates the sum loop;
@@ -197,6 +206,17 @@ def main() -> int:
                         (t40 - row["rift_after_ms"]) / 36.0, 3)
                 except Exception as e:
                     row["slope"]["rift_after"] = f"err:{e}"
+                axr40 = os.path.join(td, f"vec_{key}_afterrel40")
+                subprocess.run([after_bin, "build", rf40, "--release",
+                                "-o", axr40],
+                               check=True, capture_output=True, text=True,
+                               env=dict(os.environ, RIFT_NO_DAEMON="1"))
+                try:
+                    t40, _, _ = best_wall([axr40])
+                    row["slope"]["rift_after_release"] = round(
+                        (t40 - row["rift_after_release_ms"]) / 36.0, 3)
+                except Exception as e:
+                    row["slope"]["rift_after_release"] = f"err:{e}"
         # Startup row: hello-world process wall (best of 9).
         startups = {}
         h_rf = os.path.join(td, "hello.rf")
