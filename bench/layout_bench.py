@@ -30,20 +30,20 @@ ROWS = [
 ]
 
 
-def rift_src(elem_ty: str, fill: str) -> str:
+def rift_src(elem_ty: str, fill: str, passes: int = PASSES) -> str:
     return f"""fn main() !IO:
   mut xs: [{elem_ty}] = []
   for i in 0..{N}:
     xs.push({fill})
   mut s: i64 = 0
-  for rep in 0..{PASSES}:
+  for rep in 0..{passes}:
     for x in xs:
       s = s + x
   print(s)
 """
 
 
-def c_src(ctype: str, fill: str) -> str:
+def c_src(ctype: str, fill: str, passes: int = PASSES) -> str:
     return f"""#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -53,7 +53,7 @@ int main(void) {{
   if (!xs) return 1;
   for (int64_t i = 0; i < n; i++) xs[i] = {fill};
   int64_t s = 0;
-  for (int r = 0; r < {PASSES}; r++)
+  for (int r = 0; r < {passes}; r++)
     for (int64_t i = 0; i < n; i++) s += (int64_t)xs[i];
   printf("%lld\\n", (long long)s);
   free(xs);
@@ -62,13 +62,13 @@ int main(void) {{
 """
 
 
-def rust_src(rtype: str, fill: str) -> str:
+def rust_src(rtype: str, fill: str, passes: int = PASSES) -> str:
     return f"""fn main() {{
     let n: i64 = {N};
     let mut xs: Vec<{rtype}> = Vec::with_capacity(n as usize);
     for i in 0..n {{ xs.push({fill}); }}
     let mut s: i64 = 0;
-    for _ in 0..{PASSES} {{ for x in &xs {{ s += *x as i64; }} }}
+    for _ in 0..{passes} {{ for x in &xs {{ s += *x as i64; }} }}
     println!("{{}}", s);
 }}
 """
@@ -160,6 +160,61 @@ def main() -> int:
             row["output"] = cout
             row["after_vs_c"] = round(row["rift_after_ms"] / row["c_ms"], 3)
             results["rows"][key] = row
+            if key == "i64":
+                # Phase split: PASSES=40 slope isolates the sum loop;
+                # intercept ~= startup + build/push loop.
+                row["slope"] = {}
+                for label, src40, cc, base in (
+                    ("c", c_src(ctype, cfill, 40), "gcc", row["c_ms"]),
+                    ("rust", rust_src(rtype, rsfill, 40), "rustc", row["rust_ms"]),
+                ):
+                    f40 = os.path.join(td, f"vec_{key}_{label}40.src")
+                    x40 = os.path.join(td, f"vec_{key}_{label}40")
+                    with open(f40, "w") as fh:
+                        fh.write(src40)
+                    if cc == "gcc":
+                        subprocess.run(["gcc", "-O2", "-o", x40, f40],
+                                       check=True, capture_output=True, text=True)
+                    else:
+                        subprocess.run(["rustc", "-O", "-o", x40, f40],
+                                       check=True, capture_output=True, text=True)
+                    t40, _, _ = best_wall([x40])
+                    row["slope"][label] = round((t40 - base) / 36.0, 3)
+                rf40 = os.path.join(td, f"vec_{key}_after40.rf")
+                ax40 = os.path.join(td, f"vec_{key}_after40")
+                with open(rf40, "w") as fh:
+                    fh.write(rift_src(ty, rfill, 40))
+                subprocess.run([after_bin, "build", rf40, "-o", ax40],
+                               check=True, capture_output=True, text=True,
+                               env=dict(os.environ, RIFT_NO_DAEMON="1"))
+                t40, _, _ = best_wall([ax40])
+                row["slope"]["rift_after"] = round(
+                    (t40 - row["rift_after_ms"]) / 36.0, 3)
+        # Startup row: hello-world process wall (best of 9).
+        startups = {}
+        h_rf = os.path.join(td, "hello.rf")
+        with open(h_rf, "w") as fh:
+            fh.write("fn main() !IO:\n  print(0)\n")
+        hx = os.path.join(td, "hello_rift")
+        subprocess.run([after_bin, "build", h_rf, "-o", hx], check=True,
+                       capture_output=True, text=True,
+                       env=dict(os.environ, RIFT_NO_DAEMON="1"))
+        startups["rift_ms"] = round(best_wall([hx], runs=9)[0], 3)
+        h_c = os.path.join(td, "hello.c")
+        with open(h_c, "w") as fh:
+            fh.write('#include <stdio.h>\nint main(void){printf("0\\n");return 0;}\n')
+        cxh = os.path.join(td, "hello_c")
+        subprocess.run(["gcc", "-O2", "-o", cxh, h_c], check=True,
+                       capture_output=True, text=True)
+        startups["c_ms"] = round(best_wall([cxh], runs=9)[0], 3)
+        h_rs = os.path.join(td, "hello.rs")
+        with open(h_rs, "w") as fh:
+            fh.write('fn main(){println!("0");}\n')
+        rsxh = os.path.join(td, "hello_rs")
+        subprocess.run(["rustc", "-O", "-o", rsxh, h_rs], check=True,
+                       capture_output=True, text=True)
+        startups["rust_ms"] = round(best_wall([rsxh], runs=9)[0], 3)
+        results["startup"] = startups
     print("layout_bench " + json.dumps(results))
     return 0
 
