@@ -56,7 +56,7 @@ CLI:    rift init|check|run|build|test|sandbox|fmt|map|slice|patch|refactor|equi
         check auto-daemonizes (RIFT_NO_DAEMON=1 off). run/test --blame: causal slice (16 evts);
         --lock-spec (RIFT_LOCK_SPEC=1) blocks contract-weakening edits (E092). ENTRY: fn main() !IO: ...
 DEV-MCP: rift dev-mcp [target]: rift_map rift_slice rift_patch (verify-first; auto_fix=safe E201) rift_tx (atomic multi-symbol:
-        verify-in-memory, write-all-or-rollback) rift_equiv rift_check (auto_fix) rift_test rift_mutate rift_refactor (§REFACTOR).
+        verify-in-memory, write-all-or-rollback) rift_equiv rift_check (auto_fix) rift_test rift_mutate rift_refactor (§REFACTOR) rift_repair (budgeted failure capsule: slice+contracts+counterexample+callers).
         `rift daemon <sock> [target]` warm (~1ms). --agent: NDJSON loc/sym/have/need/fix. --fuel=N --mem=B --sandbox --allow=fs:P|net:H|proc[:bin,...] --seed=N
 
 STD BATTERY (v0.5+, Rust only; failures = fallible traps -> !Err(T)):

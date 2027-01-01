@@ -1,6 +1,6 @@
 //! Dev-mcp tool handlers (transcription of `devmcp.py`'s DevMcp):
 //! rift_map / rift_impact / rift_slice / rift_patch / rift_check /
-//! rift_mutate / rift_test. Native for map/slice/impact/check/test/
+//! rift_mutate / rift_test / rift_repair. Native for map/slice/impact/check/test/
 //! mutate (M4b/M4c: rift-interp), patch's Tier-0 step and Tier-2
 //! prove (rift-interp::prove over crate::smt). Any handler
 //! error falls back to a whole-call proxy when a Python socket is
@@ -334,6 +334,22 @@ pub fn dev_tools() -> Json {
                 &["symbol", "new_name"],
             ),
         ),
+        tool(
+            "rift_repair",
+            "One-call repair capsule for a failing symbol: its slice, req/ens contracts, the failure record (named test/prop/verify run now — trap id/msg, variable bindings, shrunk counterexample — or a caller-supplied diagnostic object), direct callers with call-site lines, callee signatures, and affected tests, greedily packed into budget_chars (default 6000) so an agent can fix from one call instead of searching the repo after an error. Returns {ok, symbol, failure, contracts, slice, callers, callees, affected_tests, budget_chars, used_chars, truncated, omitted}.",
+            schema(
+                vec![
+                    ("symbol", sdesc("Failing symbol, e.g. 'add' or 'mod::add'")),
+                    ("test", sdesc("Test/prop/verify name or filter to run now for the failure record")),
+                    ("diagnostic", obj(vec![("type", js("object")), ("description", js("Diagnostic object from rift_check/test output, echoed into the capsule"),)])),
+                    ("budget_chars", obj(vec![("type", js("integer")), ("default", Json::Int(6000))])),
+                    ("include_callers", obj(vec![("type", js("boolean")), ("default", Json::Bool(true))])),
+                    ("include_callees", obj(vec![("type", js("boolean")), ("default", Json::Bool(true))])),
+                    ("target", s()),
+                ],
+                &["symbol"],
+            ),
+        ),
     ])
 }
 
@@ -534,7 +550,7 @@ impl DevMcp {
         let known = matches!(
             name,
             "rift_map" | "rift_impact" | "rift_slice" | "rift_patch" | "rift_check" | "rift_mutate"
-                | "rift_test" | "rift_tx" | "rift_equiv" | "rift_refactor"
+                | "rift_test" | "rift_tx" | "rift_equiv" | "rift_refactor" | "rift_repair"
         );
         if !known {
             // §5.3 fallback: unknown tools proxy to Python first.
@@ -572,6 +588,7 @@ impl DevMcp {
             "rift_tx" => self.tool_tx(args),
             "rift_equiv" => self.tool_equiv(args),
             "rift_refactor" => self.tool_refactor(args),
+            "rift_repair" => self.tool_repair(args),
             _ => Ok(err_dict(&format!("unknown tool '{}'", name))),
         }
     }
@@ -613,6 +630,213 @@ impl DevMcp {
             Err(ImpactErr::Key(m)) => Ok(e091_dict(&m)),
             Err(ImpactErr::Msg(m)) => Err(CallErr::Msg(m)),
         }
+    }
+
+    // ------------------------------------------------------------ repair
+    /// One-call repair capsule (bet 5): failing fn slice + contracts,
+    /// failure record (named test/prop run now: trap id/msg, bindings,
+    /// shrunk counterexample — or a caller-supplied diagnostic),
+    /// direct callers with call sites, callee signatures, affected
+    /// tests — greedily packed into a character budget.
+    fn tool_repair(&self, args: &Json) -> CResult<Json> {
+        let target = self.target_of(args);
+        let symbol = arg_string(args, "symbol", "");
+        if symbol.is_empty() {
+            return Ok(err_dict("E092: rift_repair requires 'symbol'"));
+        }
+        let budget: usize = match args.get("budget_chars").and_then(|v| v.as_int()) {
+            Some(n) if n > 0 => n as usize,
+            _ => 6000,
+        };
+        let slice = match self.with_store(&target, |store| {
+            store.slice(&symbol).map_err(|e| CallErr::Key(e.0))
+        }) {
+            Ok(t) => t,
+            Err(CallErr::Key(m)) => return Ok(e091_dict(&m)),
+            Err(other) => return Err(other),
+        };
+        let short = symbol.rsplit("::").next().unwrap_or(&symbol).to_string();
+        let contracts: Vec<String> = slice
+            .lines()
+            .filter(|ln| {
+                let t = ln.trim_start();
+                t.starts_with("req ") || t.starts_with("ens ")
+            })
+            .map(|ln| ln.trim().to_string())
+            .collect();
+        let mut failure: Json = Json::Null;
+        if let Some(test_name) = arg_filter(args, "test") {
+            failure = self.repair_failure(&target, &test_name)?;
+        } else if let Some(d) = args.get("diagnostic") {
+            failure = d.clone();
+        }
+        let mut used: usize = slice.len()
+            + failure.dumps(true).len()
+            + contracts.iter().map(|c| c.len()).sum::<usize>();
+        let mut omitted: Vec<String> = Vec::new();
+        let mut callers: Vec<Json> = Vec::new();
+        let mut callees: Vec<Json> = Vec::new();
+        let mut affected_tests: Vec<String> = Vec::new();
+        let mut qname = symbol.clone();
+        if !matches!(args.get("include_callers"), Some(Json::Bool(false))) {
+            if let Ok(imp) = compute_impact(&target, &symbol) {
+                if let Some(Json::Str(q)) = imp.get("symbol") {
+                    qname = q.clone();
+                }
+                if let Some(Json::Array(ts)) = imp.get("affected_tests") {
+                    affected_tests = ts
+                        .iter()
+                        .filter_map(|v| v.as_str().map(|x| x.to_string()))
+                        .collect();
+                }
+                let direct: Vec<String> = match imp.get("direct") {
+                    Some(Json::Array(a)) => a
+                        .iter()
+                        .filter_map(|v| v.as_str().map(|x| x.to_string()))
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                let needle = format!("{}(", short);
+                for caller in &direct {
+                    let cslice = match self.with_store(&target, |store| {
+                        store.slice(caller).map_err(|e| CallErr::Key(e.0))
+                    }) {
+                        Ok(t) => t,
+                        Err(_) => continue,
+                    };
+                    let signature = cslice
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    let call_lines: Vec<String> = cslice
+                        .lines()
+                        .filter(|ln| ln.contains(&needle))
+                        .map(|ln| ln.trim().to_string())
+                        .collect();
+                    let entry = obj(vec![
+                        ("symbol", js(caller)),
+                        ("signature", js(&signature)),
+                        (
+                            "call_lines",
+                            Json::Array(call_lines.iter().map(|x| js(x)).collect()),
+                        ),
+                    ]);
+                    let cost = entry.dumps(true).len();
+                    if used + cost <= budget {
+                        used += cost;
+                        callers.push(entry);
+                    } else {
+                        omitted.push(format!("caller {}", caller));
+                    }
+                }
+            }
+        }
+        if !matches!(args.get("include_callees"), Some(Json::Bool(false))) {
+            for callee in self.repair_callees(&target, &qname) {
+                let sig = match self.with_store(&target, |store| {
+                    store.slice(&callee).map_err(|e| CallErr::Key(e.0))
+                }) {
+                    Ok(t) => t.lines().next().unwrap_or("").trim().to_string(),
+                    Err(_) => continue,
+                };
+                let entry = obj(vec![("symbol", js(&callee)), ("signature", js(&sig))]);
+                let cost = entry.dumps(true).len();
+                if used + cost <= budget {
+                    used += cost;
+                    callees.push(entry);
+                } else {
+                    omitted.push(format!("callee {}", callee));
+                }
+            }
+        }
+        Ok(obj(vec![
+            ("ok", Json::Bool(true)),
+            ("symbol", js(&qname)),
+            ("failure", failure),
+            (
+                "contracts",
+                Json::Array(contracts.iter().map(|x| js(x)).collect()),
+            ),
+            ("slice", js(&slice)),
+            ("callers", Json::Array(callers)),
+            ("callees", Json::Array(callees)),
+            (
+                "affected_tests",
+                Json::Array(affected_tests.iter().map(|x| js(x)).collect()),
+            ),
+            ("budget_chars", Json::Int(budget as i128)),
+            ("used_chars", Json::Int(used as i128)),
+            ("truncated", Json::Bool(!omitted.is_empty())),
+            (
+                "omitted",
+                Json::Array(omitted.iter().map(|x| js(x)).collect()),
+            ),
+        ]))
+    }
+
+    /// Failure record for a named test/prop/verify: run it via the
+    /// same agent-lines path as rift_test and return the first
+    /// failure entry (trap id/msg + bindings, or prop
+    /// counterexample), or an ok marker when it passes.
+    fn repair_failure(&self, target: &str, filter: &str) -> CResult<Json> {
+        let (lines, _rc) = self.test_lines(target, Some(filter), false)?;
+        for ln in &lines {
+            if let Ok(Json::Object(pairs)) = Json::parse(ln) {
+                let get = |k: &str| {
+                    pairs
+                        .iter()
+                        .find(|(kk, _)| kk == k)
+                        .map(|(_, v)| v.clone())
+                };
+                if matches!(get("pass"), Some(Json::Bool(false))) {
+                    return Ok(Json::Object(pairs));
+                }
+                if matches!(get("ok"), Some(Json::Bool(true))) {
+                    return Ok(obj(vec![
+                        ("ok", Json::Bool(true)),
+                        ("msg", js("test passed")),
+                    ]));
+                }
+            }
+        }
+        Ok(obj(vec![("msg", js("no matching test result"))]))
+    }
+
+    /// Direct callees (qualified names, sorted) of a symbol.
+    fn repair_callees(&self, target: &str, qname: &str) -> Vec<String> {
+        let loaded = match load_program(target) {
+            Ok(l) => l,
+            _ => return Vec::new(),
+        };
+        let prog = &loaded.checker.prog;
+        let mut decls: Vec<(String, FnDef)> = Vec::new();
+        for (mod_name, f) in &prog.modules {
+            for it in &f.items {
+                if let Item::Fn(fd) = it {
+                    let q = format!("{}::{}", mod_name, fd.name);
+                    match decls.iter_mut().find(|(n, _)| *n == q) {
+                        Some(e) => e.1 = fd.clone(),
+                        None => decls.push((q, fd.clone())),
+                    }
+                }
+            }
+        }
+        let mut by_short: HashMap<String, String> = HashMap::new();
+        for (q, d) in &decls {
+            by_short.entry(d.name.clone()).or_insert_with(|| q.clone());
+        }
+        let mut out: Vec<String> = Vec::new();
+        if let Some((_, decl)) = decls.iter().find(|(n, _)| n == qname) {
+            let param_names: HashSet<String> =
+                decl.params.iter().map(|p| p.name.clone()).collect();
+            let mut callees: HashSet<String> = HashSet::new();
+            collect_callees_stmts(&decl.body, &by_short, &param_names, &mut callees);
+            out = callees.into_iter().collect();
+            out.sort();
+        }
+        out
     }
 
     // ------------------------------------------------------------ check

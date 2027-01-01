@@ -5,8 +5,8 @@ over the warm daemon socket (`rift daemon`), or by the
 auto-daemon behind `rift check` — identical handlers.
 
 - **Protocol:** MCP `2024-11-05`; server name `rift-dev-mcp`.
-- **Engines:** Python serves 9 tools; the Rust binary serves **10**
-  (adds `rift_refactor`).
+- **Engines:** Python serves 9 tools; the Rust binary serves **11**
+  (adds `rift_refactor`, `rift_repair`).
 - **Payloads:** `tools/call` returns the JSON payload as
   `content[0].text` (plus `structuredContent` where applicable).
   `rift_map`/`rift_slice` return **plain text**; everything else
@@ -30,6 +30,7 @@ auto-daemon behind `rift check` — identical handlers.
 | `rift_check` | — | `symbol`, `auto_fix`, `include_slice`, `lock_spec` | NDJSON-shaped diagnostics |
 | `rift_mutate` | `symbol` | `max_mutants` (20) | surviving mutants only |
 | `rift_test` | — | `filter`, `blame` | summary + failures (race schedules for `verify`) |
+| `rift_repair` *(Rust)* | `symbol` | `test`, `diagnostic`, `budget_chars` (6000), `include_callers`, `include_callees` | `{ok, symbol, failure, contracts, slice, callers, callees, affected_tests, budget_chars, used_chars, truncated, omitted}` |
 
 Symbols may be bare (`add`) or qualified (`mod::add`); resolution
 is by short name with module preference.

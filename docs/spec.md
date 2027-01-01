@@ -13,7 +13,7 @@ implementation is a deliberate subset, it says so under
 *limitations* (§10). **v0.5** (Rust binary `0.5.0`; the Python engine
 stays frozen at v0.4) adds Rust-only surfaces — the
 `std/{proc,regex,db}` battery, the `!Proc` effect, whole-program
-rename refactor, and a tenth dev-mcp tool — specified in §11.
+rename refactor, and eleventh dev-mcp tool(s) — specified in §11.
 Byte-identity continues to hold everywhere both engines exist.
 
 ## 1. Lexical structure
@@ -611,8 +611,7 @@ that path; plain scalar void helpers stay boxed)). Everything in §§1–10 appl
   all taking `[--dry-run] [--no-verify]`; and the dev-mcp tool
   `rift_refactor {symbol, op=rename|add_param|change_ret,
   new_name, param, default, position, new_ret, verify_mode,
-  dry_run, lock_spec, filter, target}` (the Rust binary's tenth tool; the
-  Python dev-mcp keeps nine). Scope: the declaration, same-module
+  dry_run, lock_spec, filter, target}` (the Rust binary's tenth tool at the time; the Python dev-mcp keeps nine). Scope: the declaration, same-module
   bare references, qualified `mod::name` references anywhere, and
   bare references in modules that do not define their own
   same-named symbol — third-module bare refs only when the name is
@@ -656,3 +655,18 @@ that path; plain scalar void helpers stay boxed)). Everything in §§1–10 appl
   never take the scalar path (pre-existing). Feature-gated UL
   runtime section; `CGEN_EPOCH` bumped `cg1` -> `cg2`.
   Interpreter semantics unchanged.
+- **Repair capsule** (Rust dev-mcp only — the Rust binary's eleventh
+  tool): `rift_repair {symbol, test?, diagnostic?, budget_chars?,
+  include_callers?, include_callees?, target}` returns one budgeted
+  object for fixing a failing function — its slice, `req`/`ens`
+  contract lines, the failure record (a named test/prop/verify run
+  now: trap id/msg plus variable bindings or the shrunk prop
+  counterexample; or a caller-supplied diagnostic echoed verbatim),
+  direct callers with signature + call-site lines, callee
+  signatures, and affected tests. Parts are packed greedily
+  (slice + failure + contracts first) under `budget_chars`
+  (default 6000); anything dropped is named in `omitted` with
+  `truncated: true`. `used_chars` reports the packed size so
+  harnesses can price the capsule against search-and-read loops.
+  Unknown symbol: `E091` (same as `rift_slice`). Python dev-mcp
+  keeps nine tools.

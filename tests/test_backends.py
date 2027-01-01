@@ -1473,6 +1473,91 @@ fn main() !IO:
             self.assertTrue(c.stderr.startswith("ERROR E152"),
                             f"rust-native: {c.stderr}")
 
+@unittest.skipUnless(os.path.exists(RUST_BIN), "Rust binary required")
+class TestRepairCapsule(unittest.TestCase):
+    """Bet 5: rift_repair one-call capsule (failing slice + contracts
+    + failure record + callers/callees within a char budget)."""
+
+    SRC = """fn halve(x: i64) -> i64:
+  req x > 0
+  ens res * 2 == x
+  ret x / 2
+
+fn caller(x: i64) -> i64:
+  ret halve(x) + 1
+
+test "halve works":
+  assert halve(10) == 5
+  assert halve(7) == 3
+"""
+
+    def _capsule(self, args):
+        with tempfile.TemporaryDirectory() as td:
+            target = os.path.join(td, "app.rf")
+            with open(target, "w") as fh:
+                fh.write(self.SRC)
+            env = dict(os.environ)
+            env["RIFT_NO_DAEMON"] = "1"
+            proc = subprocess.Popen(
+                [RUST_BIN, "dev-mcp", td], stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE, text=True, env=env)
+
+            def rpc(obj):
+                proc.stdin.write(json.dumps(obj) + "\n")
+                proc.stdin.flush()
+                return json.loads(proc.stdout.readline())
+
+            def call(name, arguments, i):
+                r = rpc({"jsonrpc": "2.0", "id": i, "method": "tools/call",
+                         "params": {"name": name, "arguments": arguments}})
+                res = r["result"]
+                if "structuredContent" in res:
+                    return res["structuredContent"]
+                return json.loads(res["content"][0]["text"])
+
+            try:
+                rpc({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                     "params": {}})
+                return call("rift_repair", args, 2)
+            finally:
+                proc.stdin.close()
+                proc.wait(timeout=30)
+
+    def test_capsule_from_failing_test(self):
+        cap = self._capsule({"symbol": "halve", "test": "halve works"})
+        self.assertTrue(cap["ok"], cap)
+        self.assertTrue(cap["symbol"].endswith("halve"))
+        self.assertIn("req x > 0", cap["contracts"])
+        self.assertIn("ens res * 2 == x", cap["contracts"])
+        self.assertIn("ret x / 2", cap["slice"])
+        fail = cap["failure"]
+        self.assertIsInstance(fail, dict)
+        self.assertIn("E172", json.dumps(fail))
+        self.assertEqual(len(cap["callers"]), 1)
+        self.assertTrue(cap["callers"][0]["signature"].startswith("fn caller"))
+        self.assertTrue(any("halve(x)" in ln
+                            for ln in cap["callers"][0]["call_lines"]))
+        self.assertLessEqual(cap["used_chars"], cap["budget_chars"])
+        self.assertFalse(cap["truncated"])
+
+    def test_capsule_budget_truncates(self):
+        cap = self._capsule({"symbol": "halve", "budget_chars": 20})
+        self.assertTrue(cap["ok"], cap)
+        self.assertIn("ret x / 2", cap["slice"])  # slice always present
+        self.assertTrue(cap["truncated"])
+        self.assertTrue(cap["omitted"])
+
+    def test_capsule_diagnostic_passthrough(self):
+        diag = {"id": "E101", "loc": "app.rf:1:1", "msg": "type mismatch"}
+        cap = self._capsule({"symbol": "halve", "diagnostic": diag})
+        self.assertTrue(cap["ok"], cap)
+        self.assertEqual(cap["failure"], diag)
+
+    def test_capsule_unknown_symbol(self):
+        cap = self._capsule({"symbol": "nope"})
+        self.assertFalse(cap["ok"])
+        self.assertEqual(cap.get("id"), "E091")
+
 
 class TestContractParity(unittest.TestCase):
     """req/ens/old() lowered to native guards: identical traps and
