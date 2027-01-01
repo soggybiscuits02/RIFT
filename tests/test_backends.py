@@ -1283,10 +1283,15 @@ fn main() !IO:
                         f"native: {err2}")
 
     def test_auto_unbox_index_trap_preserved(self):
+        # Tier-0 proves `i < xs.len()` at the `if`, then the slice
+        # invalidates the proof: runtime E150 on every backend,
+        # including the Rust scalar (unboxed) emitter.
         src = """fn main() !IO:
   mut xs: [i64] = [10, 20, 30]
-  mut i: i64 = 5
-  print(xs[i])
+  mut i: i64 = 2
+  if i < xs.len():
+    xs = xs.slice(0, 2)
+    print(xs[i])
 """
         _lines, err = run_interpreted(src)
         self.assertTrue(err is not None and err.code == "E150", f"interp: {err}")
@@ -1294,6 +1299,21 @@ fn main() !IO:
         _l2, err2, rc = run_native(path)
         self.assertEqual(rc, 1)
         self.assertTrue(err2 and err2.startswith("ERROR E150"), f"native: {err2}")
+        # Rust-native leg (scalar emitter): build errors must surface.
+        with tempfile.TemporaryDirectory() as td:
+            target = os.path.join(td, "app.rf")
+            with open(target, "w") as fh:
+                fh.write(src)
+            env = dict(os.environ)
+            env["RIFT_NO_DAEMON"] = "1"
+            bpath = os.path.join(td, "app")
+            b = subprocess.run([RUST_BIN, "build", target, "-o", bpath], cwd=td,
+                               capture_output=True, text=True, timeout=300, env=env)
+            self.assertEqual(b.returncode, 0, b.stderr)
+            c = subprocess.run([bpath], cwd=td, capture_output=True, text=True, timeout=60)
+            self.assertNotEqual(c.returncode, 0)
+            self.assertTrue(c.stderr.startswith("ERROR E150"),
+                            f"rust-native: {c.stderr}")
 
 
 class TestContractParity(unittest.TestCase):
