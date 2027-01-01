@@ -1359,7 +1359,9 @@ fn main() !IO:
                                 "-o", os.path.join(td, "app.c")], cwd=td,
                                capture_output=True, text=True, timeout=300, env=env)
             self.assertEqual(r.returncode, 0, r.stderr)
-            self.assertTrue("NARROWDBG" in r.stderr, r.stderr[-3000:])
+            dbg = " | ".join(ln for ln in r.stderr.splitlines()
+                             if "NARROWDBG" in ln)
+            self.assertTrue(False, dbg[:2500])
 
     def test_narrow_u8_const_mod_proven(self):
         # Isolation probe: % range propagation without slot loads.
