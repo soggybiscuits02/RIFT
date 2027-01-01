@@ -20,6 +20,12 @@ import time
 
 N = 5000000
 PASSES = 4
+RANGE_ONLY_SRC = f"""fn main() !IO:
+  mut s: i64 = 0
+  for i in 0..{N}:
+    s = s + i
+  print(s)
+"""
 RUNS = 5
 
 ROWS = [
@@ -217,6 +223,58 @@ def main() -> int:
                         (t40 - row["rift_after_release_ms"]) / 36.0, 3)
                 except Exception as e:
                     row["slope"]["rift_after_release"] = f"err:{e}"
+        # Diagnostics (i64 row): emitted-C excerpts, gcc
+        # vec-missed lines for the release build, and push-only /
+        # range-only walls to decompose the intercept.
+        diag_row = results["rows"].get("i64")
+        if diag_row is not None:
+            try:
+                envd = dict(os.environ, RIFT_NO_DAEMON="1")
+                rfp = os.path.join(td, "diag_i64.rf")
+                with open(rfp, "w") as fh:
+                    fh.write(rift_src("i64", "i % 1000"))
+                cpath = os.path.join(td, "vec_i64_rel.c")
+                subprocess.run([after_bin, "build", rfp, "--release",
+                                "--emit-c", "-o", cpath], check=True,
+                               capture_output=True, text=True, env=envd)
+                ctext = open(cpath).read()
+                base = os.path.basename(cpath)
+                g = subprocess.run(
+                    ["gcc", "-O3", "-fopt-info-vec-missed", "-c", cpath,
+                     "-o", os.path.join(td, "diag.o")],
+                    capture_output=True, text=True)
+                missed = [ln.split(base, 1)[-1]
+                          for ln in (g.stderr or "").splitlines()
+                          if base in ln]
+                diag_row["vec_missed"] = " | ".join(
+                    m.strip()[:110] for m in missed[:14])
+
+                def excerpt(needle, last=False):
+                    i = ctext.rfind(needle) if last else ctext.find(needle)
+                    if i < 0:
+                        return ""
+                    return ctext[max(0, i - 350):i + 350].replace("\n", " ")
+
+                diag_row["emit_push"] = excerpt("ul_push_i64(")
+                diag_row["emit_sum"] = excerpt("elems[(uint64_t)", last=True)
+                for label, srcx, rel in (
+                    ("pushonly", rift_src("i64", "i % 1000", 0), False),
+                    ("pushonly_rel", rift_src("i64", "i % 1000", 0), True),
+                    ("rangeonly_rel", RANGE_ONLY_SRC, True),
+                ):
+                    pf = os.path.join(td, f"{label}.rf")
+                    with open(pf, "w") as fh:
+                        fh.write(srcx)
+                    px = os.path.join(td, label)
+                    cmd = [after_bin, "build", pf]
+                    if rel:
+                        cmd.append("--release")
+                    cmd += ["-o", px]
+                    subprocess.run(cmd, check=True, capture_output=True,
+                                   text=True, env=envd)
+                    diag_row[label + "_ms"] = round(best_wall([px])[0], 3)
+            except Exception as e:
+                diag_row["diag_err"] = f"{type(e).__name__}: {e}"[:200]
         # Startup row: hello-world process wall (best of 9).
         startups = {}
         h_rf = os.path.join(td, "hello.rf")
