@@ -713,6 +713,11 @@ impl<'a> CGen<'a> {
         }
         let mut mutates = vec![false; np];
         let mut regtypes: HashMap<i64, RegType> = HashMap::new();
+        // Reg kinds forced by slot adoption (bet 2): a list reg
+        // flowing into a seeded/widened slot adopts the slot kind;
+        // the defining arm (listlit) consults this map so later
+        // passes do not clash with the adoption.
+        let mut adopted: HashMap<i64, &'static str> = HashMap::new();
         // Range tracking for narrow-storage proofs (bet 2): reg/slot
         // hulls over i128 (see range_join).
         let mut regrange: HashMap<i64, (i128, i128)> = HashMap::new();
@@ -887,20 +892,27 @@ impl<'a> CGen<'a> {
                                 }
                                 Some(curk) => {
                                     if curk != k {
-                                        // Widening retry (bet 2): a
-                                        // Ty-narrow reg (e.g. a [u8]
-                                        // listlit) stored into a slot
-                                        // overridden to ul_i64 adopts
-                                        // the wide kind, so the emitter
-                                        // allocates wide storage.
-                                        if curk == "ul_i64"
-                                            && is_narrow_ul(k)
-                                            && overrides.contains_key(&slot)
-                                        {
+                                        // Layout selection (bet 2): an
+                                        // integer-family list reg stored
+                                        // into a seeded/widened slot
+                                        // adopts the slot kind — the
+                                        // emitter allocates that storage
+                                        // and final validation proves (or
+                                        // widens) every store into it.
+                                        let adopted_ok = matches!(
+                                            curk,
+                                            "ul_i64" | "ul_u8" | "ul_i32" | "ul_u32"
+                                        ) && matches!(
+                                            k,
+                                            "ul_i64" | "ul_u8" | "ul_i32" | "ul_u32"
+                                        );
+                                        if adopted_ok {
                                             if let Some(sr) = src {
-                                                regtypes
-                                                    .insert(sr, RegType::Kind("ul_i64"));
-                                                changed = true;
+                                                if adopted.get(&sr).cloned() != Some(curk) {
+                                                    adopted.insert(sr, curk);
+                                                    changed = true;
+                                                }
+                                                regtypes.insert(sr, RegType::Kind(curk));
                                             }
                                         } else {
                                             return None;
@@ -1235,8 +1247,11 @@ impl<'a> CGen<'a> {
                             Some(u) => u,
                             None => return None,
                         };
-                        let rt = RegType::Kind(ulk);
                         let r = ii_opt(inst, "dst");
+                        let rt = match r.and_then(|rv| adopted.get(&rv)) {
+                            Some(&ak) => RegType::Kind(ak),
+                            None => RegType::Kind(ulk),
+                        };
                         if reg_conflict(&regtypes, r, &rt) {
                             return None;
                         }
