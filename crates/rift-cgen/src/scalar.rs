@@ -1481,12 +1481,16 @@ impl<'a> CGen<'a> {
                     _ => return None,
                 }
             }
-            slotrange_prev = slotrange_cur
+            let new_prev: HashMap<String, (i128, i128)> = slotrange_cur
                 .iter()
                 .filter(|(sl, _)| !slot_poison.contains(*sl))
                 .map(|(sl, rg)| (sl.clone(), *rg))
                 .collect();
-            if !changed {
+            let snap_changed = new_prev != slotrange_prev;
+            slotrange_prev = new_prev;
+            // Break only at a true fixpoint: if the snapshot grew
+            // this pass, loads have not consumed it yet.
+            if !changed && !snap_changed {
                 break;
             }
         }
