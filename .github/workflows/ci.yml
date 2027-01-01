@@ -137,6 +137,28 @@ jobs:
           done
           echo "::notice::BINBYTES $(stat -c%s ./target/release/rift)"
           echo "::notice::VERSION $(./target/release/rift --version)"
+      - name: Layout bench vec_sum before/after/C/Rust (annotations)
+        continue-on-error: true
+        shell: bash
+        run: |
+          set +e
+          BEFORE_SHA=ccf688a0b47b37416490ae3867d10361913919b3
+          BEFORE_BIN=""
+          git fetch --depth 1 origin "$BEFORE_SHA" 2>/dev/null
+          if git worktree add /tmp/before-src "$BEFORE_SHA" 2>/dev/null; then
+            (cd /tmp/before-src && cargo build --release >/dev/null 2>&1)
+            BEFORE_BIN=/tmp/before-src/target/release/rift
+          fi
+          echo "::notice::LAYOUTBEFORE bin=${BEFORE_BIN:-none} sha=$BEFORE_SHA"
+          python3 bench/layout_bench.py ./target/release/rift $BEFORE_BIN 2>&1 | tee /tmp/layout-bench.log
+          grep 'layout_bench' /tmp/layout-bench.log | sed 's/%/%25/g' | sed 's/^/::notice::LAYOUTBENCH /' || true
+      - name: Repair capsule eval, proxy retrieval (annotations)
+        continue-on-error: true
+        shell: bash
+        run: |
+          set +e
+          python3 bench/comparisons/repair_eval.py ./target/release/rift 2>&1 | tee /tmp/repair-eval.log
+          grep 'repair_eval' /tmp/repair-eval.log | sed 's/%/%25/g' | sed 's/^/::notice::REPAIREVAL /' || true
       - name: Daemon cycle bench (numbers as annotations)
         id: daemonbench
         continue-on-error: true
