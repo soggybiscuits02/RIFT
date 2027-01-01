@@ -1,0 +1,25 @@
+// Blood equivalent of bench/map20k.rf: 20k insert + 20k lookup with
+// i64 keys, value = key. Expected output: 199990000.
+// (Same workload as the ci_compare.mjs wasm probe, in main() form for
+// the native `blood build`/`blood run` lanes.)
+namespace app
+
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+  let m = Map.new()
+  let i: i64 = 0
+  while i < 20000i64 {
+    m.insert(i, i)
+    i = i + 1i64
+  }
+  let s: i64 = 0
+  let j: i64 = 0
+  while j < 20000i64 {
+    match m.lookup(j) {
+      std.Option.Some(v) => { s = s + v }
+      std.Option.None => {}
+    }
+    j = j + 1i64
+  }
+  std.sys.Stdio.write_out("$s\n")?
+  0
+}

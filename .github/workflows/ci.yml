@@ -178,6 +178,30 @@ jobs:
           grep "model name" /proc/cpuinfo | head -1 | sed 's/%/%25/g' | sed 's/^/::notice::HOSTCPU /' || true
           cd bench/blood && npm install --silent && node ci_compare.mjs 2>&1 | tee /tmp/blood-compare.log
           grep 'blood_compare' /tmp/blood-compare.log | sed 's/%/%25/g' | sed 's/^/::notice::BLOODCMP /' || true
+      - name: Blood native (LLVM) + RIFT native lanes (annotations)
+        continue-on-error: true
+        shell: bash
+        run: |
+          set +e
+          ver=$(clang --version 2>/dev/null | sed -n 's/.*version \([0-9][0-9]*\).*/\1/p' | head -1)
+          if [ -z "$ver" ] || [ "$ver" -lt 16 ]; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq clang-18
+            sudo update-alternatives --install /usr/bin/clang clang /usr/bin/clang-18 100 2>/dev/null || true
+          fi
+          mkdir -p /tmp/blood-dist
+          curl -fsSL -o /tmp/blood.tar.gz https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-linux-x86_64.tar.gz
+          echo "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b  /tmp/blood.tar.gz" | sha256sum -c -
+          tar xzf /tmp/blood.tar.gz -C /tmp/blood-dist
+          BB=$(find /tmp/blood-dist -maxdepth 4 -name blood -type f | head -1)
+          echo "::notice::BLOODBIN path=${BB:-NOTFOUND} clang=$(clang --version 2>/dev/null </dev/null | head -1 | sed 's/%/%25/g')"
+          tar tzf /tmp/blood.tar.gz | head -8
+          if [ -n "$BB" ]; then
+            chmod +x "$BB" 2>/dev/null || true
+            test -d /tmp/latcorpus || python3 bench/gen_latency_corpus.py /tmp/latcorpus
+            LATCORPUS=/tmp/latcorpus bash bench/blood/native_bench.sh "$BB" ./target/release/rift 2>&1 | tee /tmp/native-bench.log
+            grep 'blood_native' /tmp/native-bench.log | sed 's/%/%25/g' | sed 's/^{"blood_native": *//; s/^/::notice::BLOODNATIVE /; s/}$//' || true
+            grep 'rift_native' /tmp/native-bench.log | sed 's/%/%25/g' | sed 's/^{"rift_native": *//; s/^/::notice::RIFTNATIVE /; s/}$//' || true
+          fi
 
   windows-build:
     # First real Windows compile of the Rust workspace. The AF_UNIX

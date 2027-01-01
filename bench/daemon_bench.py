@@ -49,6 +49,41 @@ fn main() !IO:
 BROKEN = FIXED.replace("if n < 2:", "if n <= 2:")
 
 
+def daemon_rss_mib(binary_base):
+    """Current VmRSS (MiB) of `rift daemon` processes, or None.
+
+    The auto-daemon is a detached subprocess of the same binary with
+    an exact `daemon` argv token (crates/rift-cli ensure_daemon).
+    Linux-only (None elsewhere / when no daemon is found)."""
+    best = None
+    try:
+        pids = os.listdir("/proc")
+    except OSError:
+        return None
+    for pid in pids:
+        if not pid.isdigit():
+            continue
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as fh:
+                toks = [t.decode(errors="replace") for t in fh.read().split(b"\0") if t]
+        except OSError:
+            continue
+        if "daemon" not in toks:
+            continue
+        if not toks or not (toks[0].endswith("/" + binary_base) or toks[0] == binary_base):
+            continue
+        try:
+            with open(f"/proc/{pid}/status") as fh:
+                for line in fh:
+                    if line.startswith("VmRSS:"):
+                        mib = int(line.split()[1]) / 1024
+                        best = mib if best is None else max(best, mib)
+                        break
+        except OSError:
+            continue
+    return best
+
+
 def main():
     binary = os.path.abspath(sys.argv[1])
     cycles = int(sys.argv[2]) if len(sys.argv) > 2 else 15
@@ -56,6 +91,9 @@ def main():
     env.pop("RIFT_NO_DAEMON", None)
     phases = {k: [] for k in ("check_broken", "test_broken", "check_fixed", "test_fixed")}
     sane = True
+    binary_base = os.path.basename(binary)
+    rss_peak = None
+    rss_last = None
     with tempfile.TemporaryDirectory() as d:
         target = os.path.join(d, "app.rf")
 
@@ -76,14 +114,23 @@ def main():
             phases[name].append(ms)
             sane &= (r.returncode == 0) if expect_rc == 0 else (r.returncode != 0)
 
+        def sample_rss():
+            nonlocal rss_peak, rss_last
+            v = daemon_rss_mib(binary_base)
+            if v is not None:
+                rss_last = v
+                rss_peak = v if rss_peak is None else max(rss_peak, v)
+
         write(FIXED)
         run_timed("check", "--agent", target)  # spawn daemon
         run_timed("check", "--agent", target)  # warm socket path
+        sample_rss()
         for _ in range(cycles):
             phase("check_broken", BROKEN, ("check", "--agent", target), 0)
             phase("test_broken", BROKEN, ("test", target), 1)
             phase("check_fixed", FIXED, ("check", "--agent", target), 0)
             phase("test_fixed", FIXED, ("test", target), 0)
+            sample_rss()
     cyc = [sum(phases[k][i] for k in phases) for i in range(cycles)]
     out = {
         "cycles": cycles,
@@ -94,6 +141,8 @@ def main():
         "median_cycle_ms": round(statistics.median(cyc), 2),
         "phases_median_ms": {k: round(statistics.median(v), 2) for k, v in phases.items()},
         "sanity_ok": sane,
+        "daemon_rss_mib_peak": round(rss_peak, 1) if rss_peak is not None else None,
+        "daemon_rss_mib_final": round(rss_last, 1) if rss_last is not None else None,
     }
     print(json.dumps(out))
     return 0 if sane else 1
