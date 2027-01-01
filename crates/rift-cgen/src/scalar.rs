@@ -574,11 +574,13 @@ fn scan_elision_block(
     reg_lenobj: &HashMap<i64, i64>,
     reg_binop: &HashMap<i64, (String, i64, i64)>,
     def_pos: &HashMap<i64, (i64, i64)>,
+    reg_const1: &HashSet<i64>,
     collect: bool,
 ) -> (
     HashSet<(String, String)>,
     HashMap<i64, (String, String)>,
     HashSet<String>,
+    Vec<usize>,
     Vec<usize>,
 ) {
     let mut guards: HashSet<(String, String)> = g_entry.clone();
@@ -588,6 +590,7 @@ fn scan_elision_block(
     let mut nn_cur: HashSet<String> = nn_entry.clone();
     let mut reg_nn: HashSet<i64> = HashSet::new();
     let mut positions: Vec<usize> = Vec::new();
+    let mut incr_positions: Vec<usize> = Vec::new();
     for (pos, inst) in blk.insts.iter().enumerate() {
         let op = match ig(inst, "op") {
             Some(Json::Str(s)) => s.as_str(),
@@ -666,6 +669,20 @@ fn scan_elision_block(
                         reg_nn.insert(d);
                     }
                     if let Some((bbin, a, b)) = reg_binop.get(&d) {
+                        // Loop-counter increment: under a live guard
+                        // for this slot, idx < len (and idx >= 0), so
+                        // idx + 1 cannot overflow i64.
+                        if collect && bbin.as_str() == "+" && reg_const1.contains(b) {
+                            if let Some(s2) = reg_slot.get(a) {
+                                if nn_cur.contains(s2.as_str())
+                                    && guards
+                                        .iter()
+                                        .any(|(_, i)| i.as_str() == s2.as_str())
+                                {
+                                    incr_positions.push(pos);
+                                }
+                            }
+                        }
                         let pair = if bbin.as_str() == "<" {
                             Some((*a, *b))
                         } else if bbin.as_str() == ">" {
@@ -724,7 +741,7 @@ fn scan_elision_block(
             _ => {}
         }
     }
-    (guards, pending, nn_cur, positions)
+    (guards, pending, nn_cur, positions, incr_positions)
 }
 
 /// Precomputed analyses threaded into `scalar_inst` emission.
@@ -732,6 +749,9 @@ struct ScalarEmitCtx<'a> {
     /// (bid, inst_idx) positions allowed to skip the E150 check
     /// (see `CGen::elided_insts`).
     elided: &'a HashSet<(i64, usize)>,
+    /// (bid, inst_idx) of `idx + 1` binops whose overflow check is
+    /// redundant under a live guard (see `CGen::elided_insts`).
+    incr_safe: &'a HashSet<(i64, usize)>,
     /// slot -> (lo_reg, hi_reg, incl) for fused range loops: the
     /// slot's `range` list is never materialized; len/indexget on
     /// it compute from the bound regs directly.
@@ -1956,7 +1976,7 @@ impl<'a> CGen<'a> {
         fn_: &RirFn,
         reach: &HashSet<i64>,
         entry_bid: i64,
-    ) -> HashSet<(i64, usize)> {
+    ) -> (HashSet<(i64, usize)>, HashSet<(i64, usize)>) {
         let mut bids: Vec<i64> = reach.iter().cloned().collect();
         bids.sort();
         let mut succs: HashMap<i64, Vec<i64>> = HashMap::new();
@@ -2003,6 +2023,7 @@ impl<'a> CGen<'a> {
         let mut reg_lenobj: HashMap<i64, i64> = HashMap::new();
         let mut reg_binop: HashMap<i64, (String, i64, i64)> = HashMap::new();
         let mut def_pos: HashMap<i64, (i64, i64)> = HashMap::new();
+        let mut reg_const1: HashSet<i64> = HashSet::new();
         for bid in &bids {
             let blk = fn_.block(*bid).expect("reachable block");
             for (idx, inst) in blk.insts.iter().enumerate() {
@@ -2032,6 +2053,11 @@ impl<'a> CGen<'a> {
                                 if let Some(o) = ii_opt(inst, "obj") {
                                     reg_lenobj.insert(d, o);
                                 }
+                            }
+                        }
+                        "const" => {
+                            if matches!(ig(inst, "val"), Some(Json::Int(v)) if *v == 1) {
+                                reg_const1.insert(d);
                             }
                         }
                         "binop" => {
@@ -2070,7 +2096,7 @@ impl<'a> CGen<'a> {
             for bid in &bids {
                 let blk = fn_.block(*bid).expect("reachable block");
                 let entry = nn_entry.get(bid).unwrap_or(&empty_s);
-                let (_, _, exit_nn, _) = scan_elision_block(
+                let (_, _, exit_nn, _, _) = scan_elision_block(
                     blk,
                     *bid,
                     &empty_g,
@@ -2079,6 +2105,7 @@ impl<'a> CGen<'a> {
                     &reg_lenobj,
                     &reg_binop,
                     &def_pos,
+                    &reg_const1,
                     false,
                 );
                 if let Some(ss) = succs.get(bid) {
@@ -2137,7 +2164,7 @@ impl<'a> CGen<'a> {
             for bid in &bids {
                 let blk = fn_.block(*bid).expect("reachable block");
                 let entry = g_entry.get(bid).unwrap_or(&empty_g);
-                let (fall, pending, _, _) = scan_elision_block(
+                let (fall, pending, _, _, _) = scan_elision_block(
                     blk,
                     *bid,
                     entry,
@@ -2146,6 +2173,7 @@ impl<'a> CGen<'a> {
                     &reg_lenobj,
                     &reg_binop,
                     &def_pos,
+                    &reg_const1,
                     false,
                 );
                 let mut edges: Vec<(i64, HashSet<(String, String)>)> = Vec::new();
@@ -2205,6 +2233,7 @@ impl<'a> CGen<'a> {
         }
         // final collect pass over entry-reachable blocks
         let mut out: HashSet<(i64, usize)> = HashSet::new();
+        let mut incr_out: HashSet<(i64, usize)> = HashSet::new();
         for bid in &bids {
             if !entry_reach.contains(bid) {
                 continue;
@@ -2212,7 +2241,7 @@ impl<'a> CGen<'a> {
             let blk = fn_.block(*bid).expect("reachable block");
             let ge = g_entry.get(bid).unwrap_or(&empty_g);
             let ne = nn_entry.get(bid).unwrap_or(&empty_s);
-            let (_, _, _, positions) = scan_elision_block(
+            let (_, _, _, positions, incrs) = scan_elision_block(
                 blk,
                 *bid,
                 ge,
@@ -2221,13 +2250,17 @@ impl<'a> CGen<'a> {
                 &reg_lenobj,
                 &reg_binop,
                 &def_pos,
+                &reg_const1,
                 true,
             );
             for p in positions {
                 out.insert((*bid, p));
             }
+            for p in incrs {
+                incr_out.insert((*bid, p));
+            }
         }
-        out
+        (out, incr_out)
     }
 
     /// Range-loop fusion candidates (see `ScalarEmitCtx::fused`):
@@ -2530,7 +2563,7 @@ impl<'a> CGen<'a> {
         } else {
             entry_bid
         };
-        let elided = self.elided_insts(fn_, &reach, data_entry);
+        let (elided, incr_safe) = self.elided_insts(fn_, &reach, data_entry);
         let mut reg_slot: HashMap<i64, String> = HashMap::new();
         for bid in &reach_sorted {
             let blk0 = fn_.block(*bid).expect("reachable block");
@@ -2548,6 +2581,7 @@ impl<'a> CGen<'a> {
             self.fused_range_slots(fn_, &reach, data_entry, &elided);
         let ctx = ScalarEmitCtx {
             elided: &elided,
+            incr_safe: &incr_safe,
             fused: &fused,
             fused_range_regs: &fused_range_regs,
             reg_slot: &reg_slot,
@@ -2719,7 +2753,7 @@ impl<'a> CGen<'a> {
                 if CMP_OPS.contains(&bop.as_str()) || common == "f64" {
                     l.push(format!("    v{} = ({} {} {});", dst, va, bop, vb));
                 } else if ["+", "-", "*"].contains(&bop.as_str()) {
-                    if self.proven.contains(qname) {
+                    if self.proven.contains(qname) || ctx.incr_safe.contains(&(bid, idx)) {
                         l.push(format!("    v{} = ({} {} {});", dst, va, bop, vb));
                     } else {
                         let fnname = match bop.as_str() {

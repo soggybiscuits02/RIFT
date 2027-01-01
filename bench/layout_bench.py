@@ -175,7 +175,7 @@ def main() -> int:
                 row["rift_after_release_ms"] / row["c_ms"], 3)
             row["release_output_equal"] = (arout == cout)
             results["rows"][key] = row
-            if key == "i64":
+            if True:  # slope for every width
                 # Phase split: PASSES=40 slope isolates the sum loop;
                 # intercept ~= startup + build/push loop.
                 row["slope"] = {}
