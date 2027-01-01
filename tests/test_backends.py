@@ -1285,7 +1285,8 @@ fn main() !IO:
     def test_auto_unbox_index_trap_preserved(self):
         src = """fn main() !IO:
   mut xs: [i64] = [10, 20, 30]
-  print(xs[5])
+  mut i: i64 = 5
+  print(xs[i])
 """
         _lines, err = run_interpreted(src)
         self.assertTrue(err is not None and err.code == "E150", f"interp: {err}")
