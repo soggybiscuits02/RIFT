@@ -25,6 +25,8 @@ struct Val {
     Val **elems;            /* LIST items / STRUCT field values / DICT values */
     char **fnames;          /* STRUCT field names */
     Val **dkeys;            /* DICT keys, parallel to elems */
+    long *dtab;             /* DICT hash index: key positions+1, 0 = empty */
+    long dtab_cap;          /* dtab capacity, power of two (0 = no index) */
     long len, cap;
     void *user;             /* PTR payload / threaded Mutex pthread_mutex_t* */
 };
@@ -130,24 +132,114 @@ static Val *mk_dict(void) {
     Val *v = box(T_DICT); v->len = 0; v->cap = 4;
     v->elems = (Val**)malloc(sizeof(Val*) * 4);
     v->dkeys = (Val**)malloc(sizeof(Val*) * 4);
+    v->dtab = NULL; v->dtab_cap = 0;
     return v;
+}
+/* DICT hash index: Val.dtab maps hash(key) -> position+1 (0 = empty),
+   power-of-two open addressing. Mirrors val_eq exactly: integral
+   floats hash as ints (1 == 1.0), bool stays distinct from int.
+   Composite keys are never indexed (linear scan, as before);
+   dkeys/elems insertion order is unchanged. dict_del rebuilds. */
+static uint64_t dict_key_hash(Val *k, int *indexed) {
+    *indexed = 1;
+    switch (k->tag) {
+        case T_INT: {
+            uint64_t x = (uint64_t)k->i + 0x9E3779B97F4A7C15ULL;
+            x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+            x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+            return x ^ (x >> 31);
+        }
+        case T_FLOAT: {
+            double f = k->f;
+            if (f >= -9223372036854775808.0 && f < 9223372036854775808.0 && f == (double)(int64_t)f) {
+                uint64_t x = (uint64_t)(int64_t)f + 0x9E3779B97F4A7C15ULL;
+                x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+                x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+                return x ^ (x >> 31);
+            }
+            uint64_t bits; memcpy(&bits, &f, sizeof(bits));
+            return (bits ^ (bits >> 32)) * 0x9E3779B97F4A7C15ULL;
+        }
+        case T_BOOL: return ((uint64_t)(k->i ? 1 : 0) + 0xB00B5ULL) * 0xBF58476D1CE4E5B9ULL;
+        case T_STR: case T_ENUM: {
+            uint64_t h = 1469598103934665603ULL ^ ((uint64_t)(uint32_t)k->tag * 2654435761ULL);
+            const unsigned char *p = (const unsigned char *)(k->s ? k->s : "");
+            while (*p) { h ^= *p++; h *= 1099511628211ULL; }
+            return h;
+        }
+        case T_NONE: return 0xADE1E57ULL;
+        default: *indexed = 0; return 0;
+    }
+}
+static long dict_find(Val *d, Val *k, uint64_t h) {
+    long mask = d->dtab_cap - 1;
+    long slot = (long)(h & (uint64_t)mask);
+    while (d->dtab[slot] != 0) {
+        long pos = d->dtab[slot] - 1;
+        if (val_eq(d->dkeys[pos], k)) return pos;
+        slot = (slot + 1) & mask;
+    }
+    return -1;
+}
+static void dict_rehash(Val *d, long newcap) {
+    long *nt = (long*)calloc((size_t)newcap, sizeof(long));
+    long mask = newcap - 1;
+    for (long i = 0; i < d->len; i++) {
+        int indexed = 0;
+        uint64_t h = dict_key_hash(d->dkeys[i], &indexed);
+        if (!indexed) continue;
+        long slot = (long)(h & (uint64_t)mask);
+        while (nt[slot] != 0) slot = (slot + 1) & mask;
+        nt[slot] = i + 1;
+    }
+    free(d->dtab);
+    d->dtab = nt; d->dtab_cap = newcap;
+}
+static void dict_index_insert(Val *d, long pos) {
+    int indexed = 0;
+    uint64_t h = dict_key_hash(d->dkeys[pos], &indexed);
+    if (!indexed) return;
+    if (!d->dtab || (d->len + 1) * 10 > d->dtab_cap * 7) {
+        long nc = d->dtab_cap ? d->dtab_cap * 2 : 16;
+        while ((d->len + 1) * 10 > nc * 7) nc *= 2;
+        dict_rehash(d, nc);   /* len already includes pos */
+        return;
+    }
+    long mask = d->dtab_cap - 1;
+    long slot = (long)(h & (uint64_t)mask);
+    while (d->dtab[slot] != 0) slot = (slot + 1) & mask;
+    d->dtab[slot] = pos + 1;
 }
 static Val *dict_get(Val *d, Val *k) {
     if (!d || d->tag != T_DICT) return NULL;
+    int indexed = 0;
+    uint64_t h = dict_key_hash(k, &indexed);
+    if (indexed && d->dtab) {
+        long pos = dict_find(d, k, h);
+        return pos >= 0 ? d->elems[pos] : NULL;
+    }
     for (long i = 0; i < d->len; i++) if (val_eq(d->dkeys[i], k)) return d->elems[i];
     return NULL;
 }
 static int dict_set(Val *d, Val *k, Val *v) {
     /* returns 1 if the key already existed */
     if (!d || d->tag != T_DICT) return 0;
-    for (long i = 0; i < d->len; i++)
-        if (val_eq(d->dkeys[i], k)) { d->elems[i] = v; return 1; }
+    int indexed = 0;
+    uint64_t h = dict_key_hash(k, &indexed);
+    if (indexed && d->dtab) {
+        long pos = dict_find(d, k, h);
+        if (pos >= 0) { d->elems[pos] = v; return 1; }
+    } else {
+        for (long i = 0; i < d->len; i++)
+            if (val_eq(d->dkeys[i], k)) { d->elems[i] = v; return 1; }
+    }
     if (d->len >= d->cap) {
         d->cap = d->cap * 2 + 4;
         d->elems = (Val**)realloc(d->elems, sizeof(Val*) * (size_t)d->cap);
         d->dkeys = (Val**)realloc(d->dkeys, sizeof(Val*) * (size_t)d->cap);
     }
     d->dkeys[d->len] = k; d->elems[d->len] = v; d->len++;
+    dict_index_insert(d, d->len - 1);
     return 0;
 }
 static int dict_del(Val *d, Val *k) {
@@ -156,6 +248,7 @@ static int dict_del(Val *d, Val *k) {
         if (val_eq(d->dkeys[i], k)) {
             for (long j = i + 1; j < d->len; j++) { d->dkeys[j - 1] = d->dkeys[j]; d->elems[j - 1] = d->elems[j]; }
             d->len--;
+            if (d->dtab) dict_rehash(d, d->dtab_cap);   /* positions shifted */
             return 1;
         }
     }
