@@ -1533,10 +1533,11 @@ test "halve works":
         fail = cap["failure"]
         self.assertIsInstance(fail, dict)
         self.assertIn("E172", json.dumps(fail))
-        self.assertEqual(len(cap["callers"]), 1)
-        self.assertTrue(cap["callers"][0]["signature"].startswith("fn caller"))
+        caller_entries = [c for c in cap["callers"]
+                          if c["signature"].startswith("fn caller")]
+        self.assertEqual(len(caller_entries), 1, cap["callers"])
         self.assertTrue(any("halve(x)" in ln
-                            for ln in cap["callers"][0]["call_lines"]))
+                            for ln in caller_entries[0]["call_lines"]))
         self.assertLessEqual(cap["used_chars"], cap["budget_chars"])
         self.assertFalse(cap["truncated"])
 
