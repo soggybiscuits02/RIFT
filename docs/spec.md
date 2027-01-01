@@ -660,8 +660,12 @@ that path; plain scalar void helpers stay boxed)). Everything in §§1–10 appl
   index slot is never negative — the RIR `elided` flag is never
   trusted (checker proofs go stale after a slice rebind, and
   `idx < len` alone does not prove `0 <= idx`; a negative guarded
-  index still traps `E150` on every backend). `CGEN_EPOCH`
-  `cg4` -> `cg5`.
+  index still traps `E150` on every backend). The emitter also
+  fuses canonical range loops: when a `range` slot feeds only the
+  generated len/indexget of its loop and every such indexget is
+  elision-approved, the range list is never materialized and
+  elements compute as `lo + idx` — identical semantics, no
+  allocation. `CGEN_EPOCH` `cg4` -> `cg5`.
   Limits: heap `[T]` params stay boxed; list concatenation,
   `len` returned as `u64`, closures/captures, and
   non-scalar elements stay on the boxed path; `req`/`ens` fns

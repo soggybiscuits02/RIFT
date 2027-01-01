@@ -1399,6 +1399,70 @@ fn main() !IO:
             self.assertEqual(c.returncode, 0, c.stderr)
             self.assertEqual(c.stdout, "100\n")
 
+    def test_range_loop_fusion_matches_interp(self):
+        # Range-loop fusion: the scalar emitter iterates lo+idx
+        # without materializing the range list. Results must match
+        # the interpreter for inclusive/negative/empty/variable
+        # bounds, nesting, and pushes into narrow lists.
+        cases = [
+            ("incl", """fn main() !IO:
+  mut s: i64 = 0
+  for i in 2..=5:
+    s = s + i
+  print(s)
+"""),
+            ("neg_lo", """fn main() !IO:
+  mut s: i64 = 0
+  for i in -2..3:
+    s = s + i
+  print(s)
+"""),
+            ("empty", """fn main() !IO:
+  mut s: i64 = 0
+  for i in 5..2:
+    s = s + i
+  print(s)
+"""),
+            ("var_bounds", """fn main() !IO:
+  mut lo: i64 = 3
+  mut hi: i64 = 7
+  mut s: i64 = 0
+  for i in lo..hi:
+    s = s + i
+  print(s)
+"""),
+            ("nested", """fn main() !IO:
+  mut s: i64 = 0
+  for i in 1..4:
+    for j in 1..4:
+      s = s + i * j
+  print(s)
+"""),
+            ("push_u8", """fn main() !IO:
+  mut xs: [u8] = []
+  for i in 0..10:
+    xs.push(i % 256)
+  mut s: i64 = 0
+  for x in xs:
+    s = s + x
+  print(s)
+"""),
+            ("reversed_accum", """fn main() !IO:
+  mut s: i64 = 100
+  for i in 0..5:
+    s = s - i
+  print(s)
+"""),
+        ]
+        for label, src in cases:
+            with self.subTest(label=label):
+                lines, err = run_interpreted(src)
+                self.assertTrue(err is None, f"interp: {err}")
+                with tempfile.TemporaryDirectory() as td:
+                    c = self._rust_build_run(src, td)
+                    self.assertEqual(c.returncode, 0, c.stderr)
+                    self.assertEqual(c.stdout.splitlines(), lines)
+
     def test_narrow_u8_proven_stays_narrow(self):
         # Bet 2 (types choose layout): the loop-carried proof
         # (range -> indexget -> slot load -> % 256) is in u8 range,

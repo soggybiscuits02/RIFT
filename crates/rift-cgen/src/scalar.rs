@@ -727,6 +727,32 @@ fn scan_elision_block(
     (guards, pending, nn_cur, positions)
 }
 
+/// Precomputed analyses threaded into `scalar_inst` emission.
+struct ScalarEmitCtx<'a> {
+    /// (bid, inst_idx) positions allowed to skip the E150 check
+    /// (see `CGen::elided_insts`).
+    elided: &'a HashSet<(i64, usize)>,
+    /// slot -> (lo_reg, hi_reg, incl) for fused range loops: the
+    /// slot's `range` list is never materialized; len/indexget on
+    /// it compute from the bound regs directly.
+    fused: &'a HashMap<String, (i64, i64, bool)>,
+    /// `range` dst regs suppressed by fusion.
+    fused_range_regs: &'a HashSet<i64>,
+    /// load dst reg -> slot (single-def regs).
+    reg_slot: &'a HashMap<i64, String>,
+}
+
+fn push_virtual_len(l: &mut Vec<String>, dst: i64, lo: i64, hi: i64, incl: bool) {
+    l.push(format!(
+        "    v{} = (int64_t)v{} - (int64_t)v{} + {};",
+        dst,
+        hi,
+        lo,
+        if incl { 1 } else { 0 }
+    ));
+    l.push(format!("    if (v{} < 0) v{} = 0;", dst, dst));
+}
+
 pub struct ScalarMeta {
     pub params: Vec<&'static str>,
     pub ret: &'static str,
@@ -2204,6 +2230,234 @@ impl<'a> CGen<'a> {
         out
     }
 
+    /// Range-loop fusion candidates (see `ScalarEmitCtx::fused`):
+    /// slots written exactly once from a `range` inst, whose loads
+    /// feed only len/indexget, every such indexget is
+    /// elision-approved, and the range def dominates all use
+    /// blocks. Such loops iterate `lo + idx` directly instead of
+    /// materializing the range list via `ul_range_i64`.
+    fn fused_range_slots(
+        &self,
+        fn_: &RirFn,
+        reach: &HashSet<i64>,
+        entry_bid: i64,
+        elided: &HashSet<(i64, usize)>,
+    ) -> (HashMap<String, (i64, i64, bool)>, HashSet<i64>) {
+        struct UseRec {
+            role: String,
+            bid: i64,
+            idx: usize,
+            op: String,
+            method: String,
+        }
+        fn collect_uses(v: &Json, role: &str, out: &mut Vec<(i64, String)>) {
+            match v {
+                Json::Int(i) => out.push((*i as i64, role.to_string())),
+                Json::Array(a) => {
+                    for x in a {
+                        collect_uses(x, role, out);
+                    }
+                }
+                Json::Object(pairs) => {
+                    for (k, v2) in pairs.iter() {
+                        collect_uses(v2, k, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut bids: Vec<i64> = reach.iter().cloned().collect();
+        bids.sort();
+        let mut preds: HashMap<i64, Vec<i64>> = HashMap::new();
+        for bid in &bids {
+            let blk = fn_.block(*bid).expect("reachable block");
+            let mut ss: Vec<i64> = Vec::new();
+            match term_kind(&blk.term) {
+                "jump" => {
+                    if let Some(to) = term_get(&blk.term, "to").and_then(json_int) {
+                        ss.push(to);
+                    }
+                }
+                "branch" => {
+                    for k in ["then", "else"] {
+                        if let Some(to) = term_get(&blk.term, k).and_then(json_int) {
+                            ss.push(to);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            ss.retain(|b| reach.contains(b));
+            ss.sort();
+            ss.dedup();
+            for s in &ss {
+                preds.entry(*s).or_default().push(*bid);
+            }
+        }
+        // dominators (entry: itself only; others start optimistic)
+        let all: HashSet<i64> = bids.iter().cloned().collect();
+        let mut doms: HashMap<i64, HashSet<i64>> = HashMap::new();
+        for b in &bids {
+            if *b == entry_bid {
+                let mut s1: HashSet<i64> = HashSet::new();
+                s1.insert(*b);
+                doms.insert(*b, s1);
+            } else {
+                doms.insert(*b, all.clone());
+            }
+        }
+        for _ in 0..10000 {
+            let mut changed = false;
+            for b in &bids {
+                if *b == entry_bid {
+                    continue;
+                }
+                let ps = match preds.get(b) {
+                    Some(p) if !p.is_empty() => p.clone(),
+                    _ => continue,
+                };
+                let mut new: HashSet<i64> = all.clone();
+                for p in &ps {
+                    if let Some(dp) = doms.get(p) {
+                        new = new.intersection(dp).cloned().collect();
+                    }
+                }
+                new.insert(*b);
+                let old = doms.get(b).unwrap_or(&all);
+                if new != *old {
+                    doms.insert(*b, new);
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        // inst scans: range defs, slot stores/loads, reg uses
+        let mut range_defs: HashMap<i64, (i64, i64, bool, i64)> = HashMap::new();
+        let mut stores: HashMap<String, Vec<(i64, i64)>> = HashMap::new();
+        let mut loads: HashMap<String, Vec<(i64, i64)>> = HashMap::new();
+        let mut uses: HashMap<i64, Vec<UseRec>> = HashMap::new();
+        const USE_KEYS: [&str; 12] = [
+            "arr", "obj", "src", "a", "b", "idx", "lo", "hi", "val", "args", "elems",
+            "pairs",
+        ];
+        for bid in &bids {
+            let blk = fn_.block(*bid).expect("reachable block");
+            for (idx, inst) in blk.insts.iter().enumerate() {
+                let op = match ig(inst, "op") {
+                    Some(Json::Str(s)) => s.as_str(),
+                    _ => "",
+                };
+                let method = match ig(inst, "method") {
+                    Some(Json::Str(s)) => s.clone(),
+                    _ => String::new(),
+                };
+                if op == "range" {
+                    if let Some(d) = ii_opt(inst, "dst") {
+                        if let (Some(lo), Some(hi)) =
+                            (ii_opt(inst, "lo"), ii_opt(inst, "hi"))
+                        {
+                            let incl =
+                                matches!(ig(inst, "incl"), Some(Json::Bool(true)));
+                            range_defs.insert(d, (lo, hi, incl, *bid));
+                        }
+                    }
+                } else if op == "store" {
+                    if let (Some(Json::Str(sl)), Some(src)) =
+                        (ig(inst, "slot"), ii_opt(inst, "src"))
+                    {
+                        stores.entry(sl.clone()).or_default().push((*bid, src));
+                    }
+                } else if op == "load" {
+                    if let (Some(Json::Str(sl)), Some(d)) =
+                        (ig(inst, "slot"), ii_opt(inst, "dst"))
+                    {
+                        loads.entry(sl.clone()).or_default().push((*bid, d));
+                    }
+                }
+                if op != "const" {
+                    if let Json::Object(pairs) = inst {
+                        for (k, v) in pairs.iter() {
+                            if USE_KEYS.contains(&k.as_str()) {
+                                let mut found: Vec<(i64, String)> = Vec::new();
+                                collect_uses(v, k, &mut found);
+                                for (reg, role) in found {
+                                    uses.entry(reg).or_default().push(UseRec {
+                                        role,
+                                        bid: *bid,
+                                        idx,
+                                        op: op.to_string(),
+                                        method: method.clone(),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut fused: HashMap<String, (i64, i64, bool)> = HashMap::new();
+        let mut fused_regs: HashSet<i64> = HashSet::new();
+        for (slot, sts) in stores.iter() {
+            if sts.len() != 1 || fn_.param_slots.contains(slot) {
+                continue;
+            }
+            let (store_bid, src_reg) = sts[0];
+            let &(lo, hi, incl, def_bid) = match range_defs.get(&src_reg) {
+                Some(x) => x,
+                None => continue,
+            };
+            if def_bid != store_bid {
+                continue;
+            }
+            // the range reg is used exactly once: by that store
+            match uses.get(&src_reg) {
+                Some(u) if u.len() == 1 && u[0].role == "src" && u[0].bid == store_bid => {}
+                _ => continue,
+            }
+            let mut ok = true;
+            let mut indexgets: Vec<(i64, usize)> = Vec::new();
+            let mut use_bids: Vec<i64> = Vec::new();
+            if let Some(lds) = loads.get(slot) {
+                for (_lbid, dst) in lds {
+                    if let Some(us) = uses.get(dst) {
+                        for u in us {
+                            if u.role == "obj"
+                                && (u.op == "len"
+                                    || (u.op == "method" && u.method == "len"))
+                            {
+                                use_bids.push(u.bid);
+                            } else if u.role == "arr" && u.op == "indexget" {
+                                indexgets.push((u.bid, u.idx));
+                                use_bids.push(u.bid);
+                            } else {
+                                ok = false;
+                            }
+                        }
+                    }
+                }
+            }
+            if !ok {
+                continue;
+            }
+            if indexgets.iter().any(|p| !elided.contains(p)) {
+                continue;
+            }
+            // the range def dominates every use block (bound regs
+            // are assigned there and SSA-live afterwards)
+            if use_bids
+                .iter()
+                .any(|b| !doms.get(b).map(|d| d.contains(&def_bid)).unwrap_or(false))
+            {
+                continue;
+            }
+            fused.insert(slot.clone(), (lo, hi, incl));
+            fused_regs.insert(src_reg);
+        }
+        (fused, fused_regs)
+    }
+
     pub fn scalar_impl(&self, qname: &str, fn_: &RirFn, meta: &ScalarMeta) -> String {
         let sym = c_str(qname);
         let regtypes = &meta.regtypes;
@@ -2275,6 +2529,27 @@ impl<'a> CGen<'a> {
             entry_bid
         };
         let elided = self.elided_insts(fn_, &reach, data_entry);
+        let mut reg_slot: HashMap<i64, String> = HashMap::new();
+        for bid in &reach_sorted {
+            let blk0 = fn_.block(*bid).expect("reachable block");
+            for inst in &blk0.insts {
+                if matches!(ig(inst, "op"), Some(Json::Str(o)) if o.as_str() == "load") {
+                    if let (Some(d), Some(Json::Str(sl))) =
+                        (ii_opt(inst, "dst"), ig(inst, "slot"))
+                    {
+                        reg_slot.insert(d, sl.clone());
+                    }
+                }
+            }
+        }
+        let (fused, fused_range_regs) =
+            self.fused_range_slots(fn_, &reach, data_entry, &elided);
+        let ctx = ScalarEmitCtx {
+            elided: &elided,
+            fused: &fused,
+            fused_range_regs: &fused_range_regs,
+            reg_slot: &reg_slot,
+        };
         let dec = if meter_off { "" } else { "call_depth--; " };
         for bid in &reach_sorted {
             let blk = fn_.block(*bid).expect("reachable block");
@@ -2322,7 +2597,7 @@ impl<'a> CGen<'a> {
                     lines.push(format!("    goto L{};", entry_bid));
                     break;
                 }
-                lines.extend(self.scalar_inst(qname, inst, meta, elided.contains(&(*bid, idx))));
+                lines.extend(self.scalar_inst(qname, inst, meta, &ctx, *bid, idx));
             }
             if tail_idx.is_some() {
                 continue;
@@ -2370,8 +2645,11 @@ impl<'a> CGen<'a> {
         qname: &str,
         inst: &Json,
         meta: &ScalarMeta,
-        elide: bool,
+        ctx: &ScalarEmitCtx,
+        bid: i64,
+        idx: usize,
     ) -> Vec<String> {
+        let elide = ctx.elided.contains(&(bid, idx));
         let sym = c_str(qname);
         let regtypes = &meta.regtypes;
         let slottypes = &meta.slottypes;
@@ -2582,16 +2860,30 @@ impl<'a> CGen<'a> {
                 // and index, which would read out of bounds.
                 let arr = ii(inst, "arr");
                 let idx = ii(inst, "idx");
-                if !elide {
+                let fused_lo = ctx
+                    .reg_slot
+                    .get(&arr)
+                    .and_then(|sl| ctx.fused.get(sl))
+                    .map(|f| f.0);
+                if let Some(lo) = fused_lo {
+                    // Fused range loop: the element is lo + idx
+                    // (fusion requires this indexget elision-approved).
                     l.push(format!(
-                        "    {{ long long __i = (long long)v{}; if (__i < 0 || __i >= (long long)v{}->len) {{ char m[128]; snprintf(m, sizeof(m), \"index out of bounds: %lld (len %lld)\", __i, (long long)v{}->len); trap_now(\"E150\", m, {}); }} }}",
-                        idx, arr, arr, sym
+                        "    v{} = (int64_t)v{} + (int64_t)v{};",
+                        dst, lo, idx
+                    ));
+                } else {
+                    if !elide {
+                        l.push(format!(
+                            "    {{ long long __i = (long long)v{}; if (__i < 0 || __i >= (long long)v{}->len) {{ char m[128]; snprintf(m, sizeof(m), \"index out of bounds: %lld (len %lld)\", __i, (long long)v{}->len); trap_now(\"E150\", m, {}); }} }}",
+                            idx, arr, arr, sym
+                        ));
+                    }
+                    l.push(format!(
+                        "    v{} = v{}->elems[(uint64_t)v{}];",
+                        dst, arr, idx
                     ));
                 }
-                l.push(format!(
-                    "    v{} = v{}->elems[(uint64_t)v{}];",
-                    dst, arr, idx
-                ));
             }
             "indexset" => {
                 let arr = ii(inst, "arr");
@@ -2617,7 +2909,17 @@ impl<'a> CGen<'a> {
             }
             "len" => {
                 let obj = ii(inst, "obj");
-                l.push(format!("    v{} = (int64_t)v{}->len;", dst, obj));
+                let fused = ctx
+                    .reg_slot
+                    .get(&obj)
+                    .and_then(|sl| ctx.fused.get(sl))
+                    .cloned();
+                match fused {
+                    Some((lo, hi, incl)) => push_virtual_len(&mut l, dst, lo, hi, incl),
+                    None => {
+                        l.push(format!("    v{} = (int64_t)v{}->len;", dst, obj));
+                    }
+                }
             }
             "method" => {
                 let obj = ii(inst, "obj");
@@ -2636,7 +2938,19 @@ impl<'a> CGen<'a> {
                     .collect();
                 match mname.as_str() {
                     "len" => {
-                        l.push(format!("    v{} = (int64_t)v{}->len;", dst, obj));
+                        let fused = ctx
+                            .reg_slot
+                            .get(&obj)
+                            .and_then(|sl| ctx.fused.get(sl))
+                            .cloned();
+                        match fused {
+                            Some((lo, hi, incl)) => {
+                                push_virtual_len(&mut l, dst, lo, hi, incl)
+                            }
+                            None => {
+                                l.push(format!("    v{} = (int64_t)v{}->len;", dst, obj));
+                            }
+                        }
                     }
                     "push" => {
                         if !args.is_empty() {
@@ -2664,13 +2978,15 @@ impl<'a> CGen<'a> {
                 let lo = ii(inst, "lo");
                 let hi = ii(inst, "hi");
                 let incl = matches!(ig(inst, "incl"), Some(Json::Bool(true)));
-                l.push(format!(
-                    "    v{} = ul_range_i64((int64_t)v{}, (int64_t)v{}, {});",
-                    dst,
-                    lo,
-                    hi,
-                    if incl { 1 } else { 0 }
-                ));
+                if !ctx.fused_range_regs.contains(&dst) {
+                    l.push(format!(
+                        "    v{} = ul_range_i64((int64_t)v{}, (int64_t)v{}, {});",
+                        dst,
+                        lo,
+                        hi,
+                        if incl { 1 } else { 0 }
+                    ));
+                }
             }
             _ => {}
         }
