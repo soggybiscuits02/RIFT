@@ -563,7 +563,9 @@ and `CACHE_VERSION` stays `rir-v12` on both engines (the v0.4 RIR
 is a strict subset; battery programs emit feature-gated C sections
 and battery-free programs' C stays byte-identical to the Python
 emitter — except programs engaging the unboxed-list scalar path
-below). Everything in §§1–10 applies unchanged except:
+below (Rust cgen also unboxes plain homogeneous numeric
+locals automatically in void-returning helpers that engage
+that path; plain scalar void helpers stay boxed)). Everything in §§1–10 applies unchanged except:
 
 - **`std/regex`** (pure; no effects): `is_match(pat, subj) -> bool`,
   `find(pat, subj) -> Match?`, `find_all(pat, subj) -> [Match]`,

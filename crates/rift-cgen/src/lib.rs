@@ -374,7 +374,7 @@ pub fn native_cache_dir() -> Option<std::path::PathBuf> {
 /// The frozen Python engine keeps the pre-epoch key format, so
 /// after an epoch bump the engines no longer share `.o` filenames
 /// (one recompile per C body per engine; results identical).
-pub const CGEN_EPOCH: &str = "cg2";
+pub const CGEN_EPOCH: &str = "cg3";
 
 fn native_cache_key(
     csrc: &str,
