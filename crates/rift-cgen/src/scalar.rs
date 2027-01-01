@@ -588,34 +588,33 @@ impl<'a> CGen<'a> {
             eligible.insert(qname.clone());
         }
         let mut metas: HashMap<String, ScalarMeta> = HashMap::new();
-        loop {
+        // Retry failures across outer iterations: a fn analysed
+        // before its callee (sorted order) can fail spuriously when
+        // the check needs the callee's meta (e.g. narrow->wide call
+        // widening reads the callee's mutates vector). Each round
+        // sees the previous round's complete metas; rounds repeat
+        // until the eligible set and mutates vectors are stable.
+        let mut candidates: Vec<String> = eligible.iter().cloned().collect();
+        candidates.sort();
+        for _iter in 0..10 {
             let prev_mut: HashMap<String, Vec<bool>> = metas
                 .iter()
                 .map(|(q, m)| (q.clone(), m.mutates.clone()))
                 .collect();
-            let mut changed = false;
-            let mut order: Vec<String> = eligible.iter().cloned().collect();
-            order.sort();
-            for qname in order {
-                if !eligible.contains(&qname) {
-                    continue;
-                }
-                match self.scalar_check(&qname, &eligible, &metas) {
-                    None => {
-                        eligible.remove(&qname);
-                        metas.remove(&qname);
-                        changed = true;
-                    }
-                    Some(meta) => {
-                        metas.insert(qname, meta);
-                    }
+            let prev_eligible = eligible.clone();
+            let mut next_metas: HashMap<String, ScalarMeta> = HashMap::new();
+            for qname in &candidates {
+                if let Some(meta) = self.scalar_check(qname, &eligible, &metas) {
+                    next_metas.insert(qname.clone(), meta);
                 }
             }
-            let cur_mut: HashMap<String, Vec<bool>> = metas
+            let cur_mut: HashMap<String, Vec<bool>> = next_metas
                 .iter()
                 .map(|(q, m)| (q.clone(), m.mutates.clone()))
                 .collect();
-            if !changed && cur_mut == prev_mut {
+            eligible = next_metas.keys().cloned().collect();
+            metas = next_metas;
+            if eligible == prev_eligible && cur_mut == prev_mut {
                 break;
             }
         }
