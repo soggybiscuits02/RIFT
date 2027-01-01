@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate the synthetic corpora for bench/LATENCY.md check-latency rows.
+"""Generate the synthetic corpora for bench/comparisons/LATENCY.md check-latency rows.
 
 Writes deterministic N-function files in RIFT and Blood syntax at
 ~10k and ~50k LOC (RIFT) / ~3k and ~10k LOC (Blood):

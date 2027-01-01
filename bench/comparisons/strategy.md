@@ -1,7 +1,7 @@
 # RIFT strategy: where 100× is real, and the moat
 
 _Written 2026-12-29, from the Blood compiler audit
-(`bench/BLOOD_WEAKPOINTS.md`) and same-session measurements.
+(`bench/comparisons/BLOOD_WEAKPOINTS.md`) and same-session measurements.
 Numbers below are measured unless labelled otherwise._
 
 ## The honest premise
@@ -34,16 +34,16 @@ guaranteed. And unlike a tuning win, these compound.
 
 | Lane | RIFT | Blood | Multiple | Honest label |
 |---|---|---|---|---|
-| Warm check latency | 1.6 ms daemon warm; cold fresh-process 66 ms @10k lines, 363 ms @50k (Rust binary) | wasm: ~412 ms warm floor; native cold-store 576 ms @10k / 1482 ms @50k, warm-store ~10 ms per invocation (spawn) | **~9× cold @10k vs native; ~4× @50k** (wasm-tier warm ~250× recorded in receipts, not headlined) | same-runner CI run 53106181347; full tables `bench/LATENCY.md` §1/§1b |
-| Agent edit→check→test cycle | 8.79 ms full cycle incl. 2 test runs (median ×15, sanity-verified); daemon RSS 5.9 MiB | 236.85 ms wasm check-only cycle (no tests run); 522 MiB post-load RSS → 984 MiB after benches | **~27× vs wasm check-only, RIFT doing more work** | `bench/AGENT_LOOP.md` (CI run 53106181347) |
-| Map 20k insert + 20k lookup (checksum-verified both sides) | interp 38 ms (wall incl. startup); native 17 ms | interp (wasm) 2204.87 ms; native 6 ms | **interp ~58×; native Blood ~2.8× ahead** | same-runner CI v2, `bench/LATENCY.md` §1/§1b |
+| Warm check latency | 1.6 ms daemon warm; cold fresh-process 66 ms @10k lines, 363 ms @50k (Rust binary) | wasm: ~412 ms warm floor; native cold-store 576 ms @10k / 1482 ms @50k, warm-store ~10 ms per invocation (spawn) | **~9× cold @10k vs native; ~4× @50k** (wasm-tier warm ~250× recorded in receipts, not headlined) | same-runner CI run 53106181347; full tables `bench/comparisons/LATENCY.md` §1/§1b |
+| Agent edit→check→test cycle | 8.79 ms full cycle incl. 2 test runs (median ×15, sanity-verified); daemon RSS 5.9 MiB | 236.85 ms wasm check-only cycle (no tests run); 522 MiB post-load RSS → 984 MiB after benches | **~27× vs wasm check-only, RIFT doing more work** | `bench/comparisons/AGENT_LOOP.md` (CI run 53106181347) |
+| Map 20k insert + 20k lookup (checksum-verified both sides) | interp 38 ms (wall incl. startup); native 17 ms | interp (wasm) 2204.87 ms; native 6 ms | **interp ~58×; native Blood ~2.8× ahead** | same-runner CI v2, `bench/comparisons/LATENCY.md` §1/§1b |
 | Sort 200k (interp) | n/a — lane not yet run same-session | exceeds VM step budget (sandbox session) | — | roadmap: publish same-session row |
 | Mutation testing / blame / tx | built in (`mutate`, `blame`, `tx`, `slice`, `patch`) | no equivalent surface | **uncontested** | Blood/Rust/C++ don't offer the lane at all |
 | Deterministic replay + fuel | seeded, fuel-bounded execution | partial (SimClock exists) | qualitative | RIFT: every run replayable/budgeted by default |
 | Output binary size (native) | 21,536 bytes (hello, --release, CI-measured); workloads ~26 KB | 105,576–125,360 B (workload artifacts, CI-measured); hello not built | **RIFT ~5× smaller** | output vs output only |
 | Toolchain footprint | 6,654,832 B static binary (or 1.58 MB Python `src/` + 280 B launcher) | 149,681,457-byte release tarball (measured) | **~22× (binary) / ~95× (Python src)** | toolchain vs toolchain, never crossed |
 | fib (native vs native) | 5 ms | 8 ms | parity |
-| vec_sum 1M (native vs native) | 17 ms (automatic unboxing) | 11 ms | parity class | same-runner run 53142863912; boxed was 560 ms | same-runner CI v2; interp lane: Blood ~1.1× ahead warm (`bench/LATENCY.md` §1) |
+| vec_sum 1M (native vs native) | 17 ms (automatic unboxing) | 11 ms | parity class | same-runner run 53142863912; boxed was 560 ms | same-runner CI v2; interp lane: Blood ~1.1× ahead warm (`bench/comparisons/LATENCY.md` §1) |
 | mandelbrot 250² (native vs Blood VM) | 0.24 s user | 2.27 s (sandbox session) | ~9× | honesty anchor: not every lane is 100× |
 
 The pattern: **wherever the competitors pay per-operation taxes —
@@ -59,7 +59,7 @@ Features are copyable in 1–2 years. These five things are not, and
 each one *widens* the gap as adoption grows:
 
 ### 1. The floor is the moat: warm-check fixed cost
-Measured (`bench/LATENCY.md`): Blood's warm check has a ~400 ms
+Measured (`bench/comparisons/LATENCY.md`): Blood's warm check has a ~400 ms
 *floor at every size* (420 ms for an 11-line file, 677 ms at 10k
 lines), while RIFT's floor is 3.0 ms cold / <1 ms daemon. Both
 checkers' marginal per-line costs are comparable (~37 µs/line RIFT
@@ -174,7 +174,7 @@ claiming that is selling. What compounds over a decade is:
 
 - Native throughput superiority over Rust/C++/Blood-LLVM without
   same-session numbers (Blood native now measured same-runner in CI:
-  fib parity, Blood ahead on compiled vec/Map — `bench/LATENCY.md` §1b;
+  fib parity, Blood ahead on compiled vec/Map — `bench/comparisons/LATENCY.md` §1b;
   no superiority claimed in either direction beyond those rows).
 - Unfair lanes as headlines (native-vs-interpreter fib).
 - "100× at everything." The claim is narrower and stronger:
@@ -187,7 +187,7 @@ claiming that is selling. What compounds over a decade is:
    lane, direct heap stores (kills Blood VM's re-masking, slow-replay
    and persistent-heap taxes in the interpreter).
 2. **Publish the lanes** — mandelbrot/sort/map/string-build in both
-   harnesses; latency + size table in `bench/BLOOD.md`.
+   harnesses; latency + size table in `bench/comparisons/BLOOD.md`.
 3. **Proof-elided cgen checks** — `req`/`@verify` facts drop
    bounds/overflow checks in native code: checked semantics,
    proof-priced safety. This is the native moat move.

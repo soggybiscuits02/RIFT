@@ -3,9 +3,9 @@ name = "rift-core"
 version = "0.5.1"
 edition = "2021"
 license = "MIT"
-description = "RIFT hot path in Rust: lexer, parser, formatter, store, Tier-0 checker (RUST_PORT.md M0-M2)"
+description = "RIFT hot path in Rust: lexer, parser, formatter, store, Tier-0 checker (docs/rust-port.md M0-M2)"
 
-# Zero external dependencies by design (RUST_PORT.md §1.4): BLAKE2b-128 and
+# Zero external dependencies by design (docs/rust-port.md §1.4): BLAKE2b-128 and
 # the JSON reader/writer the agent surface needs are implemented in-tree
 # (hash.rs / json.rs) so the crate builds offline with std only.
 [dependencies]

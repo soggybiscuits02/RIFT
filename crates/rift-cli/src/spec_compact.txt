@@ -1,4 +1,4 @@
-RIFT v0.5.1 — compact spec for agents (full text: SPEC.md) [Rust bin; Python frozen v0.4]
+RIFT v0.5.1 — compact spec for agents (full text: docs/spec.md) [Rust bin; Python frozen v0.4]
 
 KEYWORDS (20 hard): fn let mut type enum if else for in match ret use pub test prop req ens with as await
 CONTEXTUAL: where own verify old extern async while assert. Indentation blocks, `:` opens; no `;`/braces.

@@ -1,7 +1,7 @@
 /* ---- unboxed scalar lists (Rust cgen only; ~[T] scalar path) ----
    Feature-gated: emitted only when a scalar-path function uses an
    unboxed list kind, so battery-free boxed programs keep byte-
-   identical C to the Python emitter. See SPEC.md sec.11 (Rust-only
+   identical C to the Python emitter. See docs/spec.md sec.11 (Rust-only
    cgen divergence) and CGEN_EPOCH in lib.rs. */
 
 #define UL_DEF(SUF, CT) \

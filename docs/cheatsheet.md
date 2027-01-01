@@ -1,6 +1,6 @@
 # Cheatsheet
 
-One page to paste into context. Normative detail: [SPEC.md](../SPEC.md).
+One page to paste into context. Normative detail: [spec.md](spec.md).
 Machine version: `rift spec --compact`.
 
 ## Surface (ground truth)

@@ -1,4 +1,4 @@
-"""Golden-oracle exporter for the Rust port (RUST_PORT.md M0-M1).
+"""Golden-oracle exporter for the Rust port (docs/rust-port.md M0-M1).
 
 Regenerates tests/golden/corpus.json from the example corpus plus
 targeted snippets: canonical fmt text, UTF-8 byte-span tokens,

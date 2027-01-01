@@ -19,15 +19,14 @@ the Python reference (`src/rift/`):
 Zero external crates: BLAKE2b-128 and JSON are implemented in-tree,
 byte-identical to the Python oracle. (Crate-by-crate layout,
 build/test commands, and parity working rules:
-[`crates/port.md`](crates/port.md).) Build with
-`./scripts/build-rift.sh` (pinned Rust 1.88.0 via
-`scripts/install-rust.sh`); the result is a static glibc binary
+[`crates/port.md`](../crates/port.md).) Build with
+`./tools/build-rift.sh` (needs Rust 1.88+ on PATH); the result is a static glibc binary
 (~6 MB, cold start ~2 ms).
 
 ## Parity contract
 
 Python is the reference oracle; a mismatch is a Rust bug by
-definition until SPEC.md says otherwise. The compatibility surface
+definition until spec.md says otherwise. The compatibility surface
 is byte-level:
 
 - NDJSON diagnostics (span, `have`/`need`, `fix`, candidates)
@@ -88,7 +87,7 @@ in the same commit; a one-sided change is a parity bug. The one
 deliberate exception is v0.5: the Rust binary gained the
 `std/{proc,regex,db}` battery, `!Proc`, `rift refactor`, and
 `rift_refactor` while the Python engine stayed frozen at v0.4
-(SPEC.md §11) — shared surfaces remain byte-identical, including
+(spec.md §11) — shared surfaces remain byte-identical, including
 generated C for battery-free programs (battery C is feature-gated).
 
 ## History (condensed)
@@ -114,4 +113,4 @@ RIR is a strict subset of the v0.5 shape).
 Remaining roadmap (either engine, parity rules unchanged):
 Cranelift backend; full SMT (loop invariants, array contents,
 mutual `@total`); Python-engine batteries (needs an unfreeze
-decision — see SPEC.md §10/§11).
+decision — see spec.md §10/§11).

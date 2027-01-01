@@ -3,7 +3,7 @@ name = "rift-cgen"
 version = "0.5.1"
 edition = "2021"
 license = "MIT"
-description = "RIFT RIR -> C codegen (byte-parity port of src/rift/cgen.py, RUST_PORT.md M4c)"
+description = "RIFT RIR -> C codegen (byte-parity port of src/rift/cgen.py, docs/rust-port.md M4c)"
 
 [dependencies]
 rift-core = { path = "../rift-core" }

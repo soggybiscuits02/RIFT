@@ -1,4 +1,4 @@
-//! Tier-0 static checker (RUST_PORT.md §3.1 "types") — close
+//! Tier-0 static checker (docs/rust-port.md §3.1 "types") — close
 //! transcription of `types.py`: HM-lite inference + interval/length
 //! lattice + effect & @secret-taint flow + second-class ~T escape
 //! + own-move checks. Diagnostics are NDJSON-ready and must match

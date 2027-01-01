@@ -5,10 +5,10 @@ _Updated 2026-12-31 (v2). **Canonical dataset: CI run
 (`.github/workflows/ci.yml` @ `56f6e65`, all jobs green), host **Intel
 Xeon Platinum 8370C** — RIFT binary+daemon, Blood wasm, **and Blood
 native** measured by the same workflow on the same runner. Raw
-annotations: [`agentloop_receipts.json`](agentloop_receipts.json)
-(`same_runner_ci_v2`). Harnesses: [`daemon_bench.py`](daemon_bench.py),
-[`blood/ci_compare.mjs`](blood/ci_compare.mjs),
-[`blood/native_bench.sh`](blood/native_bench.sh). Every RIFT cycle is
+annotations: [`agentloop_receipts.json`](../agentloop_receipts.json)
+(`same_runner_ci_v2`). Harnesses: [`daemon_bench.py`](../daemon_bench.py),
+[`blood/ci_compare.mjs`](../blood/ci_compare.mjs),
+[`blood/native_bench.sh`](../blood/native_bench.sh). Every RIFT cycle is
 sanity-verified (broken must check-clean + test-fail; fixed must pass)._
 
 ## The headline: price of one agent iteration (same runner, same run)
@@ -79,7 +79,7 @@ LATCORPUS=/tmp/latcorpus bash bench/blood/native_bench.sh <blood-bin> ./target/r
 ```
 
 Historical sandbox harnesses (Python-engine lanes, kept for provenance):
-`bench/agentloop_bench.py`, `bench/blood/agentloop.mjs`.
+`bench/comparisons/agentloop_bench.py`, `bench/blood/agentloop.mjs`.
 
 ## Caveats (the fine print that keeps the headline true)
 

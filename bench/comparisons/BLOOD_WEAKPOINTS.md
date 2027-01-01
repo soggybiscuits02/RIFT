@@ -7,7 +7,7 @@ _Dated 2026-12-29 (session). Method: Blood v0.0.28 sources at `dev`
 top-level README) plus empirical probes through `@sigmasd/blood-wasm`
 (the real v0.0.28 compiler compiled to WASM; `evaluate` runs programs
 on Blood's bytecode VM). RIFT numbers are same-machine where noted;
-committed figures come from `bench/RESULTS.md`. Blood *native* codegen
+committed figures come from `bench/comparisons/RESULTS.md`. Blood *native* codegen
 could not be run here (release binary unreachable from the sandbox) —
 every native-side claim below is source-derived and labelled as such._
 
@@ -100,7 +100,7 @@ reps). RIFT Python-interp probes run the same workloads through
 | mandelbrot 250² inner iter | ~1.4 µs (2.27 s total) | — | **0.24 s user (~9×, sandbox session)** |
 | recursion depth | **host-capped < 10k** | explicit frame stack | native stack |
 
-Committed cross-checks (`bench/RESULTS.md`): Blood VM fib 1815.9 ms
+Committed cross-checks (`bench/comparisons/RESULTS.md`): Blood VM fib 1815.9 ms
 vs RIFT native 6.2 ms; vec_sum 1M Blood VM 1699.0 ms vs RIFT native
 (unboxed) 3.9 ms. RIFT Rust-interp numbers predate Phase 1/1.5 and
 need a local re-run (no toolchain in sandbox).
@@ -235,7 +235,7 @@ publishes a credible number first owns that headline.
 
 ## Exploitation roadmap for RIFT (sequenced)
 
-1. **Phase 2 decode-once Rust VM** (`bench/INTERP_SPEEDUP.md`):
+1. **Phase 2 decode-once Rust VM** (interp-speedup research note, preserved in `rift-benchmarks`):
    typed `DecodedInst`/`DecodedFn` with width and kind resolved at
    decode time — kills per-op re-masking (W4), JSON field scans, and
    kind re-checks; adds native f64 fast ops so there is no
@@ -256,7 +256,7 @@ publishes a credible number first owns that headline.
 4. **Publish the latency table**: same-session check latency
    (Blood warm check vs RIFT internal vs daemon), noop-rebuild,
    hello build time + binary size. This is the agent-workflow
-   benchmark; win it loudly in `bench/BLOOD.md` and README.
+   benchmark; win it loudly in `bench/comparisons/BLOOD.md` and README.
 5. **Claim an open lane**: a 1BRC-style read/aggregate or JSON-scan
    benchmark in RIFT native before Blood's `planned` suites land —
    first credible number owns the screenshot.

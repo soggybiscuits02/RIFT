@@ -1,11 +1,11 @@
-# LLM eval: live-model pass@1 of RIFT tooling (`bench/llm_eval.py`)
+# LLM eval: live-model pass@1 of RIFT tooling (`bench/comparisons/llm_eval.py`)
 
 Measures a **real LLM** (not the scripted editor in `agent_eval.py`)
 solving RIFT tasks through four tool tracks, with hidden grading and
 a token/latency ledger. Fully exercisable offline first:
 
 ```sh
-python3 bench/llm_eval.py --self-test   # 35 checks, no key, no network
+python3 bench/comparisons/llm_eval.py --self-test   # 35 checks, no key, no network
 ```
 
 ## Tracks
@@ -57,7 +57,7 @@ flawed oracles must show `repairs >= 1` and `first_try == false`.
 
 ```sh
 export ANTHROPIC_API_KEY=...   # or OPENAI_API_KEY
-python3 bench/llm_eval.py --live --provider anthropic \
+python3 bench/comparisons/llm_eval.py --live --provider anthropic \
     --model claude-sonnet-4-5 --track rift-devmcp,rift-raw \
     --out bench/llm_eval_results.json
 ```

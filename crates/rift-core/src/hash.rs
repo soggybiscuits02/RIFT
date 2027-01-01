@@ -1,4 +1,4 @@
-//! BLAKE2b-128 content hashing (RUST_PORT.md §3.8.1).
+//! BLAKE2b-128 content hashing (docs/rust-port.md §3.8.1).
 //!
 //! Bit-identical to Python `hashlib.blake2b(data, digest_size=16)`:
 //! same algorithm, same variable-output parameterisation the Rust

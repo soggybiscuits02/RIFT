@@ -1112,7 +1112,7 @@ RUST_BIN = os.path.join(ROOT, "target", "release", "rift")
 
 @unittest.skipUnless(os.path.exists(RUST_BIN), "Rust binary required")
 class TestUnboxedLists(unittest.TestCase):
-    """Rust-only unboxed ~[T] cgen (SPEC.md sec.11 divergence):
+    """Rust-only unboxed ~[T] cgen (docs/spec.md sec.11 divergence):
     scalar-path fns over ~[i64] params/locals emit flat UL_*
     storage instead of boxed Val lists. Behavior must match the
     interpreter exactly, including mutation visibility through

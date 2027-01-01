@@ -24,7 +24,7 @@ state — the pass@1 analogue for repair-loop agents), repairs,
 turns, api_ms (model time) vs toolchain_ms (tool time, separated),
 tokens: real API usage when live (input/output/cache_read/
 cache_creation), otherwise a chars/4 proxy over everything crossing
-the agent context (same proxy as bench/agent_eval.py).
+the agent context (same proxy as bench/comparisons/agent_eval.py).
 
 Hidden grading: each task carries a hidden suite the agent never
 sees (value tests, edge cases, and mutant-killers: plausible wrong
@@ -32,8 +32,8 @@ fixes that pass the visible tests). Grading runs on a copy of the
 agent's final files, so agent test tampering cannot pass.
 
 Usage:
-  python3 bench/llm_eval.py --self-test            # offline, deterministic
-  python3 bench/llm_eval.py --live --provider anthropic \\
+  python3 bench/comparisons/llm_eval.py --self-test            # offline, deterministic
+  python3 bench/comparisons/llm_eval.py --live --provider anthropic \\
       --model claude-sonnet-4-5 [--track rift-devmcp,...] \\
       [--tasks gen-sumlist,fix-bounds] [--out bench/llm_eval_results.json]
 
@@ -54,11 +54,11 @@ import time
 import urllib.error
 import urllib.request
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 RUST_BIN = os.path.join(ROOT, "target", "release", "rift")
 
 # The rust track shells out to rustc; discover the pinned install
-# (scripts/install-rust.sh) when it is not already on PATH.
+# (install Rust 1.88+ via rustup) when it is not already on PATH.
 if shutil.which("rustc") is None:
     for _cand in (os.path.expanduser("~/.local/rust-1.88.0/bin"),
                   os.path.expanduser("~/.cargo/bin")):

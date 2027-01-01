@@ -2,8 +2,9 @@
 
 Three supported paths, best first. All three reach the same
 handlers; pick by what your harness can do. The paste-ready
-version of this page is [`prompt.md`](../../prompt.md) — drop it
-into your coding agent verbatim.
+agent-ready version of this page is the
+[skill](../../skills/rift/SKILL.md) — drop it into your coding
+agent verbatim.
 
 ## Path A — MCP stdio: `rift dev-mcp` (recommended)
 
@@ -73,7 +74,7 @@ fixes. Exit codes: 0 clean / 1 diagnostics / 2 usage / 3 no solver.
 
 Measured on 9 scripted agent tasks (warm daemon vs cold CLI,
 same pass rate): **3.84× fewer tokens, 1.9× fewer turns, 4.2×
-faster wall-clock** ([bench](../../bench/AGENT_EVAL.md)). The
+faster wall-clock** ([bench](../../bench/comparisons/AGENT_EVAL.md)). The
 mechanisms:
 
 - `rift_map` at `level="modules"` = O(modules) orientation,
@@ -97,4 +98,4 @@ mechanisms:
 - **`target` absolute** when the harness cwd ≠ project root.
 - Smoke-test the wire before trusting it: `tools/list` →
   `rift_check` → `rift_slice` → a patch with
-  `verify_mode="test"` (see `prompt.md` Step 4).
+  `verify_mode="test"` (see the skill's harness section).

@@ -1,4 +1,4 @@
-//! riftd — RIFT daemon + dev-mcp stdio server (RUST_PORT.md §5).
+//! riftd — RIFT daemon + dev-mcp stdio server (docs/rust-port.md §5).
 //!
 //! - `riftd daemon <socket> [target]` — NDJSON-over-AF_UNIX tool
 //!   server, byte-compatible with `devmcp.serve_daemon`.

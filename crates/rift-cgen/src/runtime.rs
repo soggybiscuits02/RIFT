@@ -13,7 +13,7 @@ pub const RUNTIME_REGEX_C: &str = include_str!("runtime_regex_c.txt");
 pub const RUNTIME_DB_C: &str = include_str!("runtime_db_c.txt");
 
 /// Unboxed scalar-list C section (Rust-only cgen divergence,
-/// SPEC.md sec.11): emitted ONLY when a scalar-path function uses
+/// docs/spec.md sec.11): emitted ONLY when a scalar-path function uses
 /// an unboxed `~[T]` kind, so boxed programs' emitted C stays
 /// byte-identical to the Python emitter.
 pub const RUNTIME_UL_C: &str = include_str!("runtime_ul_c.txt");

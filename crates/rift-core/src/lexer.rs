@@ -1,4 +1,4 @@
-//! Deterministic indentation lexer (RUST_PORT.md §3.1) — transcription
+//! Deterministic indentation lexer (docs/rust-port.md §3.1) — transcription
 //! of `lexer.py`. 2-space indentation is significant (INDENT/DEDENT
 //! tokens); tabs are rejected (E002). All spans are UTF-8 byte offsets.
 

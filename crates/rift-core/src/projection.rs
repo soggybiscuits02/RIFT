@@ -1,4 +1,4 @@
-//! AST -> tagged-JSON projection (RUST_PORT.md §3.2/§3.8.3) — mirror
+//! AST -> tagged-JSON projection (docs/rust-port.md §3.2/§3.8.3) — mirror
 //! of `ast_projection.py` for shadow-diffing against Python.
 //! Compared structurally, never textually; never hashed.
 //!

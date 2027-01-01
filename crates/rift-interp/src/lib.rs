@@ -1,5 +1,5 @@
 //! RIFT interpreter — Rust transcription of `src/rift/interp.py`,
-//! `runtime.py`, `contracts.py` and `fuzz.py` (RUST_PORT.md M4b).
+//! `runtime.py`, `contracts.py` and `fuzz.py` (docs/rust-port.md M4b).
 //!
 //! Executes lowered RIR under a deterministic Ctx: coalesced fuel
 //! ticks (E901), memory accounting (E902), capability dispatch

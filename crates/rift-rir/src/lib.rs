@@ -1,5 +1,5 @@
 //! RIR (RIFT IR) lowering + optimisation passes — Rust transcription
-//! of `src/rift/rir.py` (M4a, RUST_PORT.md §6).
+//! of `src/rift/rir.py` (M4a, docs/rust-port.md §6).
 //!
 //! RIR is a register IR: expression temporaries are SSA ValIds,
 //! named locals are explicit slots (phi-free). The structures here

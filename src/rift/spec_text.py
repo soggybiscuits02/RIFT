@@ -1,4 +1,4 @@
-SPEC_COMPACT = r"""RIFT v0.4 — compact spec for agents (full text: SPEC.md)
+SPEC_COMPACT = r"""RIFT v0.4 — compact spec for agents (full text: docs/spec.md)
 
 KEYWORDS (20 hard): fn let mut type enum if else for in match ret use pub test prop req ens with as await
 CONTEXTUAL: where own verify old extern async (while/assert are parser-contextual too)

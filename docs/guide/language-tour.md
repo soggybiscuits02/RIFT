@@ -1,7 +1,7 @@
 # Language tour
 
 A working tour of RIFT syntax and semantics. The normative
-definition is [SPEC.md](../../SPEC.md) (§§1–6); this page is the
+definition is [../spec.md](../spec.md) (§§1–6); this page is the
 readable version. Every snippet here is real, runnable RIFT
 (mostly lifted from `examples/*.rf`).
 
