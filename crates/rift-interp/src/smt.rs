@@ -14,24 +14,53 @@ pub const TIMEOUT_MS: i64 = 2000;
 
 pub type Model = HashMap<String, i128>;
 
-fn which(cmd: &str) -> Option<String> {
+#[cfg(unix)]
+fn is_executable(p: &std::path::Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
-    if cmd.contains('/') {
+    p.is_file()
+        && std::fs::metadata(p)
+            .map(|m| m.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false)
+}
+
+#[cfg(not(unix))]
+fn is_executable(p: &std::path::Path) -> bool {
+    // Windows: executability is by extension (see exe_candidates);
+    // a plain file at a PATHEXT-suffixed name qualifies.
+    p.is_file()
+}
+
+#[cfg(windows)]
+fn exe_candidates(cmd: &str) -> Vec<String> {
+    vec![
+        cmd.to_string(),
+        format!("{}.exe", cmd),
+        format!("{}.bat", cmd),
+        format!("{}.cmd", cmd),
+        format!("{}.com", cmd),
+    ]
+}
+
+#[cfg(not(windows))]
+fn exe_candidates(cmd: &str) -> Vec<String> {
+    vec![cmd.to_string()]
+}
+
+fn which(cmd: &str) -> Option<String> {
+    if cmd.contains(std::path::is_separator) {
         let p = std::path::Path::new(cmd);
-        if p.is_file()
-            && std::fs::metadata(p).map(|m| m.permissions().mode() & 0o111 != 0).unwrap_or(false)
-        {
+        if is_executable(p) {
             return Some(cmd.to_string());
         }
         return None;
     }
     let path_var = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {
-        let cand = dir.join(cmd);
-        if cand.is_file()
-            && std::fs::metadata(&cand).map(|m| m.permissions().mode() & 0o111 != 0).unwrap_or(false)
-        {
-            return Some(cand.to_string_lossy().into_owned());
+        for name in exe_candidates(cmd) {
+            let cand = dir.join(&name);
+            if is_executable(&cand) {
+                return Some(cand.to_string_lossy().into_owned());
+            }
         }
     }
     None
@@ -224,9 +253,24 @@ fn solve_query_binary(binary: &str, text: &str, timeout_ms: i64) -> (String, Opt
 
 // ------------------------------------------------------------ libz3 FFI branch
 
+#[cfg(unix)]
 extern "C" {
     fn dlopen(filename: *const c_char, flag: i32) -> *mut c_void;
     fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+}
+
+/// Non-unix: the MSVC CRT has no dlopen/dlsym (link.exe LNK2019).
+/// Null-handle stubs make the libz3 FFI branch degrade to
+/// "unknown" exactly as a missing library does; the solver-binary
+/// subprocess branch in solve_query is unaffected.
+#[cfg(not(unix))]
+unsafe fn dlopen(_filename: *const c_char, _flag: i32) -> *mut c_void {
+    std::ptr::null_mut()
+}
+
+#[cfg(not(unix))]
+unsafe fn dlsym(_handle: *mut c_void, _symbol: *const c_char) -> *mut c_void {
+    std::ptr::null_mut()
 }
 
 type Z3Config = *mut c_void;
@@ -546,13 +590,13 @@ fn locate_libz3_inner() -> Option<String> {
             }
         }
     }
-    for cand in ["libz3.so", "/usr/lib/x86_64-linux-gnu/libz3.so", "/usr/local/lib/libz3.so"] {
-        let c = CString::new(cand).ok()?;
-        let h = unsafe { dlopen(c.as_ptr(), RTLD_NOW) };
-        if !h.is_null() {
-            return Some(cand.to_string());
-        }
-    }
+    // No system-libz3 fallback: availability must mirror the
+    // Python reference exactly (solver binary, or the z3 Python
+    // package's bundled lib found above). Probing a system
+    // libz3.so made the Rust engine prove queries the Python
+    // engine reports solver-missing on the same machine
+    // (observed on GitHub ubuntu runners, which ship libz3.so),
+    // breaking byte-identical agent JSON between engines.
     None
 }
 

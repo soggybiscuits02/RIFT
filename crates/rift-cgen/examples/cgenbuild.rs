@@ -10,11 +10,27 @@
 
 use std::collections::HashSet;
 use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
 
 use rift_core::json::Json;
 use rift_core::loader::{emit_diags, load_program, LoadError};
 use rift_core::types::Prog;
+
+/// Windows toolchains append `.exe` to extensionless `-o` names;
+/// name the output explicitly (mirrors rift-cli's exe_path).
+fn exe_path(p: &str) -> String {
+    #[cfg(windows)]
+    {
+        if p.ends_with(".exe") {
+            p.to_string()
+        } else {
+            format!("{}.exe", p)
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        p.to_string()
+    }
+}
 
 fn find_main(prog: &Prog, prefer_module: Option<&str>) -> Option<String> {
     let mut cands: Vec<String> = prog
@@ -298,17 +314,22 @@ fn main() {
         println!("built {} (WASI module, entry {})", wasm_out, entry);
         return;
     }
-    match rift_cgen::compile_c(&csrc, &out, "native", &link_args, threaded, release) {
+    let exe_out = exe_path(&out);
+    match rift_cgen::compile_c(&csrc, &exe_out, "native", &link_args, threaded, release) {
         Ok(_) => {}
         Err(e) => {
             e300(agent, &e.0);
             std::process::exit(1);
         }
     }
-    let _ = std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o755));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&exe_out, std::fs::Permissions::from_mode(0o755));
+    }
     println!(
         "built {} (native binary via RIR -> C -> gcc{})",
-        out,
+        exe_out,
         if release { ", release profile" } else { "" }
     );
     let _ = std::io::stdout().flush();

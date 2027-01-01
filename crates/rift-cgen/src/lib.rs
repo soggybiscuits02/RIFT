@@ -274,10 +274,10 @@ fn scan_v05_features(fns: &[(String, RirFn)]) -> (bool, bool, bool) {
 
 // --------------------------------------------------------------- compile_c
 
-/// `shutil.which` equivalent (PATH search; also honors the
-/// `PATHEXT`-less unix semantics — the daemon targets unix).
+/// `shutil.which` equivalent (PATH search; on Windows also tries
+/// the PATHEXT suffixes `.exe`/`.bat`/`.cmd`/`.com`).
 pub fn which(cmd: &str) -> Option<String> {
-    if cmd.contains('/') {
+    if cmd.contains(std::path::is_separator) {
         let p = std::path::Path::new(cmd);
         if is_executable(p) {
             return Some(cmd.to_string());
@@ -286,20 +286,45 @@ pub fn which(cmd: &str) -> Option<String> {
     }
     let path_var = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {
-        let cand = dir.join(cmd);
-        if is_executable(&cand) {
-            return Some(cand.to_string_lossy().into_owned());
+        for name in exe_candidates(cmd) {
+            let cand = dir.join(&name);
+            if is_executable(&cand) {
+                return Some(cand.to_string_lossy().into_owned());
+            }
         }
     }
     None
 }
 
+#[cfg(unix)]
 fn is_executable(p: &std::path::Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
     match std::fs::metadata(p) {
         Ok(m) => m.is_file() && (m.permissions().mode() & 0o111) != 0,
         Err(_) => false,
     }
+}
+
+#[cfg(not(unix))]
+fn is_executable(p: &std::path::Path) -> bool {
+    // Windows: executability is by extension (see exe_candidates).
+    p.is_file()
+}
+
+#[cfg(windows)]
+fn exe_candidates(cmd: &str) -> Vec<String> {
+    vec![
+        cmd.to_string(),
+        format!("{}.exe", cmd),
+        format!("{}.bat", cmd),
+        format!("{}.cmd", cmd),
+        format!("{}.com", cmd),
+    ]
+}
+
+#[cfg(not(windows))]
+fn exe_candidates(cmd: &str) -> Vec<String> {
+    vec![cmd.to_string()]
 }
 
 /// `cgen.find_zig`: `zig` on PATH, else `python -m ziglang` when the
@@ -349,7 +374,7 @@ pub fn native_cache_dir() -> Option<std::path::PathBuf> {
 /// The frozen Python engine keeps the pre-epoch key format, so
 /// after an epoch bump the engines no longer share `.o` filenames
 /// (one recompile per C body per engine; results identical).
-pub const CGEN_EPOCH: &str = "cg2";
+pub const CGEN_EPOCH: &str = "cg3";
 
 fn native_cache_key(
     csrc: &str,

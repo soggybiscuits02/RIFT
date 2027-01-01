@@ -221,6 +221,12 @@ def run_mutation(target=".", symbol=None, max_mutants=20):
         else:
             survived.append({"symbol": m["symbol"], "line": m["line"],
                              "orig": m["orig"], "mut": m["repl"], "op": m["op"]})
-    return {"ok": not survived, "symbol": report_symbol,
-            "total": len(mutants), "killed": killed,
-            "survived": survived, "tests_run": test_count}
+    report = {"ok": not survived, "symbol": report_symbol,
+              "total": len(mutants), "killed": killed,
+              "survived": survived, "tests_run": test_count}
+    # No tests (and no req/ens contracts) covering the symbol: a
+    # "survived" mutant then means nothing was watching, not that
+    # a real test missed it — say so explicitly for agents.
+    if test_count == 0 and not any(d.reqs or d.enss for _q, d, _m in targets):
+        report["warning"] = "zero_tests_covering_symbol"
+    return report

@@ -8,8 +8,11 @@ Modes
   variables for collections (`len__xs >= 0`, literal lengths,
   push/pop/slice length axioms — quantifier-free, no Z3 hangs).
 * bitvector (`@verify(bv)`): QF_BV, 64-bit words, exact machine
-  arithmetic; +,-,* emit overflow obligations (proved via 128-bit
-  extension), / and % emit divisor-nonzero obligations.
+  arithmetic; +,-,* emit overflow obligations (signed/unsigned
+  add/sub via native 64-bit sign predicates — a 128-bit
+  sign-extend comparison is ill-sorted if one side is extracted
+  to 64 bits, which used to parse-fail into E232; `*` compares
+  full 128-bit products), / and % emit divisor-nonzero obligations.
 
 Obligations are checked one at a time under a 2s solver timeout:
 `ens` clauses, `assert` statements, index bounds, arithmetic
@@ -445,9 +448,7 @@ class _SymExec:
         if not self._obl_on:
             return
         if self.bv:
-            ext = "((_ extract 127 64) "
-            ea = f"((_{' sign' if signed else ' zero'}_extend 64) {a})"
-            eb = f"((_{' sign' if signed else ' zero'}_extend 64) {b})"
+            zero = _lit(0, True)
             if op == "-" and not signed:
                 goal = f"(bvuge {a} {b})"
                 self._obligation("overflow", expr, goal, path,
@@ -456,11 +457,31 @@ class _SymExec:
                                  asserts=asserts)
                 return
             bop = {"+" : "bvadd", "-": "bvsub", "*": "bvmul"}[op]
-            hi = f"{ext}({bop} {ea} {eb}))"
-            if signed:
-                goal = f"(= {hi} ((_ sign_extend 64) ({bop} {a} {b})))"
+            r = f"({bop} {a} {b})"
+            if signed and op == "+":
+                # overflow iff same-sign operands yield opposite-sign result
+                goal = (f"(not (or (and (bvslt {a} {zero}) (bvslt {b} {zero}) "
+                        f"(bvsge {r} {zero})) (and (bvsge {a} {zero}) "
+                        f"(bvsge {b} {zero}) (bvslt {r} {zero}))))")
+            elif signed and op == "-":
+                # overflow iff a>=0>b with r<0, or a<0<=b with r>=0
+                goal = (f"(not (or (and (bvsge {a} {zero}) (bvslt {b} {zero}) "
+                        f"(bvslt {r} {zero})) (and (bvslt {a} {zero}) "
+                        f"(bvsge {b} {zero}) (bvsge {r} {zero}))))")
+            elif op == "+":
+                # unsigned add wraps iff the result falls below a
+                goal = f"(bvuge {r} {a})"
+            elif signed:
+                # *: full-width 128-bit compare (extracting one side
+                # to 64 bits is ill-sorted and parse-fails to E232)
+                ea = f"((_ sign_extend 64) {a})"
+                eb = f"((_ sign_extend 64) {b})"
+                goal = f"(= ({bop} {ea} {eb}) ((_ sign_extend 64) {r}))"
             else:
-                goal = f"(= {hi} {_lit(0, True)})"
+                # unsigned *: high half of the zero-extended product is 0
+                ea = f"((_ zero_extend 64) {a})"
+                eb = f"((_ zero_extend 64) {b})"
+                goal = f"(= ((_ extract 127 64) ({bop} {ea} {eb})) {zero})"
             fix = "guard against 64-bit overflow (see E152)"
         else:
             if signed:

@@ -1,0 +1,17 @@
+// Blood equivalent of bench/vec_sum.rf: push i % 1000 for i in 0..1M
+// into a Vec<i64>, then sum the elements. Expected output: 499500000.
+namespace app
+
+fn vecsum(n: u64) -> i64 {
+  let xs: Vec<i64> = Vec.new()
+  for i in 0..n { xs.push((i % 1000).to_i64()) }
+  let s: i64 = 0
+  for x in xs.view_of() { s += x }
+  s
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+  let s = vecsum(1000000)
+  std.sys.Stdio.write_out("$s\n")?
+  0
+}

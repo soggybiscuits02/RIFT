@@ -1,0 +1,9 @@
+@derive(Eq, Hash, Json, Cli)
+type Config:
+  host: str
+  port: u64
+
+fn main() !IO:
+  let c = Config("localhost", 8080)
+  print(c.to_json())
+  print(Config.from_cli(c.to_cli())!.port)

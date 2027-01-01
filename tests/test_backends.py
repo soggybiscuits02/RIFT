@@ -1233,6 +1233,88 @@ fn main() !IO:
 """)
         self.assertNotIn("UL_i64", c)
 
+    _AUTO_UNBOX_SRC = """fn main() !IO:
+  mut xs: [i64] = []
+  for i in 0..1000:
+    xs.push(i % 1000)
+  mut s: i64 = 0
+  for x in xs:
+    s = s + x
+  print(s)
+"""
+
+    def test_auto_unbox_engages_for_plain_list_local(self):
+        # A plain [i64] local in a void main (no ~ annotation, no
+        # helper) engages the unboxed-list scalar path automatically.
+        c = self._emit_c(self._AUTO_UNBOX_SRC)
+        self.assertIn("UL_i64", c)
+        self.assertIn("ul_from_val_i64", c)
+        self.assertIn("main_s", c)
+
+    def test_auto_unbox_parity(self):
+        self._check(self._AUTO_UNBOX_SRC, ["499500"])
+
+    def test_plain_void_helper_stays_boxed(self):
+        # Void scalar helpers that never touch a list keep the boxed
+        # ABI (emit-C parity with the Python emitter preserved).
+        c = self._emit_c("""fn shout(n: i64) !IO:
+  print(n)
+
+fn main() !IO:
+  shout(7)
+""")
+        self.assertNotIn("shout_s", c)
+
+    def test_auto_unbox_overflow_trap_preserved(self):
+        src = """fn main() !IO:
+  mut xs: [i64] = [9223372036854775807, 1]
+  mut s: i64 = 0
+  for x in xs:
+    s = s + x
+  print(s)
+"""
+        _lines, err = run_interpreted(src)
+        self.assertTrue(err is not None and err.code == "E152"
+                        and "overflow" in err.msg, f"interp: {err}")
+        path = _build(src, "native")
+        _l2, err2, rc = run_native(path)
+        self.assertEqual(rc, 1)
+        self.assertTrue(err2 and err2.startswith("ERROR E152 integer overflow"),
+                        f"native: {err2}")
+
+    def test_auto_unbox_index_trap_preserved(self):
+        # Tier-0 proves `i < xs.len()` at the `if`, then the slice
+        # invalidates the proof: runtime E150 on every backend,
+        # including the Rust scalar (unboxed) emitter.
+        src = """fn main() !IO:
+  mut xs: [i64] = [10, 20, 30]
+  mut i: i64 = 2
+  if i < xs.len():
+    xs = xs.slice(0, 2)
+    print(xs[i])
+"""
+        _lines, err = run_interpreted(src)
+        self.assertTrue(err is not None and err.code == "E150", f"interp: {err}")
+        path = _build(src, "native")
+        _l2, err2, rc = run_native(path)
+        self.assertEqual(rc, 1)
+        self.assertTrue(err2 and err2.startswith("ERROR E150"), f"native: {err2}")
+        # Rust-native leg (scalar emitter): build errors must surface.
+        with tempfile.TemporaryDirectory() as td:
+            target = os.path.join(td, "app.rf")
+            with open(target, "w") as fh:
+                fh.write(src)
+            env = dict(os.environ)
+            env["RIFT_NO_DAEMON"] = "1"
+            bpath = os.path.join(td, "app")
+            b = subprocess.run([RUST_BIN, "build", target, "-o", bpath], cwd=td,
+                               capture_output=True, text=True, timeout=300, env=env)
+            self.assertEqual(b.returncode, 0, b.stderr)
+            c = subprocess.run([bpath], cwd=td, capture_output=True, text=True, timeout=60)
+            self.assertNotEqual(c.returncode, 0)
+            self.assertTrue(c.stderr.startswith("ERROR E150"),
+                            f"rust-native: {c.stderr}")
+
 
 class TestContractParity(unittest.TestCase):
     """req/ens/old() lowered to native guards: identical traps and

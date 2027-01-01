@@ -107,7 +107,7 @@ pub fn gen_value(ty: &Ty, rng: &mut PyRandom, prog: &Prog, depth: usize) -> Valu
         }
         Ty::Dict(kt, vt) => {
             if depth > 2 {
-                return Value::Dict(std::rc::Rc::new(std::cell::RefCell::new(Vec::new())));
+                return Value::dict_new();
             }
             let n = rng.randint(0, 3);
             let mut pairs: Vec<(Value, Value)> = Vec::new();
@@ -118,11 +118,11 @@ pub fn gen_value(ty: &Ty, rng: &mut PyRandom, prog: &Prog, depth: usize) -> Valu
                     pairs.push((k, v));
                 }
             }
-            Value::Dict(std::rc::Rc::new(std::cell::RefCell::new(pairs)))
+            Value::dict_from_pairs(pairs)
         }
         Ty::Set(et) => {
             if depth > 2 {
-                return Value::Dict(std::rc::Rc::new(std::cell::RefCell::new(Vec::new())));
+                return Value::dict_new();
             }
             let n = rng.randint(0, 3);
             let mut pairs: Vec<(Value, Value)> = Vec::new();
@@ -132,7 +132,7 @@ pub fn gen_value(ty: &Ty, rng: &mut PyRandom, prog: &Prog, depth: usize) -> Valu
                     pairs.push((k, Value::Bool(true)));
                 }
             }
-            Value::Dict(std::rc::Rc::new(std::cell::RefCell::new(pairs)))
+            Value::dict_from_pairs(pairs)
         }
         Ty::Result(ok_t, err_t) => {
             if rng.random() < 0.5 {

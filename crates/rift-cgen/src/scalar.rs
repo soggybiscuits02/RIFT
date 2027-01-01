@@ -24,6 +24,7 @@ pub fn scalar_ctype(kind: &str) -> &'static str {
         "ul_u64" => "UL_u64 *",
         "ul_f64" => "UL_f64 *",
         "ul_u8" => "UL_u8 *",
+        "void" => "void",
         _ => "int64_t",
     }
 }
@@ -75,6 +76,7 @@ pub fn scalar_sig_type(ty: &Ty) -> Option<&'static str> {
         Ty::Int(signed, 64) => Some(if *signed { "i64" } else { "u64" }),
         Ty::Float(64) => Some("f64"),
         Ty::Bool => Some("bool"),
+        Ty::Void => Some("void"),
         _ => None,
     }
 }
@@ -386,6 +388,7 @@ pub fn sc_box(v: &str, kind: &str) -> String {
         "i64" => format!("mk_int((int64_t)({}))", v),
         "u64" => format!("mk_int((int64_t)(uint64_t)({}))", v),
         "f64" => format!("mk_float((double)({}))", v),
+        "u8" => format!("mk_int((int64_t)({}))", v),
         _ => format!("mk_bool({})", v),
     }
 }
@@ -509,6 +512,7 @@ impl<'a> CGen<'a> {
         }
         // Seed local slots from `let x: [T]` / `x: ~[T]` annotations
         // (slot names are `x#<n>`; the analysis still validates).
+        let mut seeded_slots: Vec<String> = Vec::new();
         if let Some(decl) = &sig.decl {
             let mut seedmap: HashMap<String, &'static str> = HashMap::new();
             let mut seed_bad: HashSet<String> = HashSet::new();
@@ -520,6 +524,7 @@ impl<'a> CGen<'a> {
                 }
                 if let Some(k) = seedmap.get(name) {
                     slottypes.entry(slot.clone()).or_insert(*k);
+                    seeded_slots.push(slot.clone());
                 }
             }
         }
@@ -582,6 +587,7 @@ impl<'a> CGen<'a> {
                         let t = match &v {
                             Json::Bool(_) => RegType::Kind("bool"),
                             Json::Int(_) | Json::Float(_) => RegType::Const(v.clone()),
+                            Json::Null => RegType::Const(Json::Null),
                             _ => return None,
                         };
                         let r = ii_opt(inst, "dst");
@@ -777,7 +783,35 @@ impl<'a> CGen<'a> {
                         };
                         let propagate = matches!(ig(inst, "propagate"), Some(Json::Bool(true)));
                         let presult = matches!(ig(inst, "presult"), Some(Json::Bool(true)));
-                        if !eligible.contains(&callee) || propagate || presult {
+                        if propagate || presult {
+                            return None;
+                        }
+                        if callee == "std::print" {
+                            // Scalar print: box the single scalar arg at
+                            // the call site (call_print). UL-typed or
+                            // null args disqualify: the boxed fallback
+                            // preserves Val* print semantics exactly.
+                            let pargs = crate::iarr(inst, "args");
+                            if pargs.len() != 1 {
+                                return None;
+                            }
+                            let ar = pargs[0].as_int().map(|v| v as i64);
+                            let at = match ar.and_then(|r| regtypes.get(&r)).cloned() {
+                                Some(t) => t,
+                                None => continue,
+                            };
+                            let ok = match &at {
+                                RegType::Kind(k) => {
+                                    matches!(*k, "i64" | "u64" | "f64" | "bool" | "u8")
+                                }
+                                RegType::Const(cv) => !matches!(cv, Json::Null),
+                            };
+                            if !ok {
+                                return None;
+                            }
+                            continue;
+                        }
+                        if !eligible.contains(&callee) {
                             return None;
                         }
                         let csig = match self.prog.fns.get(&callee) {
@@ -846,13 +880,15 @@ impl<'a> CGen<'a> {
                                 }
                             }
                         }
-                        let rt = RegType::Kind(crk);
-                        let r = ii_opt(inst, "dst");
-                        if reg_conflict(&regtypes, r, &rt) {
-                            return None;
-                        }
-                        if set_reg(&mut regtypes, r, rt) {
-                            changed = true;
+                        if crk != "void" {
+                            let rt = RegType::Kind(crk);
+                            let r = ii_opt(inst, "dst");
+                            if reg_conflict(&regtypes, r, &rt) {
+                                return None;
+                            }
+                            if set_reg(&mut regtypes, r, rt) {
+                                changed = true;
+                            }
                         }
                     }
                     "alloc" => {
@@ -1204,7 +1240,20 @@ impl<'a> CGen<'a> {
                                 return None;
                             }
                         }
-                        if ii_opt(inst, "dst").and_then(|x| regtypes.get(&x)).is_none() {
+                        let callee = match ig(inst, "callee") {
+                            Some(Json::Str(s)) => s.as_str(),
+                            _ => "",
+                        };
+                        let void_callee = callee == "std::print"
+                            || self
+                                .prog
+                                .fns
+                                .get(callee)
+                                .map(|s| scalar_sig_type(&s.ret) == Some("void"))
+                                .unwrap_or(false);
+                        if !void_callee
+                            && ii_opt(inst, "dst").and_then(|x| regtypes.get(&x)).is_none()
+                        {
                             return None;
                         }
                     }
@@ -1224,7 +1273,18 @@ impl<'a> CGen<'a> {
             match term_kind(&blk.term) {
                 "ret" => {
                     let v = term_get(&blk.term, "val").and_then(json_int);
-                    if !kind_matches(v, rk) {
+                    if rk == "void" {
+                        let ok = match v {
+                            None => true,
+                            Some(r) => matches!(
+                                regtypes.get(&r),
+                                Some(RegType::Const(Json::Null))
+                            ),
+                        };
+                        if !ok {
+                            return None;
+                        }
+                    } else if !kind_matches(v, rk) {
                         return None;
                     }
                 }
@@ -1235,6 +1295,20 @@ impl<'a> CGen<'a> {
                     }
                 }
                 _ => {}
+            }
+        }
+        // Void-returning fns enter the scalar path only when they
+        // engage unboxed lists (UL param, or an annotation-seeded
+        // UL local): automatic unboxing stays inside the documented
+        // emit-C divergence, and plain scalar void helpers keep the
+        // boxed ABI byte-identical to the Python emitter.
+        if rk == "void" {
+            let engages = pk.iter().any(|k| is_ul_kind(k))
+                || seeded_slots
+                    .iter()
+                    .any(|s| slottypes.get(s).map(|k| is_ul_kind(k)).unwrap_or(false));
+            if !engages {
+                return None;
             }
         }
         Some(ScalarMeta {
@@ -1295,6 +1369,11 @@ impl<'a> CGen<'a> {
                 RegType::Const(cv) => sc_const_kind(cv).unwrap_or("i64"),
                 RegType::Kind(k) => k,
             };
+            if kind == "void" {
+                // Null returnValue register of a void fn: carries no
+                // C value (constant-null regtype only).
+                continue;
+            }
             lines.push(format!(
                 "    {} v{} = {};",
                 scalar_ctype(kind),
@@ -1360,12 +1439,16 @@ impl<'a> CGen<'a> {
             }
             match term_kind(&blk.term) {
                 "ret" => {
-                    let v = term_get(&blk.term, "val").and_then(json_int);
-                    let ret = match v {
-                        Some(v) => format!("({})v{}", scalar_ctype(rk), v),
-                        None => sc_zero(rk).to_string(),
-                    };
-                    lines.push(format!("    {}return {};", dec, ret));
+                    if rk == "void" {
+                        lines.push(format!("    {}return;", dec));
+                    } else {
+                        let v = term_get(&blk.term, "val").and_then(json_int);
+                        let ret = match v {
+                            Some(v) => format!("({})v{}", scalar_ctype(rk), v),
+                            None => sc_zero(rk).to_string(),
+                        };
+                        lines.push(format!("    {}return {};", dec, ret));
+                    }
                 }
                 "jump" => {
                     let to = term_get(&blk.term, "to").and_then(json_int).unwrap_or(0);
@@ -1383,7 +1466,11 @@ impl<'a> CGen<'a> {
                 _ => {}
             }
         }
-        lines.push(format!("    {}return {};", dec, sc_zero(rk)));
+        if rk == "void" {
+            lines.push(format!("    {}return;", dec));
+        } else {
+            lines.push(format!("    {}return {};", dec, sc_zero(rk)));
+        }
         lines.push("}".to_string());
         lines.join("\n")
     }
@@ -1407,6 +1494,11 @@ impl<'a> CGen<'a> {
             }
             "const" => {
                 let v = ig(inst, "val").cloned().unwrap_or(Json::Null);
+                if matches!(v, Json::Null) {
+                    // Null const: only materializes as a void fn's
+                    // returnValue (no C declaration); nothing to emit.
+                    return l;
+                }
                 l.push(format!("    v{} = {};", dst, sc_literal(&v)));
             }
             "load" => {
@@ -1509,6 +1601,19 @@ impl<'a> CGen<'a> {
                     Some(Json::Str(s)) => s.clone(),
                     _ => String::new(),
                 };
+                if callee == "std::print" {
+                    let args = crate::iarr(inst, "args");
+                    if let Some(av) = args.first() {
+                        let ar = av.as_int().map(|v| v as i64).unwrap_or(0);
+                        let ak = match regtypes.get(&ar) {
+                            Some(RegType::Kind(k)) => *k,
+                            Some(RegType::Const(cv)) => sc_const_kind(cv).unwrap_or("i64"),
+                            None => "i64",
+                        };
+                        l.push(format!("    call_print({});", sc_box(&format!("v{}", ar), ak)));
+                    }
+                    return l;
+                }
                 let csig = self
                     .prog
                     .fns
@@ -1525,7 +1630,11 @@ impl<'a> CGen<'a> {
                     .zip(cpk.iter())
                     .map(|(av, k)| format!("({})v{}", scalar_ctype(k), av.as_int().map(|v| v as i64).unwrap_or(0)))
                     .collect();
-                l.push(format!("    v{} = {}_s({});", dst, sy(&callee), args.join(", ")));
+                if scalar_sig_type(&csig.ret) == Some("void") {
+                    l.push(format!("    {}_s({});", sy(&callee), args.join(", ")));
+                } else {
+                    l.push(format!("    v{} = {}_s({});", dst, sy(&callee), args.join(", ")));
+                }
             }
             "alloc" => {
                 if let Some(RegType::Kind(k)) = regtypes.get(&dst) {
@@ -1554,15 +1663,17 @@ impl<'a> CGen<'a> {
                 }
             }
             "indexget" => {
+                // Always bounds-check in the scalar path (the boxed
+                // runtime index_get does too): Tier-0 elision proofs
+                // (the RIR `elided` flag) are not invalidated by a
+                // later slice assignment, so trusting them here
+                // would read out of bounds.
                 let arr = ii(inst, "arr");
                 let idx = ii(inst, "idx");
-                let elided = matches!(ig(inst, "elided"), Some(Json::Bool(true)));
-                if !elided {
-                    l.push(format!(
-                        "    {{ long long __i = (long long)v{}; if (__i < 0 || __i >= (long long)v{}->len) {{ char m[128]; snprintf(m, sizeof(m), \"index out of bounds: %lld (len %lld)\", __i, (long long)v{}->len); trap_now(\"E150\", m, {}); }} }}",
-                        idx, arr, arr, sym
-                    ));
-                }
+                l.push(format!(
+                    "    {{ long long __i = (long long)v{}; if (__i < 0 || __i >= (long long)v{}->len) {{ char m[128]; snprintf(m, sizeof(m), \"index out of bounds: %lld (len %lld)\", __i, (long long)v{}->len); trap_now(\"E150\", m, {}); }} }}",
+                    idx, arr, arr, sym
+                ));
                 l.push(format!(
                     "    v{} = v{}->elems[(uint64_t)v{}];",
                     dst, arr, idx
@@ -1576,13 +1687,10 @@ impl<'a> CGen<'a> {
                     Some(RegType::Kind(k)) => *k,
                     _ => "ul_i64",
                 };
-                let elided = matches!(ig(inst, "elided"), Some(Json::Bool(true)));
-                if !elided {
-                    l.push(format!(
-                        "    {{ long long __i = (long long)v{}; if (__i < 0 || __i >= (long long)v{}->len) {{ char m[128]; snprintf(m, sizeof(m), \"index out of bounds: %lld (len %lld)\", __i, (long long)v{}->len); trap_now(\"E150\", m, {}); }} }}",
-                        idx, arr, arr, sym
-                    ));
-                }
+                l.push(format!(
+                    "    {{ long long __i = (long long)v{}; if (__i < 0 || __i >= (long long)v{}->len) {{ char m[128]; snprintf(m, sizeof(m), \"index out of bounds: %lld (len %lld)\", __i, (long long)v{}->len); trap_now(\"E150\", m, {}); }} }}",
+                    idx, arr, arr, sym
+                ));
                 l.push(format!(
                     "    v{}->elems[(uint64_t)v{}] = ({})v{};",
                     arr,
@@ -1673,12 +1781,16 @@ impl<'a> CGen<'a> {
                 args.push(sc_unbox(&format!("a{}", i), k));
             }
         }
-        lines.push(format!(
-            "    {} __r = {}_s({});",
-            scalar_ctype(rk),
-            sy(qname),
-            args.join(", ")
-        ));
+        if rk == "void" {
+            lines.push(format!("    {}_s({});", sy(qname), args.join(", ")));
+        } else {
+            lines.push(format!(
+                "    {} __r = {}_s({});",
+                scalar_ctype(rk),
+                sy(qname),
+                args.join(", ")
+            ));
+        }
         // Copy-back for mutated ul params: the caller's boxed list
         // observes pushes/indexsets made inside the scalar callee.
         // (Two aliased ul params to one call: last copy-back wins.)
@@ -1692,7 +1804,11 @@ impl<'a> CGen<'a> {
                 ));
             }
         }
-        lines.push(format!("    return {};", sc_box("__r", rk)));
+        if rk == "void" {
+            lines.push("    return mk_none();".to_string());
+        } else {
+            lines.push(format!("    return {};", sc_box("__r", rk)));
+        }
         lines.push("}".to_string());
         lines.join("\n")
     }

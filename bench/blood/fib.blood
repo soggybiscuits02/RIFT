@@ -1,0 +1,16 @@
+// Blood equivalent of bench/fib.rf: recursive fib(22), summed 30 times.
+// Checked with the real Blood checker (via @sigmasd/blood-wasm, the
+// compiler compiled to WebAssembly); timed in blood_vs_rift.mjs.
+namespace app
+
+fn fib(n: u64) -> u64 {
+  if n < 2 { return n }
+  fib(n - 1) + fib(n - 2)
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+  let s: u64 = 0
+  for i in 0..30 { s += fib(22) }
+  std.sys.Stdio.write_out("$s\n")?
+  0
+}

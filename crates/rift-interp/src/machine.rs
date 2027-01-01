@@ -24,7 +24,7 @@ use crate::pyjson::py_json_loads;
 use crate::runtime::{Ctx, MockHandler};
 use crate::trap::{RiftTrap, TResult};
 use crate::val::{
-    dget, dget_str, dset, dset_str, dtype, fmt_value, from_json_raw, hash_value,
+    dget, dget_str, dset, dset_str, dtype, fmt_value, from_json_raw, hash_value, DictData,
     is_mutex_dict, is_task_dict, py_compare_op, py_contains, py_int, py_iter, py_len, py_repr,
     py_str, shallow, str_head, to_json, truthy, Value,
 };
@@ -99,13 +99,23 @@ enum Pending {
 struct ExecFrame {
     fn_rc: Rc<RirFn>,
     sym: String,
-    regs: Rc<RefCell<HashMap<i64, Value>>>,
-    slots: Rc<RefCell<Vec<(Value, Value)>>>,
+    // Dense register file: RIR temp ids are >= 0 and assigned densely
+    // (fresh_val starts at 0), so an indexed Vec<Option<Value>> replaces
+    // the hashed map — the hot loop pays a bounds check, not SipHash +
+    // RefCell<HashMap> per operand. Unset slots read as Value::None,
+    // matching the old get(...).unwrap_or(Value::None).
+    regs: Rc<RefCell<Vec<Option<Value>>>>,
+    slots: Rc<RefCell<DictData>>,
     bid: i64,
     ip: usize,
     cur: Option<(i64, Rc<RirBlock>)>,
+    // Phase 2 decoded program for this frame's function (None on
+    // sched-par branch frames, which run the JSON path) and the
+    // decoded block matching `bid`, refreshed alongside `cur`.
+    dec: Option<Rc<DecodedFn>>,
+    cur_dec: Option<(i64, Rc<DecodedBlock>)>,
     stop_bids: Vec<i64>,
-    sizes: HashMap<i64, i64>,
+    sizes: Vec<Option<i64>>,
     freed: Vec<i64>,
     owe: i64,
     pending: Option<Pending>,
@@ -235,6 +245,15 @@ pub struct Machine<'a> {
     pub sched_record: Vec<SchedRecord>,
     cur_task: Option<i64>,
     blame_ring: std::collections::VecDeque<Json>,
+    // Per-function caches computed once per Machine (RIR is
+    // immutable after lowering): alloc sizes (was re-parsed from
+    // strings on every call frame) and cloned blocks (was
+    // re-cloned on every frame entry).
+    sizes_cache: HashMap<String, Vec<Option<i64>>>,
+    block_cache: HashMap<String, Vec<(i64, Rc<RirBlock>)>>,
+    // Phase 2: decode-once typed instructions per function (see
+    // DecodedFn below), computed at most once per Machine.
+    decoded_cache: HashMap<String, Rc<DecodedFn>>,
 }
 
 impl<'a> Machine<'a> {
@@ -265,6 +284,9 @@ impl<'a> Machine<'a> {
             sched_record: Vec::new(),
             cur_task: None,
             blame_ring: std::collections::VecDeque::new(),
+            sizes_cache: HashMap::new(),
+            block_cache: HashMap::new(),
+            decoded_cache: HashMap::new(),
         }
     }
 
@@ -284,7 +306,45 @@ impl<'a> Machine<'a> {
             sched_record: Vec::new(),
             cur_task: None,
             blame_ring: std::collections::VecDeque::new(),
+            sizes_cache: HashMap::new(),
+            block_cache: HashMap::new(),
+            decoded_cache: HashMap::new(),
         }
+    }
+
+    fn sizes_for(&mut self, fn_rc: &RirFn) -> Vec<Option<i64>> {
+        if let Some(s) = self.sizes_cache.get(&fn_rc.symbol) {
+            return s.clone();
+        }
+        let s = sizes_map(fn_rc);
+        self.sizes_cache.insert(fn_rc.symbol.clone(), s.clone());
+        s
+    }
+
+    fn block_rc(&mut self, fn_rc: &Rc<RirFn>, bid: i64) -> Option<Rc<RirBlock>> {
+        let entry = self
+            .block_cache
+            .entry(fn_rc.symbol.clone())
+            .or_insert_with(|| {
+                fn_rc
+                    .blocks
+                    .iter()
+                    .map(|(b, blk)| (*b, Rc::new(blk.clone())))
+                    .collect()
+            });
+        entry
+            .iter()
+            .find(|(b, _)| *b == bid)
+            .map(|(_, rc)| rc.clone())
+    }
+
+    fn decoded_for(&mut self, fn_rc: &RirFn) -> Rc<DecodedFn> {
+        if let Some(d) = self.decoded_cache.get(&fn_rc.symbol) {
+            return d.clone();
+        }
+        let d = Rc::new(decode_fn(fn_rc));
+        self.decoded_cache.insert(fn_rc.symbol.clone(), d.clone());
+        d
     }
 
     fn decl_of(&self, qname: &str) -> Option<&FnDef> {
@@ -445,13 +505,15 @@ impl<'a> Machine<'a> {
         Ok(Frame::Exec(Box::new(ExecFrame {
             fn_rc: fn_rc.clone(),
             sym,
-            regs: Rc::new(RefCell::new(HashMap::new())),
-            slots: Rc::new(RefCell::new(slots)),
+            regs: Rc::new(RefCell::new(Vec::new())),
+            slots: Rc::new(RefCell::new(DictData::from_pairs(slots))),
             bid: fn_rc.entry,
             ip: 0,
             cur: None,
+            dec: Some(self.decoded_for(fn_rc)),
+            cur_dec: None,
             stop_bids: Vec::new(),
-            sizes: sizes_map(fn_rc),
+            sizes: self.sizes_for(fn_rc),
             freed: Vec::new(),
             owe: 1,
             pending: None,
@@ -570,12 +632,23 @@ impl<'a> Machine<'a> {
     }
 }
 
-fn sizes_map(fn_rc: &RirFn) -> HashMap<i64, i64> {
-    fn_rc
-        .val_sizes
-        .iter()
-        .filter_map(|(k, v)| k.parse::<i64>().ok().map(|id| (id, *v)))
-        .collect()
+fn sizes_map(fn_rc: &RirFn) -> Vec<Option<i64>> {
+    // Dense by temp id (ids come from fresh_val: 0, 1, 2, ...), so a
+    // Vec indexed by id replaces the per-frame HashMap. None slots
+    // preserve the old "no entry" behaviour at the drop site.
+    let mut out: Vec<Option<i64>> = Vec::new();
+    for (k, v) in &fn_rc.val_sizes {
+        if let Ok(id) = k.parse::<i64>() {
+            if id >= 0 {
+                let idx = id as usize;
+                if idx >= out.len() {
+                    out.resize(idx + 1, None);
+                }
+                out[idx] = Some(*v);
+            }
+        }
+    }
+    out
 }
 
 // ------------------------------------------------------------------ driver
@@ -822,19 +895,21 @@ fn poll_step(m: &mut Machine, p: &mut PollFrame, children: &mut Vec<Frame>) -> T
         };
         let sn = task_state_slot(t);
         let state = dget_str(t, "state").unwrap_or(Value::Int(0));
-        dset(&mut slots_rc.borrow_mut(), Value::Str(sn), state);
+        slots_rc.borrow_mut().set(Value::Str(sn), state);
         dset_str(t, "running", Value::Bool(true));
         p.running = true;
         let frame = Frame::Exec(Box::new(ExecFrame {
             fn_rc: pfn.clone(),
             sym: pfn.symbol.clone(),
-            regs: Rc::new(RefCell::new(HashMap::new())),
+            regs: Rc::new(RefCell::new(Vec::new())),
             slots: slots_rc,
             bid: pfn.entry,
             ip: 0,
             cur: None,
+            dec: Some(m.decoded_for(&pfn)),
+            cur_dec: None,
             stop_bids: Vec::new(),
-            sizes: sizes_map(&pfn),
+            sizes: m.sizes_for(&pfn),
             freed: Vec::new(),
             owe: 0,
             pending: None,
@@ -1085,7 +1160,14 @@ fn sched_desc(inst: &Json) -> String {
 
 impl ExecFrame {
     fn reg(&self, id: i64) -> Value {
-        self.regs.borrow().get(&id).cloned().unwrap_or(Value::None)
+        if id < 0 {
+            return Value::None;
+        }
+        self.regs
+            .borrow()
+            .get(id as usize)
+            .and_then(|slot| slot.clone())
+            .unwrap_or(Value::None)
     }
 
     fn opt_reg(&self, inst: &Json, key: &str) -> Value {
@@ -1096,15 +1178,47 @@ impl ExecFrame {
     }
 
     fn set_reg(&self, id: i64, v: Value) {
-        self.regs.borrow_mut().insert(id, v);
+        if id < 0 {
+            // RIR temp ids are >= 0 (fresh_val starts at 0); a negative
+            // id only ever existed as a HashMap artifact. Drop the
+            // write; reg() reads it back as None, as before.
+            return;
+        }
+        let mut regs = self.regs.borrow_mut();
+        let idx = id as usize;
+        if idx >= regs.len() {
+            regs.resize_with(idx + 1, || None);
+        }
+        regs[idx] = Some(v);
     }
 
     fn slot_get(&self, name: &str) -> Value {
-        dget(&self.slots.borrow(), &Value::Str(name.to_string())).unwrap_or(Value::None)
+        // Str-keyed scan without allocating a key Value per access
+        // (the old dget path built Value::Str(name.to_string()) on
+        // every slot read). Semantics identical: first Str-key match
+        // wins, missing reads as None.
+        let slots = self.slots.borrow();
+        for (k, v) in slots.iter() {
+            if let Value::Str(k) = k {
+                if k == name {
+                    return v.clone();
+                }
+            }
+        }
+        Value::None
     }
 
     fn slot_set(&self, name: &str, v: Value) {
-        dset(&mut self.slots.borrow_mut(), Value::Str(name.to_string()), v);
+        let mut slots = self.slots.borrow_mut();
+        for (k, val) in slots.iter_mut() {
+            if let Value::Str(k) = k {
+                if k == name {
+                    *val = v;
+                    return;
+                }
+            }
+        }
+        slots.push((Value::Str(name.to_string()), v));
     }
 
     fn pending_propagates(&self) -> bool {
@@ -1134,6 +1248,757 @@ impl ExecFrame {
         }
         out.truncate(24);
         Json::Object(out)
+    }
+}
+
+// ------------------------------------------------------------------ decoded (Phase 2)
+// Decode-once typed instructions: each RirFn is decoded a single time
+// per Machine into flat DecodedInsts with pre-resolved register ids,
+// slot names, operator kinds, const Values and terminators, so the
+// dispatch loop never re-scans JSON, re-clones op strings, or
+// re-derives operand widths. Ops without a fast lane decode to Slow
+// and run the original JSON exec_inst path unchanged (calls,
+// callval, method, tasks, sched, refine, mocks, ...). The cache is
+// keyed by symbol: within one Machine the fns map is immutable after
+// lowering, so symbol identity == content identity for the cache's
+// lifetime (a process-global content-hash cache is a Phase 2b
+// follow-up). Decoded execution is disabled while sched/trace mode
+// is active, where the JSON path's yield semantics rule.
+
+struct DecodedFn {
+    blocks: Vec<(i64, Rc<DecodedBlock>)>,
+}
+
+impl DecodedFn {
+    fn block(&self, bid: i64) -> Option<Rc<DecodedBlock>> {
+        self.blocks
+            .iter()
+            .find(|(b, _)| *b == bid)
+            .map(|(_, rc)| rc.clone())
+    }
+}
+
+struct DecodedBlock {
+    insts: Vec<DecodedInst>,
+    term: DecodedTerm,
+}
+
+#[derive(Clone)]
+enum DecodedTerm {
+    Ret(Option<i64>),
+    Jump(i64),
+    Branch { cond: i64, then_bid: i64, else_bid: i64 },
+    Bad(Rc<Json>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BinKind {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    BitAnd,
+    BitXor,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    And,
+    Or,
+}
+
+impl BinKind {
+    fn as_str(&self) -> &'static str {
+        match self {
+            BinKind::Add => "+",
+            BinKind::Sub => "-",
+            BinKind::Mul => "*",
+            BinKind::Div => "/",
+            BinKind::Rem => "%",
+            BinKind::BitAnd => "&",
+            BinKind::BitXor => "^",
+            BinKind::Eq => "==",
+            BinKind::Ne => "!=",
+            BinKind::Lt => "<",
+            BinKind::Le => "<=",
+            BinKind::Gt => ">",
+            BinKind::Ge => ">=",
+            BinKind::And => "and",
+            BinKind::Or => "or",
+        }
+    }
+
+    fn from_name(s: &str) -> Option<BinKind> {
+        match s {
+            "+" => Some(BinKind::Add),
+            "-" => Some(BinKind::Sub),
+            "*" => Some(BinKind::Mul),
+            "/" => Some(BinKind::Div),
+            "%" => Some(BinKind::Rem),
+            "&" => Some(BinKind::BitAnd),
+            "^" => Some(BinKind::BitXor),
+            "==" => Some(BinKind::Eq),
+            "!=" => Some(BinKind::Ne),
+            "<" => Some(BinKind::Lt),
+            "<=" => Some(BinKind::Le),
+            ">" => Some(BinKind::Gt),
+            ">=" => Some(BinKind::Ge),
+            "and" => Some(BinKind::And),
+            "or" => Some(BinKind::Or),
+            _ => None,
+        }
+    }
+}
+
+enum DecodedInst {
+    Const(i64, Value),
+    Load { dst: i64, slot: Rc<str> },
+    Store { slot: Rc<str>, src: Option<i64>, line: Option<Json> },
+    BinOp { kind: BinKind, dst: i64, a: i64, b: i64 },
+    UnOpNot { dst: i64, a: i64 },
+    UnOpNeg { dst: i64, a: i64 },
+    Len { dst: i64, obj: Option<i64> },
+    Fueltick { cost: i64 },
+    Alloc { dst: i64, size: i64 },
+    Drop { val: Option<i64> },
+    SnapCopy { dst: i64, src: Option<i64> },
+    Noop,
+    ListLit { dst: i64, elems: Rc<Vec<i64>> },
+    DictLit { dst: i64, pairs: Rc<Vec<(i64, i64)>> },
+    StructLit { dst: i64, ty: Rc<str>, fields: Rc<Vec<(Rc<str>, i64)>> },
+    IndexGet { dst: i64, arr: i64, idx: i64, elided: bool },
+    IndexSet { arr: i64, idx: i64, val: Option<i64> },
+    FieldGet { dst: i64, obj: i64, field: Rc<str> },
+    FieldSet { obj: i64, field: Rc<str>, val: Option<i64> },
+    Range { dst: i64, lo: i64, hi: i64, incl: bool },
+    ForceUnwrap { dst: i64, src: Option<i64> },
+    OptProp { dst: i64, src: Option<i64> },
+    ResultUnwrap { dst: i64, src: Option<i64> },
+    Assert { cond: i64 },
+    Closure { dst: i64, func: Rc<str>, captures: Rc<Vec<(Rc<str>, i64)>> },
+    Slow,
+}
+
+fn opt_i64(inst: &Json, key: &str) -> Option<i64> {
+    match inst.get(key) {
+        Some(Json::Int(i)) => Some(*i as i64),
+        _ => None,
+    }
+}
+
+fn rc_str(inst: &Json, key: &str) -> Rc<str> {
+    match inst.get(key) {
+        Some(Json::Str(s)) => Rc::from(s.as_str()),
+        _ => Rc::from(""),
+    }
+}
+
+fn decode_fn(fn_rc: &RirFn) -> DecodedFn {
+    DecodedFn {
+        blocks: fn_rc
+            .blocks
+            .iter()
+            .map(|(bid, blk)| {
+                (
+                    *bid,
+                    Rc::new(DecodedBlock {
+                        insts: blk
+                            .insts
+                            .iter()
+                            .map(|inst| decode_inst(inst, &fn_rc.symbol))
+                            .collect(),
+                        term: decode_term(&blk.term),
+                    }),
+                )
+            })
+            .collect(),
+    }
+}
+
+fn decode_term(term: &Json) -> DecodedTerm {
+    let kind: &str = match term {
+        Json::Null => "ret",
+        Json::Object(pairs) if pairs.is_empty() => "ret",
+        _ => match term.get("kind") {
+            Some(Json::Str(s)) => s.as_str(),
+            _ => "",
+        },
+    };
+    match kind {
+        "ret" => DecodedTerm::Ret(match term.get("val") {
+            Some(Json::Int(i)) => Some(*i as i64),
+            _ => None,
+        }),
+        "jump" => DecodedTerm::Jump(iint(term, "to")),
+        "branch" => DecodedTerm::Branch {
+            cond: iint(term, "cond"),
+            then_bid: iint(term, "then"),
+            else_bid: iint(term, "else"),
+        },
+        _ => DecodedTerm::Bad(Rc::new(term.clone())),
+    }
+}
+
+fn decode_inst(inst: &Json, sym: &str) -> DecodedInst {
+    let op: &str = match inst.get("op") {
+        Some(Json::Str(s)) => s,
+        _ => "",
+    };
+    let dst = iint(inst, "dst");
+    match op {
+        "const" => {
+            let raw = inst.get("val").cloned().unwrap_or(Json::Null);
+            match const_value(&raw, sym) {
+                Ok(v) => DecodedInst::Const(dst, v),
+                Err(_) => DecodedInst::Slow,
+            }
+        }
+        "load" => DecodedInst::Load {
+            dst,
+            slot: rc_str(inst, "slot"),
+        },
+        "store" => {
+            let line = match inst.get("span") {
+                Some(Json::Array(a)) if a.len() > 2 => Some(a[2].clone()),
+                _ => None,
+            };
+            DecodedInst::Store {
+                slot: rc_str(inst, "slot"),
+                src: opt_i64(inst, "src"),
+                line,
+            }
+        }
+        "binop" => {
+            let name = match inst.get("bin") {
+                Some(Json::Str(s)) => s.as_str(),
+                _ => "",
+            };
+            match BinKind::from_name(name) {
+                Some(kind) => DecodedInst::BinOp {
+                    kind,
+                    dst,
+                    a: iint(inst, "a"),
+                    b: iint(inst, "b"),
+                },
+                None => DecodedInst::Slow,
+            }
+        }
+        "unop" => {
+            if istr(inst, "un") == "!" {
+                DecodedInst::UnOpNot {
+                    dst,
+                    a: iint(inst, "a"),
+                }
+            } else {
+                DecodedInst::UnOpNeg {
+                    dst,
+                    a: iint(inst, "a"),
+                }
+            }
+        }
+        "len" => DecodedInst::Len {
+            dst,
+            obj: opt_i64(inst, "obj"),
+        },
+        "fueltick" => DecodedInst::Fueltick {
+            cost: iint_or(inst, "cost", 1),
+        },
+        "alloc" | "reusealloc" => DecodedInst::Alloc {
+            dst,
+            size: iint_or(inst, "size", 32),
+        },
+        "drop" => DecodedInst::Drop {
+            val: opt_i64(inst, "val"),
+        },
+        "snapcopy" => DecodedInst::SnapCopy {
+            dst,
+            src: opt_i64(inst, "src"),
+        },
+        "dup" | "contractcheck" => DecodedInst::Noop,
+        "listlit" => DecodedInst::ListLit {
+            dst,
+            elems: Rc::new(i64s(inst, "elems")),
+        },
+        "dictlit" => {
+            let mut pairs: Vec<(i64, i64)> = Vec::new();
+            for p in iarr(inst, "pairs") {
+                if let Json::Array(ab) = &p {
+                    if ab.len() == 2 {
+                        let kid = match &ab[0] {
+                            Json::Int(i) => *i as i64,
+                            _ => 0,
+                        };
+                        let vid = match &ab[1] {
+                            Json::Int(i) => *i as i64,
+                            _ => 0,
+                        };
+                        pairs.push((kid, vid));
+                    }
+                }
+            }
+            DecodedInst::DictLit {
+                dst,
+                pairs: Rc::new(pairs),
+            }
+        }
+        "structlit" => {
+            let mut fields: Vec<(Rc<str>, i64)> = Vec::new();
+            for f in iarr(inst, "fields") {
+                if let Json::Array(ab) = &f {
+                    if ab.len() == 2 {
+                        let fname: Rc<str> = match &ab[0] {
+                            Json::Str(s) => Rc::from(s.as_str()),
+                            _ => Rc::from(""),
+                        };
+                        let fid = match &ab[1] {
+                            Json::Int(i) => *i as i64,
+                            _ => 0,
+                        };
+                        fields.push((fname, fid));
+                    }
+                }
+            }
+            DecodedInst::StructLit {
+                dst,
+                ty: rc_str(inst, "type"),
+                fields: Rc::new(fields),
+            }
+        }
+        "indexget" => DecodedInst::IndexGet {
+            dst,
+            arr: iint(inst, "arr"),
+            idx: iint(inst, "idx"),
+            elided: ibool(inst, "elided"),
+        },
+        "indexset" => DecodedInst::IndexSet {
+            arr: iint(inst, "arr"),
+            idx: iint(inst, "idx"),
+            val: opt_i64(inst, "val"),
+        },
+        "fieldget" => DecodedInst::FieldGet {
+            dst,
+            obj: iint(inst, "obj"),
+            field: rc_str(inst, "field"),
+        },
+        "fieldset" => DecodedInst::FieldSet {
+            obj: iint(inst, "obj"),
+            field: rc_str(inst, "field"),
+            val: opt_i64(inst, "val"),
+        },
+        "range" => DecodedInst::Range {
+            dst,
+            lo: iint(inst, "lo"),
+            hi: iint(inst, "hi"),
+            incl: ibool(inst, "incl"),
+        },
+        "forceunwrap" => DecodedInst::ForceUnwrap {
+            dst,
+            src: opt_i64(inst, "src"),
+        },
+        "optprop" => DecodedInst::OptProp {
+            dst,
+            src: opt_i64(inst, "src"),
+        },
+        "resultunwrap" => DecodedInst::ResultUnwrap {
+            dst,
+            src: opt_i64(inst, "src"),
+        },
+        "assert" => DecodedInst::Assert {
+            cond: iint(inst, "cond"),
+        },
+        "closure" => {
+            let mut captures: Vec<(Rc<str>, i64)> = Vec::new();
+            if let Some(Json::Object(pairs)) = inst.get("captures") {
+                for (slot, vid) in pairs {
+                    let id = match vid {
+                        Json::Int(i) => *i as i64,
+                        _ => 0,
+                    };
+                    captures.push((Rc::from(slot.as_str()), id));
+                }
+            }
+            DecodedInst::Closure {
+                dst,
+                func: rc_str(inst, "fn"),
+                captures: Rc::new(captures),
+            }
+        }
+        _ => DecodedInst::Slow,
+    }
+}
+
+fn opt_val(e: &ExecFrame, src: Option<i64>) -> Value {
+    match src {
+        Some(id) => e.reg(id),
+        None => Value::None,
+    }
+}
+
+/// Int/float fast lanes for binop: exact mirrors of `Machine::binop`'s
+/// (Int,Int) pre-checks and the float arms reachable through
+/// py_add/py_sub/py_mul/py_truediv for (Float,Float); comparisons go
+/// through py_compare_op directly (identical to binop's dispatch);
+/// everything else (mixed numerics, strings, sequences) delegates to
+/// `Machine::binop` unchanged.
+fn binop_fast(m: &Machine, kind: BinKind, a: &Value, b: &Value, sym: &str) -> TResult<Value> {
+    match (a, b) {
+        (Value::Int(x), Value::Int(y)) => {
+            let (x, y) = (*x, *y);
+            match kind {
+                BinKind::Add | BinKind::Sub | BinKind::Mul => {
+                    let r = match kind {
+                        BinKind::Add => x.wrapping_add(y),
+                        BinKind::Sub => x.wrapping_sub(y),
+                        _ => x.wrapping_mul(y),
+                    };
+                    if r < I64_MIN || r > I64_MAX {
+                        return Err(RiftTrap::with_detail(
+                            "E152",
+                            "integer overflow".to_string(),
+                            sym,
+                            vec![("op".to_string(), Json::Str(kind.as_str().to_string()))],
+                        ));
+                    }
+                    return Ok(Value::Int(r));
+                }
+                BinKind::Div => {
+                    if y == 0 {
+                        return Err(RiftTrap::new("E152", "division by zero".to_string(), sym));
+                    }
+                    if x == I64_MIN && y == -1 {
+                        return Err(RiftTrap::new("E152", "integer overflow".to_string(), sym));
+                    }
+                    return Ok(Value::Int(x / y));
+                }
+                BinKind::Rem => {
+                    if y == 0 {
+                        return Err(RiftTrap::new("E152", "division by zero".to_string(), sym));
+                    }
+                    return Ok(Value::Int(x - (x / y) * y));
+                }
+                BinKind::BitAnd => return Ok(Value::Int(x & y)),
+                BinKind::BitXor => return Ok(Value::Int(x ^ y)),
+                _ => {}
+            }
+        }
+        (Value::Float(x), Value::Float(y)) => {
+            let (x, y) = (*x, *y);
+            match kind {
+                BinKind::Add => return Ok(Value::Float(x + y)),
+                BinKind::Sub => return Ok(Value::Float(x - y)),
+                BinKind::Mul => return Ok(Value::Float(x * y)),
+                BinKind::Div => {
+                    if y == 0.0 {
+                        return Err(RiftTrap::new("E152", "division by zero".to_string(), sym));
+                    }
+                    return Ok(Value::Float(x / y));
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    match kind {
+        BinKind::And => Ok(Value::Bool(truthy(a) && truthy(b))),
+        BinKind::Or => Ok(Value::Bool(truthy(a) || truthy(b))),
+        BinKind::Eq | BinKind::Ne | BinKind::Lt | BinKind::Le | BinKind::Gt | BinKind::Ge => {
+            crate::val::py_compare_op(kind.as_str(), a, b).map_err(|e| {
+                RiftTrap::new(
+                    "E153",
+                    format!("bad operands for '{}': {}", kind.as_str(), e),
+                    sym,
+                )
+            })
+        }
+        _ => m.binop(kind.as_str(), a, b, sym),
+    }
+}
+
+/// Execute one decoded inst. None = no fast lane (caller runs the
+/// JSON exec_inst path). Mirrors exec_inst branch-for-branch; keep
+/// trap codes/messages identical when touching either side.
+fn exec_decoded(
+    m: &mut Machine,
+    e: &mut ExecFrame,
+    dinst: &DecodedInst,
+) -> Option<TResult<InstFlow>> {
+    let next = Some(Ok(InstFlow::Next));
+    match dinst {
+        DecodedInst::Slow => None,
+        DecodedInst::Noop => next,
+        DecodedInst::Const(dst, v) => {
+            e.set_reg(*dst, v.clone());
+            next
+        }
+        DecodedInst::Load { dst, slot } => {
+            let v = e.slot_get(slot);
+            e.set_reg(*dst, v);
+            next
+        }
+        DecodedInst::Store { slot, src, line } => {
+            let v = opt_val(e, *src);
+            if m.ctx.blame {
+                let val = crate::val::str_head(&crate::val::py_repr(&v), 80);
+                m.blame_rec(Json::Object(vec![
+                    ("ev".to_string(), Json::Str("store".to_string())),
+                    ("sym".to_string(), Json::Str(e.sym.clone())),
+                    ("slot".to_string(), Json::Str(slot.to_string())),
+                    ("val".to_string(), Json::Str(val)),
+                    ("line".to_string(), line.clone().unwrap_or(Json::Null)),
+                ]));
+            }
+            e.slot_set(slot, v);
+            next
+        }
+        DecodedInst::BinOp { kind, dst, a, b } => {
+            let va = e.reg(*a);
+            let vb = e.reg(*b);
+            match binop_fast(m, *kind, &va, &vb, &e.sym) {
+                Ok(v) => {
+                    e.set_reg(*dst, v);
+                    next
+                }
+                Err(t) => Some(Err(t)),
+            }
+        }
+        DecodedInst::UnOpNot { dst, a } => {
+            let v = e.reg(*a);
+            e.set_reg(*dst, Value::Bool(!truthy(&v)));
+            next
+        }
+        DecodedInst::UnOpNeg { dst, a } => {
+            let v = e.reg(*a);
+            match &v {
+                Value::Int(i) => {
+                    if *i == I64_MIN {
+                        return Some(Err(RiftTrap::new(
+                            "E152",
+                            "integer overflow".to_string(),
+                            &e.sym,
+                        )));
+                    }
+                    e.set_reg(*dst, Value::Int(-i));
+                }
+                Value::Float(f) => e.set_reg(*dst, Value::Float(-f)),
+                Value::Bool(b) => e.set_reg(*dst, Value::Int(if *b { -1 } else { 0 })),
+                _ => {
+                    return Some(Err(RiftTrap::new(
+                        "E153",
+                        format!(
+                            "bad operand type for unary -: '{}'",
+                            crate::val::py_type_name(&v)
+                        ),
+                        &e.sym,
+                    )))
+                }
+            }
+            next
+        }
+        DecodedInst::Len { dst, obj } => {
+            let v = opt_val(e, *obj);
+            match py_len(&v) {
+                Ok(n) => {
+                    e.set_reg(*dst, Value::Int(n));
+                    next
+                }
+                Err(msg) => Some(Err(RiftTrap::new("E153", msg, &e.sym))),
+            }
+        }
+        DecodedInst::Fueltick { cost } => match m.ctx.charge_fuel(*cost as i128, &e.sym) {
+            Ok(()) => next,
+            Err(t) => Some(Err(t)),
+        },
+        DecodedInst::Alloc { dst, size } => match m.ctx.charge_mem(*size as i128, &e.sym) {
+            Ok(()) => {
+                e.set_reg(*dst, Value::None);
+                next
+            }
+            Err(t) => Some(Err(t)),
+        },
+        DecodedInst::Drop { val } => {
+            if let Some(v) = *val {
+                if let Some(sz) = usize::try_from(v)
+                    .ok()
+                    .and_then(|i| e.sizes.get(i).copied())
+                    .flatten()
+                {
+                    if !e.freed.contains(&v) {
+                        e.freed.push(v);
+                        m.ctx.free_mem(sz as i128);
+                    }
+                }
+            }
+            next
+        }
+        DecodedInst::SnapCopy { dst, src } => {
+            let v = opt_val(e, *src);
+            e.set_reg(*dst, shallow(&v));
+            next
+        }
+        DecodedInst::ListLit { dst, elems } => {
+            let items: Vec<Value> = elems.iter().map(|id| e.reg(*id)).collect();
+            e.set_reg(*dst, Value::list_new(items));
+            next
+        }
+        DecodedInst::DictLit { dst, pairs } => {
+            let mut ps: Vec<(Value, Value)> = Vec::new();
+            for (kid, vid) in pairs.iter() {
+                let key = e.reg(*kid);
+                dset(&mut ps, crate::val::freeze_key(&key), e.reg(*vid));
+            }
+            e.set_reg(*dst, Value::dict_from_pairs(ps));
+            next
+        }
+        DecodedInst::StructLit { dst, ty, fields } => {
+            let mut pairs: Vec<(Value, Value)> =
+                vec![(Value::Str("__type__".to_string()), Value::Str(ty.to_string()))];
+            for (fname, fid) in fields.iter() {
+                pairs.push((Value::Str(fname.to_string()), e.reg(*fid)));
+            }
+            e.set_reg(*dst, Value::dict_from_pairs(pairs));
+            next
+        }
+        DecodedInst::IndexGet { dst, arr, idx, elided } => {
+            let a = e.reg(*arr);
+            let ix = e.reg(*idx);
+            match m.index_get(&a, &ix, *elided, &e.sym) {
+                Ok(v) => {
+                    e.set_reg(*dst, v);
+                    next
+                }
+                Err(t) => Some(Err(t)),
+            }
+        }
+        DecodedInst::IndexSet { arr, idx, val } => {
+            let a = e.reg(*arr);
+            let ix = e.reg(*idx);
+            let v = opt_val(e, *val);
+            match index_set(&a, &ix, v) {
+                Ok(()) => next,
+                Err(msg) => Some(Err(RiftTrap::new(
+                    "E150",
+                    format!("index set failed: {}", msg),
+                    &e.sym,
+                ))),
+            }
+        }
+        DecodedInst::FieldGet { dst, obj, field } => {
+            let o = e.reg(*obj);
+            match dget_str(&o, field) {
+                Some(v) => {
+                    e.set_reg(*dst, v);
+                    next
+                }
+                None => Some(Err(RiftTrap::new(
+                    "E151",
+                    format!(
+                        "no field '{}' on {}",
+                        field,
+                        str_head(&fmt_value(&o), 60)
+                    ),
+                    &e.sym,
+                ))),
+            }
+        }
+        DecodedInst::FieldSet { obj, field, val } => {
+            let o = e.reg(*obj);
+            if matches!(o, Value::Dict(_)) {
+                let v = opt_val(e, *val);
+                dset_str(&o, field, v);
+                next
+            } else {
+                Some(Err(RiftTrap::new(
+                    "E151",
+                    format!(
+                        "field set on non-struct {}",
+                        str_head(&fmt_value(&o), 60)
+                    ),
+                    &e.sym,
+                )))
+            }
+        }
+        DecodedInst::Range { dst, lo, hi, incl } => {
+            let lo_v = e.reg(*lo);
+            let hi_v = e.reg(*hi);
+            let lo = match py_int(&lo_v) {
+                Ok(v) => v,
+                Err(x) => return Some(Err(RiftTrap::new("E152", x, &e.sym))),
+            };
+            let hi = match py_int(&hi_v) {
+                Ok(v) => v,
+                Err(x) => return Some(Err(RiftTrap::new("E152", x, &e.sym))),
+            };
+            if let Err(t) = m.ctx.charge_mem(64, &e.sym) {
+                return Some(Err(t));
+            }
+            let end = if *incl { hi + 1 } else { hi };
+            e.set_reg(*dst, Value::Range(lo, end));
+            next
+        }
+        DecodedInst::ForceUnwrap { dst, src } => {
+            let v = opt_val(e, *src);
+            if v.is_none() {
+                return Some(Err(RiftTrap::new(
+                    "E150",
+                    "force-unwrap (!) of None".to_string(),
+                    &e.sym,
+                )));
+            }
+            e.set_reg(*dst, v);
+            next
+        }
+        DecodedInst::OptProp { dst, src } => {
+            let v = opt_val(e, *src);
+            if v.is_none() {
+                return Some(Ok(InstFlow::FrameDoneNone));
+            }
+            e.set_reg(*dst, v);
+            next
+        }
+        DecodedInst::ResultUnwrap { dst, src } => {
+            let v = opt_val(e, *src);
+            match crate::val::as_result(&v) {
+                Some((true, payload)) => {
+                    e.set_reg(*dst, payload);
+                    next
+                }
+                Some((false, _)) => Some(Ok(InstFlow::FrameDoneVal(v))),
+                None => {
+                    e.set_reg(*dst, v);
+                    next
+                }
+            }
+        }
+        DecodedInst::Assert { cond } => {
+            let c = e.reg(*cond);
+            if !truthy(&c) {
+                let b = e.bindings_json();
+                return Some(Err(RiftTrap::with_detail(
+                    "E170",
+                    "assertion failed".to_string(),
+                    &e.sym,
+                    vec![("bindings".to_string(), b)],
+                )));
+            }
+            next
+        }
+        DecodedInst::Closure { dst, func, captures } => {
+            let mut caps: Vec<(String, Value)> = Vec::new();
+            for (slot, id) in captures.iter() {
+                caps.push((slot.to_string(), e.reg(*id)));
+            }
+            e.set_reg(
+                *dst,
+                Value::Closure {
+                    func: func.to_string(),
+                    captures: Rc::new(RefCell::new(caps)),
+                },
+            );
+            next
+        }
     }
 }
 
@@ -1195,10 +2060,17 @@ fn exec_step(m: &mut Machine, e: &mut ExecFrame, children: &mut Vec<Frame>) -> T
         }
         let need_load = !matches!(&e.cur, Some((bid, _)) if *bid == e.bid);
         if need_load {
-            match e.fn_rc.block(e.bid) {
-                Some(b) => {
-                    let rc = Rc::new(b.clone());
+            // Blocks are immutable once lowered; the Machine caches
+            // one Rc per (function, block) for its whole lifetime, so
+            // neither loop backedges nor repeated calls re-clone a
+            // block's instruction list.
+            match m.block_rc(&e.fn_rc, e.bid) {
+                Some(rc) => {
                     e.cur = Some((e.bid, rc));
+                    e.cur_dec = match &e.dec {
+                        Some(d) => d.block(e.bid).map(|b| (e.bid, b)),
+                        None => None,
+                    };
                 }
                 None => {
                     return Err(RiftTrap::new(
@@ -1211,14 +2083,52 @@ fn exec_step(m: &mut Machine, e: &mut ExecFrame, children: &mut Vec<Frame>) -> T
         }
         let blk = e.cur.as_ref().unwrap().1.clone();
         if e.ip < blk.insts.len() {
+            let ip_idx = e.ip;
+            e.ip += 1;
+            // Phase 2 decoded fast path: typed insts decoded once per
+            // function. Disabled under sched/trace (the JSON path
+            // below keeps exact yield semantics there); Slow decodes
+            // fall through to the unchanged JSON exec_inst.
+            if !m.sched_active() {
+                let dec_blk = e
+                    .cur_dec
+                    .as_ref()
+                    .filter(|(b, _)| *b == e.bid)
+                    .map(|(_, rc)| rc.clone());
+                if let Some(dec_blk) = dec_blk {
+                    if let Some(dinst) = dec_blk.insts.get(ip_idx) {
+                        match exec_decoded(m, e, dinst) {
+                            Some(Ok(InstFlow::Next)) => continue,
+                            Some(Ok(InstFlow::YieldAfter(ev))) => {
+                                return Ok(FrameStep::Yield(ev))
+                            }
+                            Some(Ok(InstFlow::ChildPushed)) => {
+                                return Ok(FrameStep::Continue)
+                            }
+                            Some(Ok(InstFlow::FrameDoneNone)) => {
+                                return Ok(FrameStep::Done(DoneVal::Val(Value::None)))
+                            }
+                            Some(Ok(InstFlow::FrameDoneVal(v))) => {
+                                return Ok(FrameStep::Done(DoneVal::Val(v)))
+                            }
+                            Some(Err(t)) => return Err(t),
+                            None => {}
+                        }
+                    }
+                }
+            }
             // Borrow the inst from the frame-held block Rc (cloned
             // Rc, not the Json) so no per-inst clone is needed.
-            let inst_ref = &blk.insts[e.ip];
-            e.ip += 1;
-            let op = istr(inst_ref, "op");
+            let inst_ref = &blk.insts[ip_idx];
+            // Borrow the op str out of the Json (istr cloned a String
+            // per instruction on the hot path).
+            let op: &str = match inst_ref.get("op") {
+                Some(Json::Str(s)) => s,
+                _ => "",
+            };
             match exec_inst(m, e, inst_ref, &op, children)? {
                 InstFlow::Next => {
-                    if op != "parbegin" && m.sched_active() && SCHED_OPS.contains(&op.as_str()) {
+                    if op != "parbegin" && m.sched_active() && SCHED_OPS.contains(&op) {
                         return Ok(FrameStep::Yield(YieldEv::Sched(sched_desc(inst_ref))));
                     }
                     continue;
@@ -1233,7 +2143,57 @@ fn exec_step(m: &mut Machine, e: &mut ExecFrame, children: &mut Vec<Frame>) -> T
                 }
             }
         }
-        // terminator
+        // terminator: decoded fast path first (same handling,
+        // pre-resolved targets), JSON below when sched/trace is on
+        // or no decoded block is loaded.
+        let dec_term = if m.sched_active() {
+            None
+        } else {
+            e.cur_dec
+                .as_ref()
+                .filter(|(b, _)| *b == e.bid)
+                .map(|(_, rc)| rc.term.clone())
+        };
+        match dec_term {
+            Some(DecodedTerm::Ret(Some(id))) => {
+                return Ok(FrameStep::Done(DoneVal::Val(e.reg(id))));
+            }
+            Some(DecodedTerm::Ret(None)) => {
+                return Ok(FrameStep::Done(DoneVal::Val(Value::None)));
+            }
+            Some(DecodedTerm::Jump(to)) => {
+                e.bid = to;
+                e.ip = 0;
+                continue;
+            }
+            Some(DecodedTerm::Branch {
+                cond,
+                then_bid,
+                else_bid,
+            }) => {
+                let c = e.reg(cond);
+                let taken = truthy(&c);
+                e.bid = if taken { then_bid } else { else_bid };
+                e.ip = 0;
+                if m.ctx.blame {
+                    let dir = if taken { "then" } else { "else" };
+                    m.blame_rec(Json::Object(vec![
+                        ("ev".to_string(), Json::Str("branch".to_string())),
+                        ("sym".to_string(), Json::Str(e.sym.clone())),
+                        ("val".to_string(), Json::Str(dir.to_string())),
+                    ]));
+                }
+                continue;
+            }
+            Some(DecodedTerm::Bad(term)) => {
+                return Err(RiftTrap::new(
+                    "E199",
+                    format!("bad terminator {}", py_str(&from_json_raw(&term))),
+                    &e.sym.clone(),
+                ));
+            }
+            None => {}
+        }
         let term = &blk.term;
         let kind = match term {
             Json::Null => "ret".to_string(),
@@ -1295,12 +2255,18 @@ fn exec_inst(
             e.set_reg(dst, v);
         }
         "load" => {
-            let slot = istr(inst, "slot");
-            let v = e.slot_get(&slot);
+            let slot: &str = match inst.get("slot") {
+                Some(Json::Str(s)) => s,
+                _ => "",
+            };
+            let v = e.slot_get(slot);
             e.set_reg(dst, v);
         }
         "store" => {
-            let slot = istr(inst, "slot");
+            let slot: &str = match inst.get("slot") {
+                Some(Json::Str(s)) => s,
+                _ => "",
+            };
             let v = e.opt_reg(inst, "src");
             if m.ctx.blame {
                 let line = match inst.get("span") {
@@ -1311,12 +2277,12 @@ fn exec_inst(
                 m.blame_rec(Json::Object(vec![
                     ("ev".to_string(), Json::Str("store".to_string())),
                     ("sym".to_string(), Json::Str(sym.clone())),
-                    ("slot".to_string(), Json::Str(slot.clone())),
+                    ("slot".to_string(), Json::Str(slot.to_string())),
                     ("val".to_string(), Json::Str(val)),
                     ("line".to_string(), line),
                 ]));
             }
-            e.slot_set(&slot, v);
+            e.slot_set(slot, v);
         }
         "alloc" | "reusealloc" => {
             m.ctx.charge_mem(iint_or(inst, "size", 32) as i128, &sym)?;
@@ -1330,10 +2296,13 @@ fn exec_inst(
         "drop" => {
             if let Some(Json::Int(v)) = inst.get("val") {
                 let v = *v as i64;
-                if let Some(sz) = e.sizes.get(&v) {
+                if let Some(sz) = usize::try_from(v)
+                    .ok()
+                    .and_then(|i| e.sizes.get(i).copied())
+                    .flatten()
+                {
                     if !e.freed.contains(&v) {
                         e.freed.push(v);
-                        let sz = *sz;
                         m.ctx.free_mem(sz as i128);
                     }
                 }
@@ -1435,10 +2404,13 @@ fn exec_inst(
             }
         }
         "binop" => {
-            let bop = istr(inst, "bin");
+            let bop: &str = match inst.get("bin") {
+                Some(Json::Str(s)) => s,
+                _ => "",
+            };
             let a = e.reg(iint(inst, "a"));
             let b = e.reg(iint(inst, "b"));
-            let v = m.binop(&bop, &a, &b, &sym)?;
+            let v = m.binop(bop, &a, &b, &sym)?;
             e.set_reg(dst, v);
         }
         "unop" => {
@@ -1727,12 +2699,8 @@ fn exec_inst(
                 Some(Json::Str(s)) => Value::Str(s.clone()),
                 _ => Value::None,
             };
-            dset(&mut slots_rc.borrow_mut(), task_slot_key, t.clone());
-            dset(
-                &mut slots_rc.borrow_mut(),
-                Value::Str(state_slot),
-                Value::Int(0),
-            );
+            slots_rc.borrow_mut().set(task_slot_key, t.clone());
+            slots_rc.borrow_mut().set(Value::Str(state_slot), Value::Int(0));
             e.set_reg(dst, t);
         }
         "taskpoll" => {
@@ -1905,7 +2873,13 @@ fn make_sched_par(m: &Machine, e: &ExecFrame, inst: &Json) -> Frame {
             bid: *entry,
             ip: 0,
             cur: None,
+            // Sched-par branches run under sched mode, where the
+            // decoded fast path is disabled anyway (see exec_step).
+            dec: None,
+            cur_dec: None,
             stop_bids: vec![stop],
+            // m is a shared &Machine here; cold sched path, so
+            // recompute sizes directly instead of via the cache.
             sizes: sizes_map(&e.fn_rc),
             freed: Vec::new(),
             owe: 0,
@@ -1972,7 +2946,7 @@ fn index_set(arr: &Value, idx: &Value, val: Value) -> Result<(), String> {
         }
         Value::Dict(_) => {
             if let Value::Dict(rc) = arr {
-                dset(&mut rc.borrow_mut(), crate::val::freeze_key(idx), val);
+                rc.borrow_mut().set(crate::val::freeze_key(idx), val);
             }
             Ok(())
         }
@@ -2142,11 +3116,7 @@ impl<'a> Machine<'a> {
     fn index_get(&self, arr: &Value, idx: &Value, elided: bool, sym: &str) -> TResult<Value> {
         if let Value::Dict(rc) = arr {
             let fidx = crate::val::freeze_key(idx);
-            let found = rc
-                .borrow()
-                .iter()
-                .find(|(k, _)| crate::val::py_eq(k, &fidx))
-                .map(|(_, v)| v.clone());
+            let found = rc.borrow().get(&fidx);
             return match found {
                 Some(v) => Ok(v),
                 None => {
@@ -2317,8 +3287,8 @@ impl<'a> Machine<'a> {
                     } else {
                         Value::Bool(true)
                     };
-                    let existed = rc.borrow().iter().any(|(k, _)| crate::val::py_eq(k, &key));
-                    dset(&mut rc.borrow_mut(), key, val);
+                    let existed = rc.borrow().contains_key(&key);
+                    rc.borrow_mut().set(key, val);
                     Ok(Value::Bool(!existed))
                 } else {
                     Err(e153("insert on non-dict".to_string()))
@@ -2327,7 +3297,7 @@ impl<'a> Machine<'a> {
             "add" => {
                 if let Value::Dict(rc) = obj {
                     if let Some(a0) = args.first() {
-                        dset(&mut rc.borrow_mut(), crate::val::freeze_key(a0), Value::Bool(true));
+                        rc.borrow_mut().set(crate::val::freeze_key(a0), Value::Bool(true));
                     }
                     Ok(Value::None)
                 } else {
@@ -2337,10 +3307,7 @@ impl<'a> Machine<'a> {
             "remove" => {
                 if let Value::Dict(rc) = obj {
                     let key = crate::val::freeze_key(&args.first().cloned().unwrap_or(Value::None));
-                    let mut b = rc.borrow_mut();
-                    let before = b.len();
-                    b.retain(|(k, _)| !crate::val::py_eq(k, &key));
-                    Ok(Value::Bool(b.len() != before))
+                    Ok(Value::Bool(rc.borrow_mut().remove(&key)))
                 } else {
                     Err(e153("remove on non-dict".to_string()))
                 }
@@ -2372,9 +3339,7 @@ impl<'a> Machine<'a> {
                     Ok(Value::Bool(false))
                 } else if let Value::Dict(rc) = obj {
                     let fk = crate::val::freeze_key(&args[0]);
-                    Ok(Value::Bool(
-                        rc.borrow().iter().any(|(k, _)| crate::val::py_eq(k, &fk)),
-                    ))
+                    Ok(Value::Bool(rc.borrow().contains_key(&fk)))
                 } else {
                     py_contains(obj, &args[0])
                         .map(Value::Bool)
@@ -2418,7 +3383,7 @@ impl<'a> Machine<'a> {
                     } else {
                         let fk = crate::val::freeze_key(&args[0]);
                         let dflt = args.get(1).cloned().unwrap_or(Value::None);
-                        Ok(dget(&rc.borrow(), &fk).unwrap_or(dflt))
+                        Ok(rc.borrow().get(&fk).unwrap_or(dflt))
                     }
                 } else {
                     Ok(Value::None)

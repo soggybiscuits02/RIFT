@@ -1,0 +1,10 @@
+{
+  "name": "rift-blood-bench",
+  "private": true,
+  "type": "module",
+  "version": "0.0.28",
+  "description": "Head-to-head bench: Blood (via @sigmasd/blood-wasm) vs RIFT — see ../BLOOD.md",
+  "dependencies": {
+    "@sigmasd/blood-wasm": "0.0.28"
+  }
+}

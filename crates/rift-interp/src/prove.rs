@@ -634,17 +634,7 @@ impl<'a> SymExec<'a> {
             return;
         }
         if self.bv {
-            let ext = "((_ extract 127 64) ";
-            let ea = format!(
-                "((_{}_extend 64) {})",
-                if signed { " sign" } else { " zero" },
-                a
-            );
-            let eb = format!(
-                "((_{}_extend 64) {})",
-                if signed { " sign" } else { " zero" },
-                b
-            );
+            let zero = lit(0, true);
             if op == "-" && !signed {
                 let goal = format!("(bvuge {} {})", a, b);
                 self._obligation_with(
@@ -665,11 +655,35 @@ impl<'a> SymExec<'a> {
                 "-" => "bvsub",
                 _ => "bvmul",
             };
-            let hi = format!("{}({} {} {}))", ext, bop, ea, eb);
-            let goal = if signed {
-                format!("(= {} ((_ sign_extend 64) ({} {} {})))", hi, bop, a, b)
+            let r = format!("({} {} {})", bop, a, b);
+            let goal = if signed && op == "+" {
+                // overflow iff same-sign operands yield opposite-sign result
+                format!(
+                    "(not (or (and (bvslt {} {}) (bvslt {} {}) (bvsge {} {})) (and (bvsge {} {}) (bvsge {} {}) (bvslt {} {}))))",
+                    a, zero, b, zero, r, zero, a, zero, b, zero, r, zero
+                )
+            } else if signed && op == "-" {
+                // overflow iff a>=0>b with r<0, or a<0<=b with r>=0
+                format!(
+                    "(not (or (and (bvsge {} {}) (bvslt {} {}) (bvslt {} {})) (and (bvslt {} {}) (bvsge {} {}) (bvsge {} {}))))",
+                    a, zero, b, zero, r, zero, a, zero, b, zero, r, zero
+                )
+            } else if op == "+" {
+                // unsigned add wraps iff the result falls below a
+                format!("(bvuge {} {})", r, a)
+            } else if signed {
+                // *: full-width 128-bit compare (extracting one side
+                // to 64 bits is ill-sorted and parse-fails to E232)
+                format!(
+                    "(= ({} ((_ sign_extend 64) {}) ((_ sign_extend 64) {})) ((_ sign_extend 64) {}))",
+                    bop, a, b, r
+                )
             } else {
-                format!("(= {} {})", hi, lit(0, true))
+                // unsigned *: high half of the zero-extended product is 0
+                format!(
+                    "(= ((_ extract 127 64) ({} ((_ zero_extend 64) {}) ((_ zero_extend 64) {}))) {})",
+                    bop, a, b, zero
+                )
             };
             let fix = "guard against 64-bit overflow (see E152)".to_string();
             self._obligation_with(

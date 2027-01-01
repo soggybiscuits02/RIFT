@@ -15,12 +15,41 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-      - name: Install gcc (native backend) and ziglang (WASI backend)
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install gcc (native backend), ziglang (WASI backend), z3-solver (Tier-2 parity - same solver availability for both engines)
         run: |
           sudo apt-get update -y && sudo apt-get install -y gcc
-          pip install ziglang
+          pip install ziglang z3-solver
+      # Build the Rust binary so the cross-backend tests that need
+      # target/release/rift actually run instead of silently skipping
+      # (tests/test_backends.py skipUnless on RUST_BIN), and so
+      # bench.py --quick includes the Rust rows. Non-fatal here: the
+      # dedicated `rust` job is the hard compile gate; this step's
+      # failure is annotated (check-run annotations) for diagnosis.
+      - name: Build Rust binary (cross-backend tests + bench rows)
+        id: rustbuild
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          export CARGO_TERM_COLOR=never
+          cargo build --release 2>&1 | tee build.log
+      - name: Annotate Rust build errors
+        if: always() && steps.rustbuild.outcome == 'failure'
+        run: |
+          grep -E "(^error(\[|:)|error LNK[0-9]+|unresolved external symbol|undefined symbol)" -A 1 build.log 2>/dev/null | head -60 | grep -v "^--$" | while IFS= read -r line; do
+            printf '%s\n' "$line" | sed 's/%/%25/g' | sed 's/^/::error::/'
+          done || true
       - name: Unit tests (incl. cross-backend interp/native/WASI consistency)
-        run: python -m unittest discover -s tests -v
+        id: unittests
+        run: |
+          set -o pipefail
+          python -m unittest discover -s tests -v 2>&1 | tee unittest.log
+      - name: Annotate unit test failures
+        if: always() && steps.unittests.outcome == 'failure'
+        run: |
+          { grep -E "^(FAIL|ERROR):" -A 20 unittest.log; grep -E "^AssertionError" unittest.log; } 2>/dev/null | head -160 | grep -v "^--$" | while IFS= read -r line; do
+            printf '%s\n' "$line" | sed 's/%/%25/g' | sed 's/^/::error::/'
+          done || true
       - name: Examples check/run/test
         run: |
           for f in examples/*.rf; do
@@ -37,3 +66,192 @@ jobs:
           diff /tmp/hello_wasi.out <(./rift run examples/hello.rf)
       - name: Benchmarks
         run: python bench/bench.py --quick
+  rust:
+    # Hard gate: the Rust workspace must compile and pass its unit
+    # tests on Linux. (Until 2026-12-29 this job did not exist: the
+    # only cargo build in CI was windows-build, which masked a
+    # cross-platform compile error in crates/rift-interp/src/
+    # mutate.rs for months of pushes.) Failures are mirrored into
+    # check-run annotations (::error:: lines) so the first compiler
+    # errors are readable without downloading job logs.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build release binary
+        run: |
+          set -o pipefail
+          export CARGO_TERM_COLOR=never
+          cargo build --release 2>&1 | tee build.log
+      - name: Annotate build errors
+        if: failure()
+        run: |
+          grep -E "(^error(\[|:)|error LNK[0-9]+|unresolved external symbol|undefined symbol)" -A 1 build.log 2>/dev/null | head -60 | grep -v "^--$" | while IFS= read -r line; do
+            printf '%s\n' "$line" | sed 's/%/%25/g' | sed 's/^/::error::/'
+          done || true
+      - name: Cargo test (release)
+        run: |
+          set -o pipefail
+          export CARGO_TERM_COLOR=never
+          cargo test --release 2>&1 | tee test.log
+      - name: Annotate test errors
+        if: failure()
+        run: |
+          grep -E "^(error(\[|:)|test .* FAILED|thread .* panicked|failures:$)" -A 1 test.log 2>/dev/null | head -50 | grep -v "^--$" | while IFS= read -r line; do
+            printf '%s\n' "$line" | sed 's/%/%25/g' | sed 's/^/::error::/'
+          done || true
+      - name: Smoke check + run
+        shell: bash
+        run: |
+          set +e
+          ./target/release/rift check examples/hello.rf > smoke-check.log 2>&1; c1=$?
+          ./target/release/rift run examples/hello.rf > smoke-run.log 2>&1; c2=$?
+          if [ $c1 -ne 0 ]; then
+            echo "::error::smoke check exited $c1"
+            head -20 smoke-check.log | sed 's/%/%25/g' | while IFS= read -r l; do echo "::error::$l"; done
+          fi
+          if [ $c2 -ne 0 ]; then
+            echo "::error::smoke run exited $c2"
+            head -20 smoke-run.log | sed 's/%/%25/g' | while IFS= read -r l; do echo "::error::$l"; done
+          fi
+          exit $(( (c1 != 0) || (c2 != 0) ))
+      - name: Interp bench numbers (annotations)
+        continue-on-error: true
+        shell: bash
+        run: |
+          for f in bench/fib.rf bench/vec_sum.rf; do
+            s=$(date +%s%N)
+            ./target/release/rift run "$f" > /dev/null 2>&1; rc=$?
+            e=$(date +%s%N)
+            echo "::notice::BENCH $f rc=$rc wall_ms=$(( (e - s) / 1000000 ))"
+          done
+          s=$(date +%s%N)
+          out=$(./target/release/rift run bench/map_bench.rf 2>&1); rc=$?
+          e=$(date +%s%N)
+          echo "::notice::MAPBENCH rc=$rc wall_ms=$(( (e - s) / 1000000 )) out=$out"
+          for f in bench/map_int.rf bench/str_loop.rf bench/map20k.rf; do
+            s=$(date +%s%N)
+            out=$(./target/release/rift run "$f" 2>&1); rc=$?
+            e=$(date +%s%N)
+            echo "::notice::DIAG $f rc=$rc wall_ms=$(( (e - s) / 1000000 )) out=$out"
+          done
+          echo "::notice::BINBYTES $(stat -c%s ./target/release/rift)"
+          echo "::notice::VERSION $(./target/release/rift --version)"
+      - name: Daemon cycle bench (numbers as annotations)
+        id: daemonbench
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -o pipefail
+          python3 bench/daemon_bench.py ./target/release/rift 15 2>&1 | tee daemon-bench.log
+      - name: Annotate daemon bench result
+        if: always()
+        shell: bash
+        run: |
+          grep '"median_cycle_ms"' daemon-bench.log 2>/dev/null | head -1 | sed 's/%/%25/g' | sed 's/^/::notice::DAEMONJSON /' || true
+          if [ "${{ steps.daemonbench.outcome }}" = "failure" ]; then
+            tail -5 daemon-bench.log 2>/dev/null | sed 's/%/%25/g' | while IFS= read -r l; do echo "::error::$l"; done
+          fi
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Cold check big corpora (annotations)
+        continue-on-error: true
+        shell: bash
+        run: |
+          python3 bench/gen_latency_corpus.py /tmp/latcorpus
+          for f in big10k big50k; do
+            times=""
+            for i in 1 2 3; do
+              s=$(date +%s%N)
+              RIFT_NO_DAEMON=1 ./target/release/rift check /tmp/latcorpus/$f.rf > /dev/null 2>&1; rc=$?
+              e=$(date +%s%N)
+              times="$times $(( (e - s) / 1000000 ))"
+            done
+            med=$(printf "%s\n" $times | sort -n | sed -n 2p)
+            echo "::notice::COLDCHECK $f.rf lines=$(wc -l < /tmp/latcorpus/$f.rf) rc=$rc median_ms=$med runs_ms=$times"
+          done
+      - name: Blood wasm same-runner comparison (annotations)
+        continue-on-error: true
+        shell: bash
+        run: |
+          grep "model name" /proc/cpuinfo | head -1 | sed 's/%/%25/g' | sed 's/^/::notice::HOSTCPU /' || true
+          cd bench/blood && npm install --silent && node ci_compare.mjs 2>&1 | tee /tmp/blood-compare.log
+          grep 'blood_compare' /tmp/blood-compare.log | sed 's/%/%25/g' | sed 's/^/::notice::BLOODCMP /' || true
+      - name: Blood native (LLVM) + RIFT native lanes (annotations)
+        continue-on-error: true
+        shell: bash
+        run: |
+          set +e
+          ver=$(clang --version 2>/dev/null | sed -n 's/.*version \([0-9][0-9]*\).*/\1/p' | head -1)
+          if [ -z "$ver" ] || [ "$ver" -lt 16 ]; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq clang-18
+            sudo update-alternatives --install /usr/bin/clang clang /usr/bin/clang-18 100 2>/dev/null || true
+          fi
+          mkdir -p /tmp/blood-dist
+          curl -fsSL -o /tmp/blood.tar.gz https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-linux-x86_64.tar.gz
+          echo "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b  /tmp/blood.tar.gz" | sha256sum -c -
+          tar xzf /tmp/blood.tar.gz -C /tmp/blood-dist
+          BB=$(find /tmp/blood-dist -maxdepth 4 -name blood -type f | head -1)
+          echo "::notice::BLOODBIN path=${BB:-NOTFOUND} clang=$(clang --version 2>/dev/null </dev/null | head -1 | sed 's/%/%25/g')"
+          tar tzf /tmp/blood.tar.gz | head -8
+          if [ -n "$BB" ]; then
+            chmod +x "$BB" 2>/dev/null || true
+            test -d /tmp/latcorpus || python3 bench/gen_latency_corpus.py /tmp/latcorpus
+            LATCORPUS=/tmp/latcorpus bash bench/blood/native_bench.sh "$BB" ./target/release/rift 2>&1 | tee /tmp/native-bench.log
+            grep 'blood_native' /tmp/native-bench.log | sed 's/%/%25/g' | sed 's/^{"blood_native": *//; s/^/::notice::BLOODNATIVE /; s/}$//' || true
+            grep 'rift_native' /tmp/native-bench.log | sed 's/%/%25/g' | sed 's/^{"rift_native": *//; s/^/::notice::RIFTNATIVE /; s/}$//' || true
+          fi
+
+  windows-build:
+    # First real Windows compile of the Rust workspace. The AF_UNIX
+    # auto-daemon is stubbed off-unix (in-process check fallback);
+    # stdio dev-mcp is unaffected. Guards the cfg(unix) gating in
+    # crates/ against regressions. Build/smoke failures are mirrored
+    # into check-run annotations so compiler errors are readable
+    # without downloading job logs.
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build release binary
+        shell: bash
+        run: |
+          set -o pipefail
+          export CARGO_TERM_COLOR=never
+          cargo build --release 2>&1 | tee build.log
+      - name: Annotate build errors
+        if: failure()
+        shell: bash
+        run: |
+          grep -E "(^error(\[|:)|error LNK[0-9]+|unresolved external symbol|undefined symbol)" -A 1 build.log 2>/dev/null | head -60 | grep -v "^--$" | while IFS= read -r line; do
+            printf '%s\n' "$line" | sed 's/%/%25/g' | sed 's/^/::error::/'
+          done || true
+      - name: Cargo test (release)
+        shell: bash
+        run: |
+          set -o pipefail
+          export CARGO_TERM_COLOR=never
+          cargo test --release 2>&1 | tee test.log
+      - name: Annotate test errors
+        if: failure()
+        shell: bash
+        run: |
+          grep -E "^(error(\[|:)|test .* FAILED|thread .* panicked|failures:$)" -A 1 test.log 2>/dev/null | head -50 | grep -v "^--$" | while IFS= read -r line; do
+            printf '%s\n' "$line" | sed 's/%/%25/g' | sed 's/^/::error::/'
+          done || true
+      - name: Smoke check + run (in-process; no AF_UNIX daemon on Windows)
+        shell: bash
+        run: |
+          set +e
+          ./target/release/rift.exe check examples/hello.rf > smoke-check.log 2>&1; c1=$?
+          ./target/release/rift.exe run examples/hello.rf > smoke-run.log 2>&1; c2=$?
+          if [ $c1 -ne 0 ]; then
+            echo "::error::smoke check exited $c1"
+            head -20 smoke-check.log | sed 's/%/%25/g' | while IFS= read -r l; do echo "::error::$l"; done
+          fi
+          if [ $c2 -ne 0 ]; then
+            echo "::error::smoke run exited $c2"
+            head -20 smoke-run.log | sed 's/%/%25/g' | while IFS= read -r l; do echo "::error::$l"; done
+          fi
+          exit $(( (c1 != 0) || (c2 != 0) ))
