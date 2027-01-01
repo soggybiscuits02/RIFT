@@ -1274,8 +1274,8 @@ fn main() !IO:
   print(s)
 """
         _lines, err = run_interpreted(src)
-        self.assertTrue(err and err.startswith("ERROR E152 integer overflow"),
-                        f"interp: {err}")
+        self.assertTrue(err is not None and err.code == "E152"
+                        and "overflow" in err.msg, f"interp: {err}")
         path = _build(src, "native")
         _l2, err2, rc = run_native(path)
         self.assertEqual(rc, 1)
@@ -1288,7 +1288,7 @@ fn main() !IO:
   print(xs[5])
 """
         _lines, err = run_interpreted(src)
-        self.assertTrue(err and err.startswith("ERROR E150"), f"interp: {err}")
+        self.assertTrue(err is not None and err.code == "E150", f"interp: {err}")
         path = _build(src, "native")
         _l2, err2, rc = run_native(path)
         self.assertEqual(rc, 1)
