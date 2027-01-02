@@ -326,44 +326,64 @@ def main() -> int:
                 parts.append(f"fn f{i}(v: u64) -> u64:\n  ret {nxt}\n")
             parts.append("fn main() !IO:\n  print(f0(0))\n")
             isrc = "".join(parts)
-            idir = os.path.join(td, "incr")
-            os.makedirs(idir, exist_ok=True)
-            ifp = os.path.join(idir, "prog.rf")
-            with open(ifp, "w") as fh:
-                fh.write(isrc)
             env1 = dict(os.environ, RIFT_NO_DAEMON="1")
 
-            def emit_ms(tag):
-                outp = os.path.join(idir, tag + ".c")
-                t0 = time.perf_counter()
-                subprocess.run([after_bin, "build", ifp, "--emit-c",
-                                "-o", outp], check=True, cwd=idir,
-                               capture_output=True, text=True, env=env1)
-                return round((time.perf_counter() - t0) * 1000.0, 1)
+            def run_lane(binpath, sub):
+                idir = os.path.join(td, sub)
+                os.makedirs(idir, exist_ok=True)
+                ifp = os.path.join(idir, "prog.rf")
+                with open(ifp, "w") as fh:
+                    fh.write(isrc)
 
-            def entry_count():
-                cd = os.path.join(idir, ".rift", "cache")
-                if not os.path.isdir(cd):
-                    return 0
-                return sum(1 for n in os.listdir(cd)
-                           if n.startswith("fn_"))
+                def emit_ms(tag):
+                    outp = os.path.join(idir, tag + ".c")
+                    t0 = time.perf_counter()
+                    subprocess.run([binpath, "build", ifp, "--emit-c",
+                                    "-o", outp], check=True, cwd=idir,
+                                   capture_output=True, text=True, env=env1)
+                    return round((time.perf_counter() - t0) * 1000.0, 1)
 
-            incr = {"fns": nfns + 1}
-            incr["cold_ms"] = emit_ms("cold")
-            incr["entries_cold"] = entry_count()
-            incr["warm_ms"] = min(emit_ms("warm") for _ in range(3))
-            leaf = f"fn f{nfns - 1}(v: u64) -> u64:\n  ret v + 1\n"
-            with open(ifp, "w") as fh:
-                fh.write(isrc.replace(leaf, leaf.replace("v + 1", "v + 2")))
-            incr["edit_ms"] = min(emit_ms("edit") for _ in range(3))
-            incr["entries_after_edit"] = entry_count()
-            results["incr"] = incr
+                def counts():
+                    cd = os.path.join(idir, ".rift", "cache")
+                    out = {"fn_files": 0, "bundle_files": 0, "markers": 0}
+                    if os.path.isdir(cd):
+                        for n in os.listdir(cd):
+                            if n.startswith("fn_"):
+                                out["fn_files"] += 1
+                            elif n.startswith("bundle_"):
+                                out["bundle_files"] += 1
+                            elif n.startswith("item_"):
+                                out["markers"] += 1
+                    return out
+
+                lane = {"fns": nfns + 1}
+                lane["cold_ms"] = emit_ms("cold")
+                lane.update({f"cold_{k}": v for k, v in counts().items()})
+                lane["warm_ms"] = min(emit_ms("warm") for _ in range(3))
+                leaf = f"fn f{nfns - 1}(v: u64) -> u64:\n  ret v + 1\n"
+                with open(ifp, "w") as fh:
+                    fh.write(isrc.replace(leaf,
+                                          leaf.replace("v + 1", "v + 2")))
+                lane["edit_ms"] = min(emit_ms("edit") for _ in range(3))
+                lane.update({f"edit_{k}": v for k, v in counts().items()})
+                return lane
+
+            results["incr"] = run_lane(after_bin, "incr")
+            if before_bin:
+                try:
+                    results["incr_before"] = run_lane(before_bin, "incr_b")
+                except Exception as e:
+                    results["incr_before"] = {
+                        "error": f"{type(e).__name__}: {e}"[:200]}
         except Exception as e:
             results["incr"] = {"error": f"{type(e).__name__}: {e}"[:200]}
         # Separate short line: the rows JSON above exceeds the
         # annotation length limit and its tail (startup/incr)
         # gets truncated by GitHub.
         print("layout_bench_incr " + json.dumps(results.get("incr", {})))
+        if results.get("incr_before") is not None:
+            print("layout_bench_incr_before "
+                  + json.dumps(results["incr_before"]))
     print("layout_bench " + json.dumps(results))
     return 0
 
