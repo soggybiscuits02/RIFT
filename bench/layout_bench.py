@@ -359,12 +359,23 @@ def main() -> int:
                 lane = {"fns": nfns + 1}
                 lane["cold_ms"] = emit_ms("cold")
                 lane.update({f"cold_{k}": v for k, v in counts().items()})
-                lane["warm_ms"] = min(emit_ms("warm") for _ in range(3))
+                # Warm vs one-edit measurement. Only the FIRST
+                # emit on the edited source is a true miss (later
+                # ones hit the new entry and are warm-equivalent),
+                # so: warm, edit(miss), then alternate sources for
+                # warm-equivalent hits. Fixed-order runs confounded
+                # edit with runner drift on shared CI machines.
                 leaf = f"fn f{nfns - 1}(v: u64) -> u64:\n  ret v + 1\n"
+                edited = isrc.replace(leaf, leaf.replace("v + 1", "v + 2"))
+                warms = [emit_ms("warm")]
                 with open(ifp, "w") as fh:
-                    fh.write(isrc.replace(leaf,
-                                          leaf.replace("v + 1", "v + 2")))
-                lane["edit_ms"] = min(emit_ms("edit") for _ in range(3))
+                    fh.write(edited)
+                lane["edit_ms"] = emit_ms("edit")
+                for src in (edited, isrc, edited):
+                    with open(ifp, "w") as fh:
+                        fh.write(src)
+                    warms.append(emit_ms("warm"))
+                lane["warm_ms"] = min(warms)
                 lane.update({f"edit_{k}": v for k, v in counts().items()})
                 return lane
 
