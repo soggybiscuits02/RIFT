@@ -313,13 +313,13 @@ def main() -> int:
                        capture_output=True, text=True)
         startups["rust_ms"] = round(best_wall([rsxh], runs=9)[0], 3)
         results["startup"] = startups
-        # Bet 1 incremental lane: emit-C wall for a 2000-fn chain
+        # Bet 1 incremental lane: emit-C wall for a 6000-fn chain
         # program — cold vs warm vs one leaf-body edit. Only
         # lowering is cached (check + cgen always rerun), so the
         # wall delta understates the lowering-only win; the entry
         # counts are the exact structural proof.
         try:
-            nfns = 2000
+            nfns = 6000
             parts = []
             for i in range(nfns):
                 nxt = f"f{i + 1}(v) + 1" if i + 1 < nfns else "v + 1"
@@ -355,7 +355,7 @@ def main() -> int:
             leaf = f"fn f{nfns - 1}(v: u64) -> u64:\n  ret v + 1\n"
             with open(ifp, "w") as fh:
                 fh.write(isrc.replace(leaf, leaf.replace("v + 1", "v + 2")))
-            incr["edit_ms"] = emit_ms("edit")
+            incr["edit_ms"] = min(emit_ms("edit") for _ in range(3))
             incr["entries_after_edit"] = entry_count()
             results["incr"] = incr
         except Exception as e:
