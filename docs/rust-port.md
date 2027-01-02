@@ -32,7 +32,7 @@ is byte-level:
 - NDJSON diagnostics (span, `have`/`need`, `fix`, candidates)
 - store hashes: `content_hash` = BLAKE2b-128 (16-byte output, hex)
   over canonical formatted item text (`src/rift/store.py`)
-- `.rift/cache` per-symbol entry layout (`fn_<key>.json`), keyed
+- `.rift/cache` per-symbol entry layout (`shard_<hh>.json`), keyed
   by `CACHE_VERSION` (`rir-v13`, mirrored in `src/rift/cli.py` and
   `crates/rift-interp/src/lib.rs` + `cache.rs` — bump both together)
 - slice/map text, MCP/dev-mcp tool results, agent-mode JSON records

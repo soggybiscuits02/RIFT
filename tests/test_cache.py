@@ -1,9 +1,11 @@
 """Per-symbol RIR cache (Bet 1): `lower_cached` writes one
-`.rift/cache/fn_<key>.json` entry per top-level fn. A body-only
+entry per top-level fn (sharded `.rift/cache/shard_<hh>.json`).
+A body-only
 edit rebuilds only its own entry; interface/type edits rebuild
 exactly their (transitive) users; cached output always equals a
 fresh `lower_program`. Mirrored in crates/rift-interp (cache.rs).
 """
+import json
 import os
 import sys
 import tempfile
@@ -27,10 +29,18 @@ def load(src, module="main"):
 
 
 def fn_entries(root):
+    """Entry keys across all shard files."""
     d = os.path.join(root, ".rift", "cache")
-    if not os.path.isdir(d):
-        return set()
-    return {n for n in os.listdir(d) if n.startswith("fn_")}
+    keys = set()
+    if os.path.isdir(d):
+        for n in os.listdir(d):
+            if n.startswith("shard_"):
+                try:
+                    with open(os.path.join(d, n)) as fh:
+                        keys.update(json.load(fh))
+                except Exception:
+                    pass
+    return keys
 
 
 def strip_spans(x):
@@ -155,9 +165,12 @@ fn main() !IO:
         decls, dirty = _cache_plan(prog)
         self.assertFalse(dirty)
         for _mod, _decl, _sym, _ik, key in decls:
-            p = os.path.join(self.root, ".rift", "cache", f"fn_{key}.json")
+            p = os.path.join(self.root, ".rift", "cache", f"shard_{key[:2]}.json")
+            with open(p) as fh:
+                data = json.load(fh)
+            data[key] = {"key": key, "fns": {"bogus::x": {}}}
             with open(p, "w") as fh:
-                fh.write('{"key": "' + key + '", "fns": {"bogus::x": {}}}')
+                json.dump(data, fh)
         fns2, hit, _k2, _b2 = self.cached(SRC)
         self.assertFalse(hit)
         self.assertEqual(fns2, fns)

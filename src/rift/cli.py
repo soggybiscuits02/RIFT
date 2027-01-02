@@ -22,7 +22,7 @@ from .lexer import LexError
 from .dialect import normalize_for_fix, normalize_source, parse_source_dialect
 from .parser import ParseError, parse_source
 from .runtime import Ctx, RiftTrap
-from .store import ItemStore, cache_get, cache_put, content_hash
+from .store import ItemStore, cache_dir_for, cache_get, cache_put, content_hash
 
 CACHE_VERSION = "rir-v13"  # bump whenever RIR lowering or runtime semantics change
 
@@ -316,7 +316,7 @@ def emit_diags(diags, filemap, agent):
 
 
 # ---------------------------------------------------------- per-symbol cache
-# Bet 1: one `.rift/cache/fn_<key>.json` entry per top-level fn,
+# Bet 1: one entry per top-level fn in `.rift/cache/shard_<hh>.json` (256 shards),
 # keyed by the fn's own formatted-text hash plus interface hashes
 # of referenced symbols (bodyless header + canonicalised checker
 # FnSig + signature type definitions; full definition for types).
@@ -617,8 +617,22 @@ def lower_cached(prog, checker, root, files):
     fns = {}
     hit_all = True
     lw = Lowerer(prog, checker)
+    # Sharded store: 256 files shard_<hh>.json (hh = key prefix),
+    # each {key: payload}. Lazy-load per shard; flush dirty shards
+    # once at the end. Markers write-if-missing (rewriting every
+    # marker per run measured slower than all other phases).
+    shards = {}
+    dirty_shards = set()
+
+    def shard_entries(hh):
+        if hh not in shards:
+            data = cache_get(root, "shard_" + hh)
+            shards[hh] = data if isinstance(data, dict) else {}
+        return shards[hh]
+
     for mod, decl, sym, _item_key, key in decls:
-        entry = cache_get(root, "fn_" + key)
+        entries = shard_entries(key[:2])
+        entry = entries.get(key)
         if entry and entry.get("key") == key and _fn_group_ok(entry.get("fns") or {}, sym):
             fns.update(entry["fns"])
             continue
@@ -631,14 +645,20 @@ def lower_cached(prog, checker, root, files):
             fn.pop("_next_block", None)
             run_perceus_pass(fn)
             run_fuel_pass(fn)
-        try:
-            cache_put(root, "fn_" + key, {"key": key, "fns": group})
-        except OSError:
-            pass
+        entries[key] = {"key": key, "fns": group}
+        dirty_shards.add(key[:2])
         fns.update(group)
-    try:  # per-item markers for `check` cache stats
+    try:
+        for hh in dirty_shards:
+            cache_put(root, "shard_" + hh, shards[hh])
+    except OSError:
+        pass
+    try:  # per-item markers for `check` cache stats (write-if-missing)
+        cdir = cache_dir_for(root)
         for k in keys:
-            cache_put(root, "item_" + content_hash(CACHE_VERSION + "|" + k), {"key": k})
+            marker = "item_" + content_hash(CACHE_VERSION + "|" + k)
+            if not os.path.exists(os.path.join(cdir, marker + ".json")):
+                cache_put(root, marker, {"key": k})
     except OSError:
         pass
     # Native-binary cache tag: entry keys cover dep interfaces, so
@@ -649,8 +669,9 @@ def lower_cached(prog, checker, root, files):
 
 def cache_stats(keys, root):
     hits = 0
+    cdir = cache_dir_for(root)
     for k in keys:
-        if cache_get(root, "item_" + content_hash(k)) is not None:
+        if os.path.exists(os.path.join(cdir, "item_" + content_hash(k) + ".json")):
             hits += 1
     return hits, len(keys) - hits
 

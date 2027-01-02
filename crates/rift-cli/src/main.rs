@@ -42,7 +42,7 @@ use rift_core::loader::{
     spec_lock_diags, store_for, target_dir, LoadError, LoadedProgram,
 };
 use rift_core::parser::SourceError;
-use rift_core::store::{cache_get, PatchError};
+use rift_core::store::{cache_dir_for, PatchError};
 use rift_core::types::{prepare_program, Checker, Prog};
 
 use rift_interp::machine::Machine;
@@ -273,7 +273,10 @@ fn cache_stats(loaded: &LoadedProgram) -> (i128, i128) {
                 );
                 total += 1;
                 let kk = content_hash(&format!("{}|{}", rift_interp::CACHE_VERSION, k));
-                if cache_get(&loaded.root, &format!("item_{}", kk)).is_some() {
+                if std::path::Path::new(&cache_dir_for(&loaded.root))
+                    .join(format!("item_{}.json", kk))
+                    .exists()
+                {
                     hits += 1;
                 }
             }

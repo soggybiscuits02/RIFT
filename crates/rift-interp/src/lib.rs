@@ -45,8 +45,9 @@ pub use cache::fn_cache_keys;
 /// `cli.lower_cached`: per-symbol-cache keyed lowering (Bet 1).
 /// Returns the ordered (symbol, RirFn) list exactly as
 /// `lower_program` produces, reading/writing the same
-/// `.rift/cache` files as the Python oracle: one `fn_<key>.json`
-/// entry per top-level fn (owner + its synthetics), keyed by the
+/// `.rift/cache` files as the Python oracle: one entry per
+/// top-level fn (owner + its synthetics) in 256 sharded files
+/// `shard_<hh>.json` (hh = key prefix), keyed by the
 /// fn's own text plus the interface hashes of everything it
 /// references (see `cache.rs`), plus legacy per-item markers for
 /// `check` cache stats. Misses lower through one shared
@@ -77,21 +78,35 @@ pub fn lower_cached(
     let mut out: Vec<(String, RirFn)> = Vec::new();
     let mut lw = rift_rir::Lowerer::new(&checker.prog, checker);
     let cache_dir = cache_dir_for(root);
+    // Sharded entry store: 256 files `shard_<hh>.json` (hh = first
+    // two hex chars of the entry key), each a JSON object mapping
+    // entry key -> payload. Shards load lazily on first need and
+    // flush once per dirty shard at the end, so a warm run reads
+    // fast and an edit run writes one shard plus any new markers.
+    // (Measured on the incr lane: at 6001 fns, JSON parse of all
+    // entries cost ~35 ms while rewriting 6001 marker files cost
+    // 274-1153 ms — hence write-if-missing markers below.)
+    let mut shards: HashMap<String, Vec<(String, Json)>> = HashMap::new();
+    let mut dirty_shards: std::collections::HashSet<String> = Default::default();
     for d in &plan.decls {
-        // Hit probe: read + parse split (the IO-vs-JSON question),
-        // otherwise untimed-equivalent to `cache_get`.
-        let entry_path = std::path::Path::new(&cache_dir)
-            .join(format!("fn_{}.json", d.key));
-        let t_r = std::time::Instant::now();
-        let text = std::fs::read_to_string(&entry_path).ok();
-        hit_read_ms += t_r.elapsed().as_secs_f64() * 1000.0;
-        let entry = text.and_then(|t| {
-            let t_p = std::time::Instant::now();
-            let j = Json::parse(&t).ok();
-            hit_parse_ms += t_p.elapsed().as_secs_f64() * 1000.0;
-            j
+        let hh = d.key[..2].to_string();
+        let entries = shards.entry(hh.clone()).or_insert_with(|| {
+            let p = std::path::Path::new(&cache_dir).join(format!("shard_{}.json", hh));
+            let t_r = std::time::Instant::now();
+            let text = std::fs::read_to_string(&p).ok();
+            hit_read_ms += t_r.elapsed().as_secs_f64() * 1000.0;
+            match text.and_then(|t| {
+                let t_p = std::time::Instant::now();
+                let j = Json::parse(&t).ok();
+                hit_parse_ms += t_p.elapsed().as_secs_f64() * 1000.0;
+                j
+            }) {
+                Some(Json::Object(pairs)) => pairs,
+                _ => Vec::new(),
+            }
         });
-        if let Some(entry) = entry {
+        let hit = entries.iter().find(|(k, _)| k == &d.key).map(|(_, v)| v.clone());
+        if let Some(entry) = hit {
             if entry.get("key") == Some(&Json::Str(d.key.clone())) {
                 if let Some(fns_json) = entry.get("fns") {
                     let t_c = std::time::Instant::now();
@@ -126,26 +141,45 @@ pub fn lower_cached(
                 ),
             ),
         ]);
-        let t_w = std::time::Instant::now();
-        cache_put(root, &format!("fn_{}", d.key), &payload);
-        entry_write_ms += t_w.elapsed().as_secs_f64() * 1000.0;
+        // Replace any stale same-key payload, else append.
+        match entries.iter_mut().find(|(k, _)| k == &d.key) {
+            Some(slot) => slot.1 = payload,
+            None => entries.push((d.key.clone(), payload)),
+        }
+        dirty_shards.insert(hh);
         out.extend(group);
     }
-    let t_mk = std::time::Instant::now();
-    for d in &plan.decls {
+    let t_w = std::time::Instant::now();
+    for hh in &dirty_shards {
         cache_put(
             root,
-            &format!(
-                "item_{}",
-                content_hash(&format!("{}|{}", CACHE_VERSION, d.item_key))
-            ),
-            &Json::Object(vec![("key".to_string(), Json::Str(d.item_key.clone()))]),
+            &format!("shard_{}", hh),
+            &Json::Object(shards[hh].clone()),
         );
+    }
+    entry_write_ms = t_w.elapsed().as_secs_f64() * 1000.0;
+    // Markers for `check` stats: filename is content-derived, so
+    // write only when missing (rewriting 6001 markers per run
+    // measured slower than all other phases combined).
+    let t_mk = std::time::Instant::now();
+    for d in &plan.decls {
+        let marker = format!(
+            "item_{}",
+            content_hash(&format!("{}|{}", CACHE_VERSION, d.item_key))
+        );
+        let marker_path = std::path::Path::new(&cache_dir).join(format!("{}.json", marker));
+        if !marker_path.exists() {
+            cache_put(
+                root,
+                &marker,
+                &Json::Object(vec![("key".to_string(), Json::Str(d.item_key.clone()))]),
+            );
+        }
     }
     let marker_write_ms = t_mk.elapsed().as_secs_f64() * 1000.0;
     if timing {
         eprintln!(
-            "RIFTTIMING plan_ms={:.1} hit_read_ms={:.1} hit_parse_ms={:.1} recon_ms={:.1} miss_lower_ms={:.1} entry_write_ms={:.1} marker_write_ms={:.1} lower_total_ms={:.1}",
+            "RIFTTIMING plan_ms={:.1} hit_read_ms={:.1} hit_parse_ms={:.1} recon_ms={:.1} miss_lower_ms={:.1} entry_write_ms={:.1} marker_write_ms={:.1} dirty_shards={} lower_total_ms={:.1}",
             plan_ms,
             hit_read_ms,
             hit_parse_ms,
@@ -153,6 +187,7 @@ pub fn lower_cached(
             miss_lower_ms,
             entry_write_ms,
             marker_write_ms,
+            dirty_shards.len(),
             t_all.elapsed().as_secs_f64() * 1000.0
         );
     }

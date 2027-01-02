@@ -936,11 +936,11 @@ impl DevMcp {
                                 rift_interp::CACHE_VERSION,
                                 k
                             ));
-                            if rift_core::store::cache_get(
+                            if std::path::Path::new(&rift_core::store::cache_dir_for(
                                 &loaded.root,
-                                &format!("item_{}", kk),
-                            )
-                            .is_some()
+                            ))
+                            .join(format!("item_{}.json", kk))
+                            .exists()
                             {
                                 cache_hits += 1;
                             }

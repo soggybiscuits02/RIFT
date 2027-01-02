@@ -93,7 +93,7 @@ here. Deterministic across platforms; traps unwind as `E901`.
 **Content-addressed everything.** The item store indexes top-level
 symbols by exact byte spans (column-0 invariant). `slice`, `patch`
 (`E090` stale-hash guard), `map`, and the RIR cache
-(`.rift/cache/fn_<hash>.json`, one entry per top-level fn keyed by
+(`.rift/cache/shard_<hh>.json`, one entry per top-level fn keyed by
 its canonical-formatted text hash + the interface hashes of the
 symbols it references + an IR version) all derive from that one
 index. A body-only edit rebuilds only its own entry; interface

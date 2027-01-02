@@ -357,13 +357,16 @@ def main() -> int:
 
                 def counts():
                     cd = os.path.join(idir, ".rift", "cache")
-                    out = {"fn_files": 0, "bundle_files": 0, "markers": 0}
+                    out = {"shards": 0, "entries": 0, "markers": 0}
                     if os.path.isdir(cd):
                         for n in os.listdir(cd):
-                            if n.startswith("fn_"):
-                                out["fn_files"] += 1
-                            elif n.startswith("bundle_"):
-                                out["bundle_files"] += 1
+                            if n.startswith("shard_"):
+                                out["shards"] += 1
+                                try:
+                                    with open(os.path.join(cd, n)) as fh:
+                                        out["entries"] += len(json.load(fh))
+                                except Exception:
+                                    pass
                             elif n.startswith("item_"):
                                 out["markers"] += 1
                     return out

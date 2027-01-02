@@ -1,5 +1,5 @@
-//! Per-symbol RIR cache (Bet 1): one `.rift/cache/fn_<key>.json`
-//! entry per top-level fn. Cold output equals `lower_program`
+//! Per-symbol RIR cache (Bet 1): one entry per top-level fn in
+//! sharded `.rift/cache/shard_<hh>.json` files. Cold output equals `lower_program`
 //! byte-for-byte; warm runs hit every entry; a body-only edit
 //! rebuilds only its own entry; a type edit rebuilds its users
 //! but not their callers. Mirrors tests/test_cache.py.
@@ -53,14 +53,21 @@ fn lower(dir: &Path, file: &Path) -> Vec<(String, rift_rir::RirFn)> {
     lower_cached(&loaded.checker, dir.to_str().unwrap())
 }
 
+/// Entry keys across all shard files.
 fn fn_entries(root: &Path) -> BTreeSet<String> {
     let d = root.join(".rift").join("cache");
     let mut out = BTreeSet::new();
     if let Ok(rd) = std::fs::read_dir(&d) {
         for e in rd.flatten() {
             let n = e.file_name().to_string_lossy().into_owned();
-            if n.starts_with("fn_") {
-                out.insert(n);
+            if n.starts_with("shard_") {
+                if let Ok(text) = std::fs::read_to_string(e.path()) {
+                    if let Ok(Json::Object(pairs)) = Json::parse(&text) {
+                        for (k, _) in pairs {
+                            out.insert(k);
+                        }
+                    }
+                }
             }
         }
     }

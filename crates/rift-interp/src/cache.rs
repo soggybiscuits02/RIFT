@@ -1,6 +1,6 @@
 //! Per-symbol RIR cache keys — Rust twin of the derivation in
 //! `src/rift/cli.py`; keep the two byte-identical so both engines
-//! share `.rift/cache/fn_<key>.json` entries.
+//! share `.rift/cache/shard_<hh>.json` entries (256 shards).
 //!
 //! Each top-level fn gets one entry keyed by
 //!   hash("rir-v13|<sym>|<own>|<dep>=<hash>|...")
