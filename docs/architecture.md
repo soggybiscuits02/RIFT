@@ -93,9 +93,13 @@ here. Deterministic across platforms; traps unwind as `E901`.
 **Content-addressed everything.** The item store indexes top-level
 symbols by exact byte spans (column-0 invariant). `slice`, `patch`
 (`E090` stale-hash guard), `map`, and the RIR cache
-(`.rift/cache/bundle_<hash>.json`, keyed by canonical-formatted
-item hashes + an IR version) all derive from that one index.
-Comment/whitespace-only edits hash identically and hit cache.
+(`.rift/cache/fn_<hash>.json`, one entry per top-level fn keyed by
+its canonical-formatted text hash + the interface hashes of the
+symbols it references + an IR version) all derive from that one
+index. A body-only edit rebuilds only its own entry; interface
+and type-definition edits rebuild their users. Comment/
+whitespace-only edits hash identically and hit cache (hit
+entries keep the spans of the run that stored them).
 
 **Diagnostics as protocol.** Every Tier-0 diagnostic carries
 `have`/`need` and, where a mechanical edit exists, a `fix`

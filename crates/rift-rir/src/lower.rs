@@ -242,15 +242,23 @@ impl<'a> Lowerer<'a> {
             }
         }
         for (mod_name, decl) in &decls {
-            if decl.is_extern {
-                self.lower_extern(mod_name, decl);
-            } else if decl.is_async && decl.kind == "fn" {
-                self.lower_async(mod_name, decl);
-            } else {
-                self.lower_fn(mod_name, decl, None, None, false);
-            }
+            self.lower_decl(mod_name, decl);
         }
         std::mem::take(&mut self.fns)
+    }
+
+    /// Lower one top-level decl (the per-symbol-cache entry unit):
+    /// dispatches extern/async/plain exactly like `lower_program`,
+    /// appending the decl's fn group (owner + synthetics) to
+    /// `self.fns` in lowering order.
+    pub fn lower_decl(&mut self, mod_name: &str, decl: &FnDef) {
+        if decl.is_extern {
+            self.lower_extern(mod_name, decl);
+        } else if decl.is_async && decl.kind == "fn" {
+            self.lower_async(mod_name, decl);
+        } else {
+            self.lower_fn(mod_name, decl, None, None, false);
+        }
     }
 
     fn lower_extern(&mut self, mod_name: &str, decl: &FnDef) {

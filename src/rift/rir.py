@@ -107,17 +107,23 @@ class Lowerer:
         for mod, f in self.prog.modules.items():
             for it in f.items:
                 if type(it).__name__ == "FnDef":
-                    if getattr(it, "is_extern", False):
-                        self.lower_extern(mod, it)
-                    elif getattr(it, "is_async", False) and it.kind == "fn":
-                        self.lower_async(mod, it)
-                    else:
-                        self.lower_fn(mod, it)
+                    self.lower_decl(mod, it)
         # strip compiler counters from output
         for fn in self.fns.values():
             fn.pop("_next_val", None)
             fn.pop("_next_block", None)
         return self.fns
+
+    def lower_decl(self, mod, decl):
+        """Lower one top-level decl (the per-symbol-cache entry
+        unit), appending its fn group to self.fns. Dispatches
+        extern/async/plain exactly like lower_program."""
+        if getattr(decl, "is_extern", False):
+            self.lower_extern(mod, decl)
+        elif getattr(decl, "is_async", False) and decl.kind == "fn":
+            self.lower_async(mod, decl)
+        else:
+            self.lower_fn(mod, decl)
 
     def lower_extern(self, mod, decl):
         """extern fn -> stub RIR fn marked with the C symbol; interp

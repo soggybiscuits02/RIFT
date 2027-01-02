@@ -26,9 +26,11 @@ Breaking one of these is a wrong change, however green the tests look.
    is for diffing only, never hashed.
 5. **`CACHE_VERSION` bumps on any RIR shape or runtime-semantics change — in
    BOTH engines** (`src/rift/cli.py` and `crates/rift-interp/src/lib.rs`;
-   currently `rir-v12`). Stale caches mask lowering bugs. After a bump,
+   currently `rir-v13`). Stale caches mask lowering bugs. After a bump,
    clear `~/.rift/cache` when probing native builds by hand. (The v0.5
-   Rust-only battery deliberately kept `rir-v12`; see spec §11.)
+   Rust-only battery deliberately kept `rir-v12`; see spec §11.
+   `rir-v13` switched the cache from whole-program bundles to
+   per-symbol entries.)
 6. **Golden freshness.** AST, `fmt` output, token spans, or diagnostic
    shapes changed → run `python3 tests/export_golden.py` and commit the
    regenerated `tests/golden/corpus.json` (`TestGoldenOracle` fails

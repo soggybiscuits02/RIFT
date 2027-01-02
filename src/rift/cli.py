@@ -9,6 +9,7 @@ spans, have/need, and machine-applicable fixes. Exit codes: 0 ok,
 from __future__ import annotations
 
 import argparse
+import copy
 import io
 import json
 import os
@@ -16,14 +17,14 @@ import sys
 import time
 import zipfile
 
-from .fmt import format_file, format_item, format_source
+from .fmt import format_file, format_item, format_source, format_type
 from .lexer import LexError
 from .dialect import normalize_for_fix, normalize_source, parse_source_dialect
 from .parser import ParseError, parse_source
 from .runtime import Ctx, RiftTrap
 from .store import ItemStore, cache_get, cache_put, content_hash
 
-CACHE_VERSION = "rir-v12"  # bump whenever RIR lowering or runtime semantics change
+CACHE_VERSION = "rir-v13"  # bump whenever RIR lowering or runtime semantics change
 
 try:
     import _bundle as _bundled_module
@@ -314,34 +315,336 @@ def emit_diags(diags, filemap, agent):
             eprint(d.human(f))
 
 
-def lower_cached(prog, checker, root, files):
-    from .rir import lower_program
+# ---------------------------------------------------------- per-symbol cache
+# Bet 1: one `.rift/cache/fn_<key>.json` entry per top-level fn,
+# keyed by the fn's own formatted-text hash plus interface hashes
+# of referenced symbols (bodyless header + canonicalised checker
+# FnSig + signature type definitions; full definition for types).
+# Dependency edges are a token superset over AST + formatted text
+# + resolved-signature type names, resolving to *all* same-short-
+# name symbols. A body-only edit rebuilds only its own entry;
+# interface/type edits rebuild all users. CACHE_VERSION must be
+# bumped whenever lowering semantics change, otherwise stale RIR
+# entries survive code fixes. Rust twin:
+# crates/rift-interp/src/cache.rs — keep derivations identical.
 
-    keys = []
-    for mod, f in sorted(prog.modules.items()):
+def _push_segments(text, out):
+    cur = []
+    for ch in str(text):
+        if ch.isalnum() or ch == "_":
+            cur.append(ch)
+        elif cur:
+            out.add("".join(cur))
+            cur = []
+    if cur:
+        out.add("".join(cur))
+
+
+def _expr_tokens(e, out):
+    if e.kind in ("var", "field", "binop", "unop") and isinstance(e.value, str):
+        _push_segments(e.value, out)
+    for a in e.args:
+        _push_segments(a, out)
+    if e.a is not None:
+        _expr_tokens(e.a, out)
+    if e.b is not None:
+        _expr_tokens(e.b, out)
+    for it in e.items:
+        _item_tokens(it, out)
+    for p in e.params:
+        out.add(p.name)
+        if p.ty is not None:
+            _push_segments(format_type(p.ty), out)
+    if e.body is not None:
+        _expr_tokens(e.body, out)
+
+
+def _item_tokens(it, out):
+    # Expr | (Expr, Expr) dict pair | (Pattern, payload, is_block)
+    if isinstance(it, tuple):
+        if len(it) == 3 and type(it[0]).__name__ == "Pattern":
+            _case_tokens(it, out)
+        else:
+            for x in it:
+                _expr_tokens(x, out)
+        return
+    _expr_tokens(it, out)
+
+
+def _pattern_tokens(p, out):
+    if isinstance(p.value, str):
+        _push_segments(p.value, out)
+    for a in p.args:
+        _pattern_tokens(a, out)
+
+
+def _case_tokens(c, out):
+    pattern, payload, _is_block = c
+    _pattern_tokens(pattern, out)
+    if isinstance(payload, list):
+        for s in payload:
+            _stmt_tokens(s, out)
+    elif payload is not None:
+        _expr_tokens(payload, out)
+
+
+def _stmt_tokens(s, out):
+    if s.name:
+        _push_segments(s.name, out)
+    if s.ty is not None:
+        _push_segments(format_type(s.ty), out)
+    if s.expr is not None:
+        _expr_tokens(s.expr, out)
+    if s.cond is not None:
+        _expr_tokens(s.cond, out)
+    if s.target is not None:
+        _expr_tokens(s.target, out)
+    for t in s.then:
+        _stmt_tokens(t, out)
+    for t in s.els:
+        _stmt_tokens(t, out)
+    for c in s.cases:
+        _case_tokens(c, out)
+
+
+def _fn_tokens(decl, out):
+    out.add(decl.name)
+    for p in decl.params:
+        out.add(p.name)
+        if p.ty is not None:
+            _push_segments(format_type(p.ty), out)
+        for a in p.attrs:
+            out.add(a.name)
+            for t in a.args:
+                _push_segments(t, out)
+    for gname, bound in decl.generics:
+        out.add(gname)
+        _push_segments(bound, out)
+    if decl.ret is not None:
+        _push_segments(format_type(decl.ret), out)
+    if decl.err_ty is not None:
+        _push_segments(format_type(decl.err_ty), out)
+    for a in decl.attrs:
+        out.add(a.name)
+        for t in a.args:
+            _push_segments(t, out)
+    for e in decl.reqs:
+        _expr_tokens(e, out)
+    for e in decl.enss:
+        _expr_tokens(e, out)
+    for s in decl.body:
+        _stmt_tokens(s, out)
+
+
+def _ty_names(ty, out):
+    """Type names in a resolved checker type (inference may name
+    types the AST never mentions)."""
+    if not isinstance(ty, tuple) or not ty:
+        return
+    k = ty[0]
+    if k in ("struct", "enum"):
+        out.add(ty[1])
+    elif k == "refined":
+        if ty[4]:
+            out.add(ty[4])
+        _ty_names(ty[1], out)
+    elif k in ("list", "opt", "set", "vec", "mutex", "task"):
+        _ty_names(ty[1], out)
+    elif k == "fn":
+        for p in ty[1]:
+            _ty_names(p, out)
+        _ty_names(ty[2], out)
+    elif k in ("dict", "result"):
+        _ty_names(ty[1], out)
+        _ty_names(ty[2], out)
+
+
+def _ty_canon(ty, vars_):
+    k = ty[0]
+    if k == "int":
+        return ("i" if ty[1] else "u") + str(ty[2])
+    if k == "float":
+        return f"f{ty[1]}"
+    if k in ("bool", "str", "bytes", "void", "any", "ptr"):
+        return k
+    if k == "var":
+        if ty[1] not in vars_:
+            vars_[ty[1]] = len(vars_)
+        return f"'t{vars_[ty[1]]}"
+    if k == "list":
+        return f"[{_ty_canon(ty[1], vars_)}]"
+    if k == "opt":
+        return f"{_ty_canon(ty[1], vars_)}?"
+    if k == "struct":
+        return f"struct:{ty[1]}"
+    if k == "enum":
+        return f"enum:{ty[1]}({','.join(ty[2])})"
+    if k == "refined":
+        lo, hi = ty[2]
+        return f"ref:{_ty_canon(ty[1], vars_)}@{lo}..{hi}#{ty[3]}#{ty[4]}"
+    if k == "vec":
+        return f"vec[{_ty_canon(ty[1], vars_)},{ty[2]}]"
+    if k == "mutex":
+        return f"mutex[{_ty_canon(ty[1], vars_)},{ty[2]}]"
+    if k == "task":
+        return f"task[{_ty_canon(ty[1], vars_)};{','.join(sorted(ty[2]))}]"
+    if k == "fn":
+        return f"fn({','.join(_ty_canon(p, vars_) for p in ty[1])})->{_ty_canon(ty[2], vars_)}"
+    if k == "dict":
+        return f"map[{_ty_canon(ty[1], vars_)},{_ty_canon(ty[2], vars_)}]"
+    if k == "set":
+        return f"set[{_ty_canon(ty[1], vars_)}]"
+    if k == "result":
+        return f"result[{_ty_canon(ty[1], vars_)},{_ty_canon(ty[2], vars_)}]"
+    return str(ty)
+
+
+def _sig_canon(sig):
+    vars_ = {}
+    parts = [f"{name}:{_ty_canon(ty, vars_)}:{own}:{1 if secret else 0}"
+             for (name, ty, own, secret) in sig.params]
+    s = ",".join(parts) + "->" + _ty_canon(sig.ret, vars_) + "|err:"
+    if sig.err_ty is not None:
+        s += _ty_canon(sig.err_ty, vars_)
+    s += "|eff:" + ",".join(sorted(sig.effects)) + "|own:" + sig.ret_own
+    return s
+
+
+def _iface_hash(prog, decl, sym, type_hash, short_types):
+    sig = prog.fns.get(sym)
+    if sig is None:
+        return None
+    header = copy.copy(decl)
+    header.body = []
+    inp = format_item(header) + "|sig:" + _sig_canon(sig)
+    toks = set()
+    for p in decl.params:
+        if p.ty is not None:
+            _push_segments(format_type(p.ty), toks)
+    if decl.ret is not None:
+        _push_segments(format_type(decl.ret), toks)
+    if decl.err_ty is not None:
+        _push_segments(format_type(decl.err_ty), toks)
+    th = []
+    for t in toks:
+        for q in short_types.get(t, ()):
+            th.append(type_hash[q])
+    th.sort()
+    inp += "|ty:" + "|".join(th)
+    return content_hash(inp)
+
+
+def _cache_plan(prog):
+    """(decls, dirty) — decls are (mod, decl, sym, item_key, key)
+    in lowering order. Dirty = ambiguous program shape (duplicate
+    definitions, missing FnSig): serve nothing, full-lower."""
+    type_hash = {}
+    short_types = {}
+    raw = []
+    seen = set()
+    dirty = False
+    for mod, f in prog.modules.items():
         for it in f.items:
-            if type(it).__name__ == "FnDef":
-                keys.append(f"{mod}::{it.name}=" + content_hash(format_item(it)))
-    # CACHE_VERSION must be bumped whenever lowering semantics change,
-    # otherwise stale RIR bundles survive code fixes.
-    bundle_key = content_hash(CACHE_VERSION + "|" + "|".join(sorted(keys)))
-    cached = cache_get(root, "bundle_" + bundle_key)
-    if cached and "fns" in cached:
-        try:  # backfill per-item markers for `check` cache stats
-            for k in keys:
-                cache_put(root, "item_" + content_hash(CACHE_VERSION + "|" + k), {"key": k})
+            tname = type(it).__name__
+            if tname in ("TypeDef", "EnumDef"):
+                q = f"{mod}::{it.name}"
+                if q in type_hash:
+                    dirty = True
+                type_hash[q] = content_hash(format_item(it))
+                short_types.setdefault(it.name, []).append(q)
+            elif tname == "FnDef":
+                sym = f"{mod}::{it.name}"
+                if sym in seen:
+                    dirty = True
+                seen.add(sym)
+                raw.append((mod, it, sym, content_hash(format_item(it))))
+    short_fns = {}
+    for _mod, decl, sym, _own in raw:
+        short_fns.setdefault(decl.name, []).append(sym)
+    ifaces = {}
+    for _mod, decl, sym, _own in raw:
+        h = _iface_hash(prog, decl, sym, type_hash, short_types)
+        if h is None:
+            dirty = True
+            h = ""
+        ifaces[sym] = h
+    decls = []
+    for mod, decl, sym, own in raw:
+        tokens = set()
+        _fn_tokens(decl, tokens)
+        _push_segments(format_item(decl), tokens)
+        sig = prog.fns.get(sym)
+        if sig is not None:
+            for (_n, ty, _o, _s) in sig.params:
+                _ty_names(ty, tokens)
+            _ty_names(sig.ret, tokens)
+            if sig.err_ty is not None:
+                _ty_names(sig.err_ty, tokens)
+        deps = set()
+        for t in tokens:
+            for q in short_fns.get(t, ()):
+                if q != sym:
+                    deps.add(f"fn:{q}={ifaces[q]}")
+            for q in short_types.get(t, ()):
+                deps.add(f"ty:{q}={type_hash[q]}")
+        key = content_hash("|".join([CACHE_VERSION, sym, own, "|".join(sorted(deps))]))
+        decls.append((mod, decl, sym, f"{sym}={own}", key))
+    return decls, dirty
+
+
+def _fn_group_ok(fns, owner):
+    if not fns or owner not in fns:
+        return False
+    for s in fns:
+        if s == owner:
+            continue
+        if not s.startswith(owner):
+            return False
+        rest = s[len(owner):]
+        if not (rest.startswith("::") or rest.startswith("__poll")):
+            return False
+    return True
+
+
+def lower_cached(prog, checker, root, files):
+    from .rir import Lowerer, lower_program, run_fuel_pass, run_perceus_pass
+
+    decls, dirty = _cache_plan(prog)
+    keys = [d[3] for d in decls]
+    if dirty:
+        bundle_key = content_hash(CACHE_VERSION + "|" + "|".join(sorted(keys)))
+        return lower_program(prog, checker), False, keys, bundle_key
+    fns = {}
+    hit_all = True
+    lw = Lowerer(prog, checker)
+    for mod, decl, sym, _item_key, key in decls:
+        entry = cache_get(root, "fn_" + key)
+        if entry and entry.get("key") == key and _fn_group_ok(entry.get("fns") or {}, sym):
+            fns.update(entry["fns"])
+            continue
+        hit_all = False
+        lw.fns = {}
+        lw.lower_decl(mod, decl)
+        group = lw.fns
+        for fn in group.values():
+            fn.pop("_next_val", None)
+            fn.pop("_next_block", None)
+            run_perceus_pass(fn)
+            run_fuel_pass(fn)
+        try:
+            cache_put(root, "fn_" + key, {"key": key, "fns": group})
         except OSError:
             pass
-        return cached["fns"], True, keys, bundle_key
-    fns = lower_program(prog, checker)
-    try:
-        cache_put(root, "bundle_" + bundle_key, {"fns": fns})
+        fns.update(group)
+    try:  # per-item markers for `check` cache stats
         for k in keys:
-            kk = content_hash(CACHE_VERSION + "|" + k)
-            cache_put(root, "item_" + kk, {"key": k})
+            cache_put(root, "item_" + content_hash(CACHE_VERSION + "|" + k), {"key": k})
     except OSError:
         pass
-    return fns, False, keys, bundle_key
+    # Native-binary cache tag: entry keys cover dep interfaces, so
+    # any edit that can alter RIR (incl. type-only edits) re-links.
+    bundle_key = content_hash(CACHE_VERSION + "|" + "|".join(sorted(d[4] for d in decls)))
+    return fns, hit_all, keys, bundle_key
 
 
 def cache_stats(keys, root):

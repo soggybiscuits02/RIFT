@@ -313,6 +313,53 @@ def main() -> int:
                        capture_output=True, text=True)
         startups["rust_ms"] = round(best_wall([rsxh], runs=9)[0], 3)
         results["startup"] = startups
+        # Bet 1 incremental lane: emit-C wall for a 2000-fn chain
+        # program — cold vs warm vs one leaf-body edit. Only
+        # lowering is cached (check + cgen always rerun), so the
+        # wall delta understates the lowering-only win; the entry
+        # counts are the exact structural proof.
+        try:
+            nfns = 2000
+            parts = []
+            for i in range(nfns):
+                nxt = f"f{i + 1}(v) + 1" if i + 1 < nfns else "v + 1"
+                parts.append(f"fn f{i}(v: u64) -> u64:\n  ret {nxt}\n")
+            parts.append("fn main() !IO:\n  print(f0(0))\n")
+            isrc = "".join(parts)
+            idir = os.path.join(td, "incr")
+            os.makedirs(idir, exist_ok=True)
+            ifp = os.path.join(idir, "prog.rf")
+            with open(ifp, "w") as fh:
+                fh.write(isrc)
+            env1 = dict(os.environ, RIFT_NO_DAEMON="1")
+
+            def emit_ms(tag):
+                outp = os.path.join(idir, tag + ".c")
+                t0 = time.perf_counter()
+                subprocess.run([after_bin, "build", ifp, "--emit-c",
+                                "-o", outp], check=True, cwd=idir,
+                               capture_output=True, text=True, env=env1)
+                return round((time.perf_counter() - t0) * 1000.0, 1)
+
+            def entry_count():
+                cd = os.path.join(idir, ".rift", "cache")
+                if not os.path.isdir(cd):
+                    return 0
+                return sum(1 for n in os.listdir(cd)
+                           if n.startswith("fn_"))
+
+            incr = {"fns": nfns + 1}
+            incr["cold_ms"] = emit_ms("cold")
+            incr["entries_cold"] = entry_count()
+            incr["warm_ms"] = min(emit_ms("warm") for _ in range(3))
+            leaf = f"fn f{nfns - 1}(v: u64) -> u64:\n  ret v + 1\n"
+            with open(ifp, "w") as fh:
+                fh.write(isrc.replace(leaf, leaf.replace("v + 1", "v + 2")))
+            incr["edit_ms"] = emit_ms("edit")
+            incr["entries_after_edit"] = entry_count()
+            results["incr"] = incr
+        except Exception as e:
+            results["incr"] = {"error": f"{type(e).__name__}: {e}"[:200]}
     print("layout_bench " + json.dumps(results))
     return 0
 

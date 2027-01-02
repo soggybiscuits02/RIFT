@@ -47,7 +47,7 @@ use rift_core::types::{prepare_program, Checker, Prog};
 
 use rift_interp::machine::Machine;
 use rift_interp::runtime::Ctx;
-use rift_interp::{find_main, lower_cached, make_ctx};
+use rift_interp::{find_main, fn_cache_keys, lower_cached, make_ctx};
 
 mod bindgen;
 mod mcp;
@@ -280,25 +280,6 @@ fn cache_stats(loaded: &LoadedProgram) -> (i128, i128) {
         }
     }
     (hits, total - hits)
-}
-
-fn sorted_fn_keys(prog: &Prog) -> Vec<String> {
-    let mut mods: Vec<&(String, FileAst)> = prog.modules.iter().collect();
-    mods.sort_by(|a, b| a.0.cmp(&b.0));
-    let mut keys = Vec::new();
-    for (mod_name, file) in mods {
-        for item in &file.items {
-            if let Item::Fn(decl) = item {
-                keys.push(format!(
-                    "{}::{}={}",
-                    mod_name,
-                    decl.name,
-                    content_hash(&format_item(item))
-                ));
-            }
-        }
-    }
-    keys
 }
 
 // ------------------------------------------------------------------ daemon (auto-daemonize, v0.4 #1)

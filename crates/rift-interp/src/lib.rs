@@ -7,6 +7,7 @@
 //! and a cooperative `par` scheduler mirroring the Python
 //! generator-based engine frame for frame.
 
+pub mod cache;
 pub mod contracts;
 pub mod db;
 pub mod equiv;
@@ -31,70 +32,96 @@ pub use val::Value;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use rift_core::ast::Item;
 use rift_core::hash::content_hash;
 use rift_core::json::Json;
 use rift_core::store::{cache_get, cache_put};
 use rift_core::types::{Checker, Prog};
 use rift_rir::{RirBlock, RirFn};
 
-pub const CACHE_VERSION: &str = "rir-v12";
+pub const CACHE_VERSION: &str = "rir-v13";
 
-/// `cli.lower_cached`: bundle-cache keyed lowering. Returns the
-/// ordered (symbol, RirFn) list exactly as `lower_program`
-/// produces, reading/writing the same `.rift/cache` files as the
-/// Python oracle (bundle + per-item markers).
+pub use cache::fn_cache_keys;
+
+/// `cli.lower_cached`: per-symbol-cache keyed lowering (Bet 1).
+/// Returns the ordered (symbol, RirFn) list exactly as
+/// `lower_program` produces, reading/writing the same
+/// `.rift/cache` files as the Python oracle: one `fn_<key>.json`
+/// entry per top-level fn (owner + its synthetics), keyed by the
+/// fn's own text plus the interface hashes of everything it
+/// references (see `cache.rs`), plus legacy per-item markers for
+/// `check` cache stats. Misses lower through one shared
+/// `Lowerer` in declaration order, so a fully cold run is
+/// identical to `lower_program`; synthetic names are
+/// owner-prefixed, so per-entry counter resets stay consistent.
+/// Hit entries keep the spans of the run that stored them (as
+/// comment-only edits already did under the bundle cache).
 pub fn lower_cached(
     checker: &Checker,
     root: &str,
 ) -> Vec<(String, RirFn)> {
-    let prog = &checker.prog;
-    let mut keys: Vec<String> = Vec::new();
-    let mut mods: Vec<&(String, rift_core::ast::FileAst)> = prog.modules.iter().collect();
-    mods.sort_by(|a, b| a.0.cmp(&b.0));
-    for (mod_name, file) in mods {
-        for item in &file.items {
-            if let Item::Fn(decl) = item {
-                keys.push(format!(
-                    "{}::{}={}",
-                    mod_name,
-                    decl.name,
-                    content_hash(&rift_core::fmt::format_item(item))
-                ));
-            }
-        }
+    let plan = cache::build_plan(checker);
+    if plan.dirty {
+        return rift_rir::lower_program(&checker.prog, checker);
     }
-    let mut sorted_keys = keys.clone();
-    sorted_keys.sort();
-    let bundle_key = content_hash(&format!("{}|{}", CACHE_VERSION, sorted_keys.join("|")));
-    if let Some(cached) = cache_get(root, &format!("bundle_{}", bundle_key)) {
-        if let Some(fns_json) = cached.get("fns") {
-            if let Some(fns) = fns_from_json(fns_json) {
-                for k in &keys {
-                    cache_put(
-                        root,
-                        &format!("item_{}", content_hash(&format!("{}|{}", CACHE_VERSION, k))),
-                        &Json::Object(vec![("key".to_string(), Json::Str(k.clone()))]),
-                    );
+    let mut out: Vec<(String, RirFn)> = Vec::new();
+    let mut lw = rift_rir::Lowerer::new(&checker.prog, checker);
+    for d in &plan.decls {
+        if let Some(entry) = cache_get(root, &format!("fn_{}", d.key)) {
+            if entry.get("key") == Some(&Json::Str(d.key.clone())) {
+                if let Some(fns) = entry.get("fns").and_then(fns_from_json) {
+                    if group_ok(&fns, &d.sym) {
+                        out.extend(fns);
+                        continue;
+                    }
                 }
-                return fns;
             }
         }
+        lw.lower_decl(&d.mod_name, &d.decl);
+        let mut group = std::mem::take(&mut lw.fns);
+        for (_, f) in group.iter_mut() {
+            rift_rir::run_perceus_pass(f);
+            rift_rir::run_fuel_pass(f);
+        }
+        let payload = Json::Object(vec![
+            ("key".to_string(), Json::Str(d.key.clone())),
+            (
+                "fns".to_string(),
+                Json::Object(
+                    group
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.to_json()))
+                        .collect(),
+                ),
+            ),
+        ]);
+        cache_put(root, &format!("fn_{}", d.key), &payload);
+        out.extend(group);
     }
-    let fns = rift_rir::lower_program(prog, checker);
-    let bundle = Json::Object(vec![(
-        "fns".to_string(),
-        Json::Object(fns.iter().map(|(k, v)| (k.clone(), v.to_json())).collect()),
-    )]);
-    cache_put(root, &format!("bundle_{}", bundle_key), &bundle);
-    for k in &keys {
+    for d in &plan.decls {
         cache_put(
             root,
-            &format!("item_{}", content_hash(&format!("{}|{}", CACHE_VERSION, k))),
-            &Json::Object(vec![("key".to_string(), Json::Str(k.clone()))]),
+            &format!(
+                "item_{}",
+                content_hash(&format!("{}|{}", CACHE_VERSION, d.item_key))
+            ),
+            &Json::Object(vec![("key".to_string(), Json::Str(d.item_key.clone()))]),
         );
     }
-    fns
+    out
+}
+
+/// A cached group belongs to `owner` iff it contains the owner
+/// and only owner-prefixed synthetics (`::__lambda_N`,
+/// `::__contract_N`, `__poll` and their nested synthetics).
+fn group_ok(fns: &[(String, RirFn)], owner: &str) -> bool {
+    !fns.is_empty()
+        && fns.iter().any(|(s, _)| s == owner)
+        && fns.iter().all(|(s, _)| {
+            s == owner
+                || s.strip_prefix(owner)
+                    .map(|rest| rest.starts_with("::") || rest.starts_with("__poll"))
+                    .unwrap_or(false)
+        })
 }
 
 fn fns_from_json(j: &Json) -> Option<Vec<(String, RirFn)>> {

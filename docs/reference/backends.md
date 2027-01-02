@@ -54,9 +54,9 @@ rift build . --allow proc:git -o app                   # bake proc grant (native
 
 | Cache | Location | Keyed by |
 |---|---|---|
-| RIR bundles | `<project>/.rift/cache/` | `CACHE_VERSION` + source content |
+| RIR entries (per-symbol) | `<project>/.rift/cache/` | `CACHE_VERSION` + own formatted text + referenced symbols' interface hashes |
 | Native objects | `~/.rift/cache/native/<hash>.o` | generated C + flags + codegen epoch (`native-v1|cg2|opt|threaded|link|csrc`) — shared across projects |
-| `run --native` binaries | `<project>/.rift/native/` | bundle key + epoch + threaded/link/proc-grant tags |
+| `run --native` binaries | `<project>/.rift/native/` | entry-key hash + epoch + threaded/link/proc-grant tags |
 
 `RIFT_CACHE_DIR` relocates the native cache; `RIFT_NO_NATIVE_CACHE=1`
 disables it. The Rust keys carry a **codegen epoch** (`CGEN_EPOCH`
