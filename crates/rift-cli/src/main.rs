@@ -1045,7 +1045,10 @@ fn run_native(loaded: &LoadedProgram, o: &RunOpts, g: &G) -> i32 {
             return 1;
         }
     };
-    let mut sorted_keys = sorted_fn_keys(prog);
+    // Per-symbol entry keys (own text + dep interfaces): any
+    // edit that can alter RIR — including a type-definition-only
+    // edit — changes the tag and re-links the binary.
+    let mut sorted_keys = fn_cache_keys(&loaded.checker);
     sorted_keys.sort();
     let bundle_key = content_hash(&format!(
         "{}|{}",
