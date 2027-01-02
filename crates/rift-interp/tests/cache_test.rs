@@ -46,6 +46,13 @@ fn load(file: &Path) -> rift_core::loader::LoadedProgram {
     loaded
 }
 
+/// Lower with the tempdir as cache root (`LoadedProgram.root` is
+/// the process cwd, so tests pass their own root explicitly).
+fn lower(dir: &Path, file: &Path) -> Vec<(String, rift_rir::RirFn)> {
+    let loaded = load(file);
+    lower_cached(&loaded.checker, dir.to_str().unwrap())
+}
+
 fn fn_entries(root: &Path) -> BTreeSet<String> {
     let d = root.join(".rift").join("cache");
     let mut out = BTreeSet::new();
@@ -95,15 +102,12 @@ fn oracle(file: &Path) -> Vec<(String, rift_rir::RirFn)> {
 fn cold_equals_lower_program_and_warm_hits() {
     let dir = tempdir("cold");
     let file = write_src(&dir, SRC);
-    let loaded = load(&file);
-    let root = loaded.root.clone();
-    let fns = lower_cached(&loaded.checker, &root);
+    let fns = lower(&dir, &file);
     assert_eq!(dumps(&fns, false), dumps(&oracle(&file), false));
     assert_eq!(fn_entries(&dir).len(), 3);
 
     let before = fn_entries(&dir);
-    let loaded2 = load(&file);
-    let fns2 = lower_cached(&loaded2.checker, &loaded2.root);
+    let fns2 = lower(&dir, &file);
     assert_eq!(dumps(&fns2, false), dumps(&fns, false));
     assert_eq!(fn_entries(&dir), before);
 }
@@ -112,14 +116,12 @@ fn cold_equals_lower_program_and_warm_hits() {
 fn body_edit_rebuilds_only_own_entry() {
     let dir = tempdir("body");
     let file = write_src(&dir, SRC);
-    let loaded = load(&file);
-    let _ = lower_cached(&loaded.checker, &loaded.root);
+    let _ = lower(&dir, &file);
     let before = fn_entries(&dir);
 
     let edited = SRC.replace("ret p.x + p.y\n", "ret p.x + p.y + 1\n");
     write_src(&dir, &edited);
-    let loaded2 = load(&file);
-    let fns = lower_cached(&loaded2.checker, &loaded2.root);
+    let fns = lower(&dir, &file);
     // Semantic equality modulo spans (hit entries keep the spans
     // of the run that stored them).
     assert_eq!(dumps(&fns, true), dumps(&oracle(&file), true));
@@ -131,14 +133,12 @@ fn body_edit_rebuilds_only_own_entry() {
 fn type_edit_rebuilds_users_not_callers() {
     let dir = tempdir("type");
     let file = write_src(&dir, SRC);
-    let loaded = load(&file);
-    let _ = lower_cached(&loaded.checker, &loaded.root);
+    let _ = lower(&dir, &file);
     let before = fn_entries(&dir);
 
     let edited = SRC.replace("  y: u64\n", "  z: u64\n").replace("p.y", "p.z");
     write_src(&dir, &edited);
-    let loaded2 = load(&file);
-    let fns = lower_cached(&loaded2.checker, &loaded2.root);
+    let fns = lower(&dir, &file);
     assert_eq!(dumps(&fns, true), dumps(&oracle(&file), true));
     let after = fn_entries(&dir);
     assert_eq!(after.difference(&before).count(), 2, "helper + double");
