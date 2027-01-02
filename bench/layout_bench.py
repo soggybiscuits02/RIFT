@@ -368,22 +368,17 @@ def main() -> int:
                 lane.update({f"edit_{k}": v for k, v in counts().items()})
                 return lane
 
+            # NOTE: no before-binary lane here — the pre-Bet-2
+            # binary takes ~200s on this chain shape (scalar
+            # pathology since fixed), which poisons CI time and
+            # makes the A/B meaningless for Bet 1 specifically.
             results["incr"] = run_lane(after_bin, "incr")
-            if before_bin:
-                try:
-                    results["incr_before"] = run_lane(before_bin, "incr_b")
-                except Exception as e:
-                    results["incr_before"] = {
-                        "error": f"{type(e).__name__}: {e}"[:200]}
         except Exception as e:
             results["incr"] = {"error": f"{type(e).__name__}: {e}"[:200]}
         # Separate short line: the rows JSON above exceeds the
         # annotation length limit and its tail (startup/incr)
         # gets truncated by GitHub.
         print("layout_bench_incr " + json.dumps(results.get("incr", {})))
-        if results.get("incr_before") is not None:
-            print("layout_bench_incr_before "
-                  + json.dumps(results["incr_before"]))
     print("layout_bench " + json.dumps(results))
     return 0
 
