@@ -34,7 +34,7 @@ use std::rc::Rc;
 
 use rift_core::hash::content_hash;
 use rift_core::json::Json;
-use rift_core::store::{cache_get, cache_put};
+use rift_core::store::{cache_dir_for, cache_put};
 use rift_core::types::{Checker, Prog};
 use rift_rir::{RirBlock, RirFn};
 
@@ -59,29 +59,61 @@ pub fn lower_cached(
     checker: &Checker,
     root: &str,
 ) -> Vec<(String, RirFn)> {
+    // Phase timing (printed when RIFT_TIMING is set; bench incr
+    // lane). Accumulators are always maintained (sub-ms overhead)
+    // so timed runs measure the real pipeline.
+    let timing = std::env::var_os("RIFT_TIMING").is_some();
+    let t_all = std::time::Instant::now();
+    let mut hit_read_ms = 0.0f64;
+    let mut hit_parse_ms = 0.0f64;
+    let mut recon_ms = 0.0f64;
+    let mut miss_lower_ms = 0.0f64;
+    let mut entry_write_ms = 0.0f64;
     let plan = cache::build_plan(checker);
+    let plan_ms = t_all.elapsed().as_secs_f64() * 1000.0;
     if plan.dirty {
         return rift_rir::lower_program(&checker.prog, checker);
     }
     let mut out: Vec<(String, RirFn)> = Vec::new();
     let mut lw = rift_rir::Lowerer::new(&checker.prog, checker);
+    let cache_dir = cache_dir_for(root);
     for d in &plan.decls {
-        if let Some(entry) = cache_get(root, &format!("fn_{}", d.key)) {
+        // Hit probe: read + parse split (the IO-vs-JSON question),
+        // otherwise untimed-equivalent to `cache_get`.
+        let entry_path = std::path::Path::new(&cache_dir)
+            .join(format!("fn_{}.json", d.key));
+        let t_r = std::time::Instant::now();
+        let text = std::fs::read_to_string(&entry_path).ok();
+        hit_read_ms += t_r.elapsed().as_secs_f64() * 1000.0;
+        let entry = text.and_then(|t| {
+            let t_p = std::time::Instant::now();
+            let j = Json::parse(&t).ok();
+            hit_parse_ms += t_p.elapsed().as_secs_f64() * 1000.0;
+            j
+        });
+        if let Some(entry) = entry {
             if entry.get("key") == Some(&Json::Str(d.key.clone())) {
-                if let Some(fns) = entry.get("fns").and_then(fns_from_json) {
-                    if group_ok(&fns, &d.sym) {
-                        out.extend(fns);
-                        continue;
+                if let Some(fns_json) = entry.get("fns") {
+                    let t_c = std::time::Instant::now();
+                    let parsed = fns_from_json(fns_json);
+                    recon_ms += t_c.elapsed().as_secs_f64() * 1000.0;
+                    if let Some(fns) = parsed {
+                        if group_ok(&fns, &d.sym) {
+                            out.extend(fns);
+                            continue;
+                        }
                     }
                 }
             }
         }
+        let t_m = std::time::Instant::now();
         lw.lower_decl(&d.mod_name, &d.decl);
         let mut group = std::mem::take(&mut lw.fns);
         for (_, f) in group.iter_mut() {
             rift_rir::run_perceus_pass(f);
             rift_rir::run_fuel_pass(f);
         }
+        miss_lower_ms += t_m.elapsed().as_secs_f64() * 1000.0;
         let payload = Json::Object(vec![
             ("key".to_string(), Json::Str(d.key.clone())),
             (
@@ -94,9 +126,12 @@ pub fn lower_cached(
                 ),
             ),
         ]);
+        let t_w = std::time::Instant::now();
         cache_put(root, &format!("fn_{}", d.key), &payload);
+        entry_write_ms += t_w.elapsed().as_secs_f64() * 1000.0;
         out.extend(group);
     }
+    let t_mk = std::time::Instant::now();
     for d in &plan.decls {
         cache_put(
             root,
@@ -105,6 +140,20 @@ pub fn lower_cached(
                 content_hash(&format!("{}|{}", CACHE_VERSION, d.item_key))
             ),
             &Json::Object(vec![("key".to_string(), Json::Str(d.item_key.clone()))]),
+        );
+    }
+    let marker_write_ms = t_mk.elapsed().as_secs_f64() * 1000.0;
+    if timing {
+        eprintln!(
+            "RIFTTIMING plan_ms={:.1} hit_read_ms={:.1} hit_parse_ms={:.1} recon_ms={:.1} miss_lower_ms={:.1} entry_write_ms={:.1} marker_write_ms={:.1} lower_total_ms={:.1}",
+            plan_ms,
+            hit_read_ms,
+            hit_parse_ms,
+            recon_ms,
+            miss_lower_ms,
+            entry_write_ms,
+            marker_write_ms,
+            t_all.elapsed().as_secs_f64() * 1000.0
         );
     }
     out

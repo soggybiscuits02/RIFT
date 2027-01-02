@@ -1493,10 +1493,13 @@ fn cmd_build(rest: &[String], g: &G) -> i32 {
     let release = rest.iter().any(|a| a == "--release");
     let zipapp = rest.iter().any(|a| a == "--zipapp" || a == "--lib");
     let target = o.target.clone().unwrap_or_else(|| ".".to_string());
+    let timing = std::env::var_os("RIFT_TIMING").is_some();
+    let t_load = std::time::Instant::now();
     let loaded = match load_or_report(&target, g) {
         Some(l) => l,
         None => return 1,
     };
+    let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
     if !gate(&loaded, g) {
         return 1;
     }
@@ -1602,6 +1605,7 @@ fn cmd_build(rest: &[String], g: &G) -> i32 {
             eprintln!("note: --release: no Tier-2 proofs available; metering elided, arithmetic checks kept");
         }
     }
+    let t_cg = std::time::Instant::now();
     let csrc = match rift_cgen::generate_c_ex(
         prog,
         &fns,
@@ -1615,6 +1619,13 @@ fn cmd_build(rest: &[String], g: &G) -> i32 {
         Ok(s) => s,
         Err(e) => return e300(g.agent, &e.0),
     };
+    if timing {
+        eprintln!(
+            "RIFTTIMING load_ms={:.1} cgen_ms={:.1}",
+            load_ms,
+            t_cg.elapsed().as_secs_f64() * 1000.0
+        );
+    }
     let uses_db_c = csrc.contains("sqlite3_open_v2");
     if emit_c {
         let c_out = if out.ends_with(".c") {

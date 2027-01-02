@@ -326,7 +326,7 @@ def main() -> int:
                 parts.append(f"fn f{i}(v: u64) -> u64:\n  ret {nxt}\n")
             parts.append("fn main() !IO:\n  print(f0(0))\n")
             isrc = "".join(parts)
-            env1 = dict(os.environ, RIFT_NO_DAEMON="1")
+            env1 = dict(os.environ, RIFT_NO_DAEMON="1", RIFT_TIMING="1")
 
             def run_lane(binpath, sub):
                 idir = os.path.join(td, sub)
@@ -338,10 +338,22 @@ def main() -> int:
                 def emit_ms(tag):
                     outp = os.path.join(idir, tag + ".c")
                     t0 = time.perf_counter()
-                    subprocess.run([binpath, "build", ifp, "--emit-c",
-                                    "-o", outp], check=True, cwd=idir,
-                                   capture_output=True, text=True, env=env1)
-                    return round((time.perf_counter() - t0) * 1000.0, 1)
+                    r = subprocess.run([binpath, "build", ifp, "--emit-c",
+                                        "-o", outp], check=True, cwd=idir,
+                                       capture_output=True, text=True,
+                                       env=env1)
+                    wall = round((time.perf_counter() - t0) * 1000.0, 1)
+                    phases = {}
+                    for line in r.stderr.splitlines():
+                        if line.startswith("RIFTTIMING"):
+                            for kv in line.split()[1:]:
+                                if "=" in kv:
+                                    k, v = kv.split("=", 1)
+                                    try:
+                                        phases[k] = float(v)
+                                    except ValueError:
+                                        pass
+                    return wall, phases
 
                 def counts():
                     cd = os.path.join(idir, ".rift", "cache")
@@ -357,7 +369,8 @@ def main() -> int:
                     return out
 
                 lane = {"fns": nfns + 1}
-                lane["cold_ms"] = emit_ms("cold")
+                lane["cold_ms"], ph = emit_ms("cold")
+                lane.update({f"cold_{k}": v for k, v in ph.items()})
                 lane.update({f"cold_{k}": v for k, v in counts().items()})
                 # Warm vs one-edit measurement. Only the FIRST
                 # emit on the edited source is a true miss (later
@@ -370,12 +383,15 @@ def main() -> int:
                 warms = [emit_ms("warm")]
                 with open(ifp, "w") as fh:
                     fh.write(edited)
-                lane["edit_ms"] = emit_ms("edit")
+                lane["edit_ms"], ph = emit_ms("edit")
+                lane.update({f"edit_{k}": v for k, v in ph.items()})
                 for src in (edited, isrc, edited):
                     with open(ifp, "w") as fh:
                         fh.write(src)
                     warms.append(emit_ms("warm"))
-                lane["warm_ms"] = min(warms)
+                best_wall, best_ph = min(warms)
+                lane["warm_ms"] = best_wall
+                lane.update({f"warm_{k}": v for k, v in best_ph.items()})
                 lane.update({f"edit_{k}": v for k, v in counts().items()})
                 return lane
 
