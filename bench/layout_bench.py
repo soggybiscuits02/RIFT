@@ -360,6 +360,10 @@ def main() -> int:
             results["incr"] = incr
         except Exception as e:
             results["incr"] = {"error": f"{type(e).__name__}: {e}"[:200]}
+        # Separate short line: the rows JSON above exceeds the
+        # annotation length limit and its tail (startup/incr)
+        # gets truncated by GitHub.
+        print("layout_bench_incr " + json.dumps(results.get("incr", {})))
     print("layout_bench " + json.dumps(results))
     return 0
 
